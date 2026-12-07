@@ -2155,6 +2155,100 @@ describe('Codex provider routing', () => {
     )
   })
 
+  it('uses provider-default 30m cache retention for foreground group replies and isolates flex runs to one-shot processes', async () => {
+    const route = createRoute()
+    const session = createAssistantSession({ providerOptions: route.providerOptions })
+    const groupSharedPlan = createSharedPlan()
+    groupSharedPlan.conversationPolicy.audience.threadIsDirect = false
+    const groupInput = {
+      prompt: 'Synthetic group turn',
+      turnTrigger: 'automation-auto-reply' as const,
+      vault: '/vaults/test',
+    }
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+      input: groupInput,
+      route,
+      sharedPlan: groupSharedPlan,
+      turnId: 'turn-group-cache',
+      profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'session-thread' },
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({ route, session }))
+
+    await executeCodexTurnWithRecovery({
+      input: groupInput,
+      plan: groupSharedPlan,
+      providerRequestOrdinal: 0,
+      resolvedSession: session,
+      route,
+      turnCreatedAt: '2026-11-12T00:00:00.000Z',
+      turnId: 'turn-group-cache',
+    })
+
+    expect(providerMocks.executeCodexAssistantTurnAttemptFromInput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        groupConversation: true,
+        idleCompactEligible: true,
+        promptCacheRetention: null,
+      }),
+    )
+
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockClear()
+    const flexCatalog = await createHostedCodexFlexCatalog({ model: 'gpt-6.2-sol' })
+    try {
+      const flexRoute = createRoute({
+        providerOptions: {
+          model: 'gpt-6.2-sol',
+          modelProvider: 'hosted-openai',
+        },
+      })
+      const flexSession = createAssistantSession({ providerOptions: flexRoute.providerOptions })
+      const flexInput = {
+        prompt: 'Synthetic flex turn',
+        serviceTier: 'flex' as const,
+        vault: '/vaults/test',
+      }
+      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+        executionContext: {
+          hosted: {
+            memberId: 'member-flex-one-shot',
+            userEnvKeys: [],
+          },
+        },
+        input: flexInput,
+        route: flexRoute,
+        turnId: 'turn-flex-one-shot',
+        profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'session-thread' },
+      }))
+      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
+        route: flexRoute,
+        routePlan: {
+          cliEnv: flexCatalog.env,
+        },
+        session: flexSession,
+      }))
+
+      await executeCodexTurnWithRecovery({
+        input: flexInput,
+        plan: createSharedPlan(),
+        providerRequestOrdinal: 0,
+        resolvedSession: flexSession,
+        route: flexRoute,
+        turnCreatedAt: '2026-11-12T00:00:00.000Z',
+        turnId: 'turn-flex-one-shot',
+      })
+
+      expect(providerMocks.executeCodexAssistantTurnAttemptFromInput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          processLifetime: 'one-shot',
+          serviceTier: 'flex',
+        }),
+      )
+    } finally {
+      await flexCatalog.cleanup()
+    }
+  })
+
   it('drops flex service tier for hosted OpenAI routes without catalog evidence', async () => {
     const route = createRoute({
       providerOptions: {

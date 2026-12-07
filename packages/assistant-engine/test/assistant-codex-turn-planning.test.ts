@@ -1330,6 +1330,51 @@ describe('assistant Codex turn planning', () => {
     expect(groupPlan.turnContextPrompt).toContain('dry one-line rulings')
     expect(groupPlan.groupRoomModelInjectedDigest).toBe(bodyDigest)
 
+    // Resuming the same Codex thread with matching room-model digest suppresses
+    // re-injecting the unchanged body while keeping groupRoomModelInjectedDigest set.
+    const {
+      readCodexThreadCompatibilityFingerprint,
+      readCodexThreadRouteFingerprint,
+    } = await import('../src/assistant/codex-thread-route.js')
+    const resumedSession = createSession({
+      resumeState: {
+        assistantContractFingerprint: groupPlan.assistantContractFingerprint,
+        gameRuleDigests: ['c'.repeat(64)],
+        groupRoomModelDigest: bodyDigest,
+        routeFingerprint: readCodexThreadRouteFingerprint(createRoute()),
+        threadCompatibilityFingerprint: readCodexThreadCompatibilityFingerprint(createRoute()),
+        threadId: 'thread-room-model-reuse',
+        transcriptSeenThrough: 'start',
+      },
+    })
+    const reusedGroupPlan = await planTurn({
+      ...common,
+      session: resumedSession,
+      sharedPlan: createSharedPlan({}, {
+        threadIsDirect: false,
+      }),
+    })
+    expect(reusedGroupPlan.resume?.codexThreadId).toBe('thread-room-model-reuse')
+    expect(reusedGroupPlan.turnContextPrompt ?? '').not.toContain('Optional rough room tips')
+    expect(reusedGroupPlan.groupRoomModelInjectedDigest).toBe(bodyDigest)
+    expect(reusedGroupPlan.resumedGameRuleDigests).toEqual(['c'.repeat(64)])
+
+    // When the page changes on disk (new digest), the resumed thread re-injects it.
+    const changedDigest = 'b'.repeat(64)
+    planningMocks.readAssistantGroupRoomModelPrompt.mockResolvedValueOnce({
+      bodyDigest: changedDigest,
+      prompt: 'Optional rough room tips (changed):\n\n{"tipsMarkdown":"- updated tip"}',
+    })
+    const updatedGroupPlan = await planTurn({
+      ...common,
+      session: resumedSession,
+      sharedPlan: createSharedPlan({}, {
+        threadIsDirect: false,
+      }),
+    })
+    expect(updatedGroupPlan.turnContextPrompt).toContain('updated tip')
+    expect(updatedGroupPlan.groupRoomModelInjectedDigest).toBe(changedDigest)
+
     planningMocks.readAssistantGroupRoomModelPrompt.mockResolvedValueOnce({
       bodyDigest: null,
       prompt: 'Group room-memory status: {"roomModelStatus":"missing"}',

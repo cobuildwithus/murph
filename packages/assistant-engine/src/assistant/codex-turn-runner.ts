@@ -661,6 +661,26 @@ async function executeAssistantCodexAttempt(
 }
 
 
+function resolveCodexAttemptIdleCompactEligible(
+  capabilities: CodexAttemptCapabilities,
+  executionPlan: AssistantCodexTurnExecutionPlan,
+): boolean {
+  return (
+    executionPlan.profile.threadScope === 'session-thread' &&
+    !capabilities.systemNotificationTurn &&
+    !capabilities.restrictedOneShotTurn
+  )
+}
+
+function resolveCodexAttemptProcessLifetime(
+  capabilities: CodexAttemptCapabilities,
+  serviceTier: AssistantProviderServiceTier | null,
+): { processLifetime?: 'one-shot' } {
+  return capabilities.restrictedOneShotTurn || serviceTier === 'flex'
+    ? { processLifetime: 'one-shot' }
+    : {}
+}
+
 function resolveCodexAttemptEnvironments(capabilities: CodexAttemptCapabilities, attemptPlan: AssistantCodexAttemptPlan) {
   return capabilities.hostedCapabilitiesRestricted ? [] : attemptPlan.routePlan.environments
 }
@@ -786,6 +806,7 @@ function buildCodexAttemptProviderInput(
         capabilities.groupRoomModelMaintenanceTurn,
       groupRoomModelInjectedDigest:
         attemptPlan.routePlan.groupRoomModelInjectedDigest,
+      resumedGameRuleDigests: attemptPlan.routePlan.resumedGameRuleDigests,
       memberMemoryMaintenanceAuthorized: capabilities.memberMemoryMaintenanceTurn,
       hostedToolContext: capabilities.hostedToolContextRestricted
         ? null
@@ -854,6 +875,7 @@ function buildCodexAttemptProviderInput(
         productFeedbackCandidateSink:
           executionPlan.executionContext?.hosted?.productFeedbackCandidateSink ?? null,
       }),
+    idleCompactEligible: resolveCodexAttemptIdleCompactEligible(capabilities, executionPlan),
       providerThreadEphemeral:
         capabilities.systemNotificationTurn || capabilities.restrictedOneShotTurn
           ? true
@@ -862,9 +884,7 @@ function buildCodexAttemptProviderInput(
         ? null
         : executionPlan.progressDelivery ?? null,
       permissions: resolveCodexAttemptPermissions(capabilities, executionPlan),
-      ...(capabilities.restrictedOneShotTurn
-        ? { processLifetime: 'one-shot' as const }
-        : {}),
+      ...resolveCodexAttemptProcessLifetime(capabilities, serviceTier),
       providerFetch: capabilities.toolsRestricted
         ? null
         : executionPlan.executionContext?.hosted?.providerFetch ?? null,
@@ -888,6 +908,7 @@ function buildCodexAttemptProviderInput(
       // Per-turn execution policy from the message input, not route identity.
       serviceTier,
       promptCacheRetention: resolveConversationPromptCacheRetention({
+        groupConversation: capabilities.groupConversation,
         profile: executionPlan.profile,
         turnTrigger: executionPlan.input.turnTrigger,
       }),
@@ -917,12 +938,17 @@ function buildCodexAttemptProviderInput(
 }
 
 // Isolated conversation profiles include notifications and recap shows.
-// New profiles and triggers keep provider defaults unless explicitly added here.
+// Group conversation replies keep provider-default 30m caching because bursty
+// multi-tool group traffic rarely clears the 12h write break-even (>1.04
+// avoided 30m expiries per written token). New profiles and triggers keep
+// provider defaults unless explicitly added here.
 function resolveConversationPromptCacheRetention(input: {
+  groupConversation: boolean
   profile: Pick<AssistantCodexTurnExecutionPlan['profile'], 'promptProfile' | 'threadScope'>
   turnTrigger?: AssistantCodexTurnExecutionPlan['input']['turnTrigger']
 }): '12h' | null {
-  return input.profile.promptProfile === 'conversation'
+  return !input.groupConversation
+    && input.profile.promptProfile === 'conversation'
     && input.profile.threadScope === 'session-thread'
     && (input.turnTrigger == null
       || input.turnTrigger === 'manual-ask'

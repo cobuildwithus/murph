@@ -3897,10 +3897,11 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
     expect(
       mocks.executeCodexTurnWithRecovery.mock.calls[1]?.[0]?.input,
     ).toMatchObject({
-      prompt: 'Initial group message\n\nActually, plans changed.',
+      prompt: 'Actually, plans changed.',
       turnContext: expect.stringContaining(
         ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
       ),
+      userMessageContent: [{ text: 'Actually, plans changed.', type: 'text' }],
     })
     expect(ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION).toContain(
       'stays owed unless a later accepted message withdraws or replaces it',
@@ -5122,11 +5123,11 @@ test.each([
       mocks.executeCodexTurnWithRecovery.mock.calls[1]?.[0]?.input,
     ).toMatchObject({
       prompt:
-        'Count the push-ups in the first video\n\n'
-        + 'Please also check the second video for a rabbit',
+        'Reconsider the unsent draft across every accepted message already in this turn.',
       turnContext: expect.stringContaining(
         ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
       ),
+      userMessageContent: [],
     })
     expect(mocks.dispatchAssistantReply).toHaveBeenCalledOnce()
     expect(mocks.dispatchAssistantReply.mock.calls[0]?.[0]?.response).toBe(
@@ -5224,8 +5225,11 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
         const turnStart = await waitForRpcMethod(child, 'turn/start')
         if (providerRequestOrdinal === 1) {
           const requestOneInput = JSON.stringify(turnStart.params)
-          expect(requestOneInput).toContain('First group request')
-          expect(requestOneInput).toContain('Second group request')
+          expect(requestOneInput).not.toContain('First group request')
+          expect(requestOneInput).not.toContain('Second group request')
+          expect(requestOneInput).toContain(
+            'Reconsider the unsent draft across every accepted message already in this turn.',
+          )
           expect(requestOneInput).toContain(
             ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
           )
