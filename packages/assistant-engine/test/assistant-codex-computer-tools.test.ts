@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -82,6 +83,14 @@ describe("murph computer dynamic tools", () => {
     );
     expect(JSON.stringify(pauseTool?.inputSchema)).not.toContain("message");
     expect(JSON.stringify(pauseTool?.inputSchema)).not.toContain("awaitingMessage");
+
+    const skillText = readFileSync(
+      new URL("../skills/computer-use/SKILL.md", import.meta.url),
+      "utf8",
+    );
+    expect(skillText).toContain("spam, harassment, impersonation, scams");
+    expect(skillText).toContain("Decline briefly");
+    expect(skillText).toContain("download and forward third-party media");
   });
 
   it("advertises computer tools only when execution transport is available", () => {

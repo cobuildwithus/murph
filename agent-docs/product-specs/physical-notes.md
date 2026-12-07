@@ -21,13 +21,19 @@ also supplies ordinary drafting intent. Murph uses the conversation to write
 fitting short copy and asks about the message only when authorship, relationship,
 signature, or meaning is materially ambiguous.
 
-Each hosted member receives one complimentary note under the versioned
-`physical-note-v1` offer. A member with product access but no runtime access,
-such as lapsed billing, also needs available AI usage for it. A hosted group receives its own complimentary note
-because its synthetic thread-container runtime is already a hosted member and
-the existing usage beneficiary. Later notes consume the configured Lob provider
-cost from that beneficiary's ordinary Murph usage; there is no note-specific
-wallet or credit type.
+Each paid-funded hosted member receives one complimentary note under the
+versioned `physical-note-v1` offer. Personal Starter accounts and unpaid group
+containers without paid funding (a paid or Family-sponsored owner, active group
+sponsorship, or remaining fulfilled paid credit purchase) are denied with
+`HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED` (HTTP 403) before any note row or
+Lob request is created, including for the complimentary offer. A previously paid
+member with product access but no runtime access, such as lapsed billing with
+remaining purchased credits, also needs available AI usage for it. A paid-funded
+hosted group receives its own complimentary note because its synthetic
+thread-container runtime is already a hosted member and the existing usage
+beneficiary. Later notes consume the configured Lob provider cost from that
+beneficiary's ordinary Murph usage; there is no note-specific wallet or credit
+type.
 
 ## Composition
 

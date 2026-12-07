@@ -131,6 +131,7 @@ const TELEGRAM_CHANNEL_ADAPTER = createAssistantChannelAdapter({
         media,
         message,
         replyToMessageId,
+        threadIsDirect,
       })
     }
     if (hasImageMedia(media)) {
@@ -272,6 +273,7 @@ async function sendTelegramVoiceMemoDelivery(input: {
   media: readonly AssistantResponseMedia[]
   message: string
   replyToMessageId?: string | null
+  threadIsDirect?: boolean | null
 }): Promise<{
   cleanupTargetAliases?: string[] | null
   providerMessageId?: string | null
@@ -320,16 +322,20 @@ async function sendTelegramVoiceMemoDelivery(input: {
       voiceMemoRuntimeDependencies,
     )
   } catch (error) {
-    const preparationFallbackText = fallbackText
-      ? composeVoiceMemoFallbackText(text, fallbackText)
-      : text
-    if (!preparationFallbackText) {
+    const fallback = resolveTelegramVoiceMemoPreparationFallback({
+      error,
+      fallbackText,
+      idempotencyKey: input.idempotencyKey ?? null,
+      text,
+      threadIsDirect: input.threadIsDirect ?? null,
+    })
+    if (!fallback) {
       throw error
     }
     const deliveredFallback = await sendTelegramTextDelivery({
       dependencies: input.dependencies,
-      idempotencyKey: fallbackText ? null : input.idempotencyKey ?? null,
-      message: preparationFallbackText,
+      idempotencyKey: fallback.idempotencyKey,
+      message: fallback.message,
       replyToMessageId: input.replyToMessageId ?? null,
       target: input.candidate.target,
     })
@@ -469,6 +475,48 @@ async function sendTelegramTextDelivery(input: {
         },
         input.dependencies.signal ? { signal: input.dependencies.signal } : {},
       )
+}
+
+const TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation in a group requires paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+
+function resolveTelegramVoiceMemoPreparationFallback(input: {
+  error: unknown
+  fallbackText: string | null
+  idempotencyKey: string | null
+  text: string | null
+  threadIsDirect?: boolean | null
+}): { idempotencyKey: string | null; message: string } | null {
+  if (input.error instanceof VaultCliError) {
+    if (input.error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED') {
+      return {
+        idempotencyKey: input.idempotencyKey,
+        message:
+          input.threadIsDirect === false
+            ? TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE
+            : input.error.message,
+      }
+    }
+    if (
+      input.error.context?.providerErrorCode === 'MURPH_MUSIC_ACCESS_UNAVAILABLE' ||
+      (
+        input.error.context?.operation === 'music' &&
+        input.error.context?.status === 402
+      )
+    ) {
+      return null
+    }
+  }
+  const message = input.fallbackText
+    ? composeVoiceMemoFallbackText(input.text, input.fallbackText)
+    : input.text
+  if (!message) {
+    return null
+  }
+  return {
+    idempotencyKey: input.fallbackText ? null : input.idempotencyKey,
+    message,
+  }
 }
 
 function summarizeTelegramVoiceMemoDelivery(input: {

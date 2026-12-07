@@ -251,7 +251,11 @@ export async function deliverAssistantReply(input: {
   }
 
   const splitReplyBubbles = splitAssistantReplyBubbles(input.response)
-  const replyBubbles = input.input.reviewedAssistantAskCompletionExpiresAt
+  const collapseBubbles = Boolean(
+    input.input.reviewedAssistantAskCompletionExpiresAt ||
+      hasDeferredTelegramMusicMedia(deliveryMedia),
+  )
+  const replyBubbles = collapseBubbles
     ? [splitReplyBubbles.join('\n\n')]
     : splitReplyBubbles
   const bubbleMedia = placeAssistantResponseMediaInReplyBubbles({
@@ -1248,4 +1252,15 @@ export function buildAssistantTurnDeliveryFinalizationPlan(input: {
         },
       }
   }
+}
+
+function hasDeferredTelegramMusicMedia(
+  media: readonly AssistantResponseMedia[],
+): boolean {
+  return media.some(
+    (item) =>
+      item.kind === 'voice_memo' &&
+      item.transport.kind === 'telegram_generation' &&
+      item.transport.generation.kind === 'elevenlabs_music',
+  )
 }

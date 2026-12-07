@@ -29,7 +29,7 @@ import {
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { normalizePhoneNumber } from "../hosted-onboarding/phone";
 import { assertActiveHostedMemberAccessAllowed } from "../hosted-onboarding/member-access";
-import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
+import { readHostedPaidCapabilityAccess } from "../hosted-onboarding/image-generation-access";
 import {
   HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   lockHostedMemberRow,
@@ -910,6 +910,7 @@ function resolveHostedPhoneCallStore(
     reserve: async (input) => prisma.$transaction(async (tx) => {
       await lockHostedMemberRow(tx, input.data.memberId);
       await assertActiveHostedMemberAccessAllowed({
+        allowActiveThreadContainerParticipant: true,
         memberId: input.data.memberId,
         prisma: tx,
       });
@@ -928,10 +929,18 @@ function resolveHostedPhoneCallStore(
         };
       }
 
-      // Product admission includes lapsed people. A new paid provider effect
-      // additionally needs current AI capacity; replaying an existing call does not.
-      const usage = await readHostedAiUsageGate({ memberId: input.data.memberId, prisma: tx });
-      if (!usage.allowed) {
+      // Product admission includes lapsed people and free Starter accounts. A new
+      // outbound phone call needs paid funding and current AI capacity; replaying
+      // an existing call does not.
+      const access = await readHostedPaidCapabilityAccess({ memberId: input.data.memberId, prisma: tx });
+      if (!access.allowed) {
+        if (access.reason === "subscription_required") {
+          throw hostedOnboardingError({
+            code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+            httpStatus: 403,
+            message: "Phone calls require a subscription.",
+          });
+        }
         throw hostedOnboardingError({
           code: "HOSTED_PHONE_CALL_USAGE_REQUIRED",
           httpStatus: 403,
