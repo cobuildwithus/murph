@@ -933,12 +933,15 @@ Hosted onboarding extras:
   `RETELL_AGENT_VERSION` (default `latest_published`, so each dashboard publish goes live;
   avoid pinning a number or tag) enable hosted Retell phone calls, signed `ask_murph`
   custom-function verification, and signed Retell lifecycle webhooks. Keep the
-  published Retell agent configured for basic-attributes-only storage and point
-  function/webhook URLs at the deployed `apps/web` routes.
-- `RETELL_WEBHOOK_PUBLIC_BASE_URL` optionally overrides the Retell lifecycle
-  webhook origin per created call. Leave it unset in production unless you are
-  deliberately overriding the published agent webhook; root `pnpm dev` sets it
-  from the managed local public tunnel when that tunnel is running.
+  published Retell agent configured for basic-attributes-only storage. Every
+  created call carries its own webhook URL, `RETELL_WEBHOOK_EVENT_TYPES` and
+  `murph_public_base_url`, all from this app's public HTTPS origin
+  (`HOSTED_ONBOARDING_PUBLIC_BASE_URL`), so the agent's dashboard webhook
+  settings do not decide what Murph receives.
+- `RETELL_WEBHOOK_PUBLIC_BASE_URL` replaces that origin with a local tunnel.
+  Root `pnpm dev` sets it from the managed local public tunnel when that tunnel
+  is running; leave it unset in production. Without a tunnel or a public HTTPS
+  app origin, Retell call creation fails before a call is placed.
 - `MURPH_TELEGRAM_USERNAME_OVERRIDE` optionally overrides user-facing Murph Telegram links. It is not a secret and is exposed to the browser bundle so local Vercel dev can point links at a development bot, for example `@murphdevelopment_bot`.
 - `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_MONTHLY` and `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_EDGE_MONTHLY` select the dedicated Customer Portal configurations used for exact immediate plan confirmations. Each configuration enables price updates, invoices prorations immediately, and allows only its exact destination Price because Stripe rejects multiple monthly Prices from the same Product in one configuration.
 - `HOSTED_ONBOARDING_STRIPE_FAMILY_PORTAL_CONFIGURATION_ID` optionally selects a dedicated Family Billing Portal configuration.
