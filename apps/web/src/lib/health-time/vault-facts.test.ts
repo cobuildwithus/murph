@@ -202,6 +202,26 @@ it.each(["sessions", "steps", "steps_zones", "zones", "full_day"] as const)(
   },
 );
 
+it.each(["garmin", "whoop", "fitbit"] as const)("keeps elapsed pricing for a %s run below the moving session floor", provider => {
+  const pin = {...buildPin(source(), monday, [provider], [provider])!, lane: "sessions" as const};
+  const days = new Set([monday]);
+  const run = sourceCandidate({provider, sourceId: "short-run", kind: "running", start: monday+"T08:00:00Z",
+    end: monday+"T08:01:00Z", movingMs: 10000, distance_m: 30}, () => monday, days, days, clock.toISOString())!;
+  const candidate = workoutForPin(run, pin);
+  const previous = pay(new PacedWeek(pin), candidate, 3);
+  expect(previous).toMatchObject({dose: 1});
+  expect(pay(new PacedWeek(pin), candidate, 4)).toEqual(previous);
+});
+
+it("switches from elapsed to moving minutes at the exact session floor", () => {
+  const days = new Set([monday]);
+  const candidate = sourceCandidate({provider: "garmin", sourceId: "paused-run", kind: "running",
+    start: monday+"T08:00:00Z", end: monday+"T08:02:00Z", movingMs: 59999, distance_m: 180},
+  () => monday, days, days, clock.toISOString())!;
+  expect(workoutPricingAction(candidate.action, 4)?.dose).toBe(2);
+  expect(workoutPricingAction({...candidate.action, movingMs: 60000}, 4)?.dose).toBe(1);
+});
+
 it("keeps the combined cap when a step week pays steps and typed pace", () => {
   const pin = {...buildPin(source(), monday, ["garmin"], ["garmin"])!, lane: "steps" as const, step_provider: "garmin"};
   const week = new PacedWeek(pin), combined = new PacedWeek({...pin, lane: "steps_zones"});

@@ -1,4 +1,4 @@
-import { recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { shortMovingRun, recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -155,7 +155,8 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await correctedDeviceWorkout(await member(65),sport); } finally { vi.useRealTimers(); }
   },30000);
 
-  it.each([["pays a paused recorder run first and aliases its Garmin copy",recorderFirstPace],["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+  it.each([["settles both weeks when a Junction run moves for ten seconds", shortMovingRun],
+    ["pays a paused recorder run first and aliases its Garmin copy",recorderFirstPace],["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
     "%s", async (_label, scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));

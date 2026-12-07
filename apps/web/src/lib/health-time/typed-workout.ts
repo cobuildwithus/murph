@@ -1,5 +1,5 @@
 import { ambulatoryWorkout as ambulatory } from "@murphai/health-metrics/wearable-provider-catalog";
-import { distance, lookup, model } from "../health-you/engine/model";
+import { distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { qualify, type Rejection } from "./qualification";
 import { bounded, catalog, type Fact, type PacedPin, type Plan, type TimedAction, type WorkoutInput } from "./types";
 
@@ -32,14 +32,14 @@ export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000
 export function workoutPricingAction(input: WorkoutInput, pinReceiptVersion: number): TimedAction | null {
   const elapsedMs = input.interval[1] - input.interval[0];
   const minutes = Math.round(elapsedMs / 60000);
-  if (!bounded(elapsedMs,60000,480*60000)) return null;
+  if (!validSessionMinutes(elapsedMs / 60000)) return null;
   const tariffMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
   const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? tariffMs/60000 : minutes;
   const action = { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
     bins:input.zoneMs?.map(duration => duration / 60000) ?? input.bins };
   // Expanded weeks accept a pace-qualified run as the original session for its moving minutes.
   const runMinutes = pinReceiptVersion >= 4 && absoluteRun(action, elapsedMs)?.vig;
-  return runMinutes ? {...action, dose: runMinutes, original: true} : action;
+  return validSessionMinutes(runMinutes) ? {...action, dose: runMinutes, original: true} : action;
 }
 
 export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Rejection {

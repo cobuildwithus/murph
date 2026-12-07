@@ -585,6 +585,41 @@ export async function stepWeekRides(auth: HostedNativeMemberAuth, workouts: bool
   expect(run?.kind === "occurrence" && run.standard[1]).toBeGreaterThan(0);
 }
 
+export async function shortMovingRun(auth: HostedNativeMemberAuth) {
+  const member = auth.member.id, nextWeek = offset(monday, 7), later = offset(monday, 9);
+  const watch = {source: {slug: "garmin", type: "watch"}};
+  const ride = (day: string) => ({...watch, id: "ride-"+day, sport: {slug: "cycling"},
+    time_start: day+"T09:00:00Z", time_end: day+"T09:30:00Z"});
+  const vaultRoot = await mkdtemp(join(tmpdir(), "short-moving-run-"));
+  try {
+    await corePort.initializeVault({vaultRoot});
+    vi.setSystemTime(noon(monday));
+    const first = inputs(monday);
+    first.typedWorkouts = await importJunctionWorkouts(vaultRoot, [
+      {...watch, id: "short-run", sport: {slug: "running"}, time_start: monday+"T08:00:00Z",
+        time_end: monday+"T08:01:00Z", moving_time: 10, distance: 30}, ride(monday),
+    ]);
+    expect(first.typedWorkouts.find(row => row.kind === "running")).toMatchObject({movingMs: 10000, distance_m: 30});
+    const pub = await publication(member, monday, first);
+    await reconcileTime(member, pub);
+    const rows = (await readTimeWeek(member, monday)).rows;
+    expect(rows.find(row => row.kind === "week_pin")).toMatchObject({version: 4, state: {pin: {lane: "sessions"}}});
+    expect(rows.find(row => row.kind === "occurrence" && row.class === "running")).toMatchObject({dose: 1});
+    expect(rows.some(row => row.kind === "occurrence" && row.class === "cycling" && row.standard[1] > 0)).toBe(true);
+    expect(await reconcileTime(member, pub)).toEqual([]);
+
+    vi.setSystemTime(noon(later));
+    const next = inputs(later);
+    next.typedWorkouts = await importJunctionWorkouts(vaultRoot, [ride(later)]);
+    const nextPub = await publication(member, later, next);
+    await reconcileTime(member, nextPub);
+    expect((await readTimeWeek(member, monday)).rows.some(row => row.kind === "week_seal")).toBe(true);
+    expect((await readTimeWeek(member, nextWeek)).rows.some(row =>
+      row.kind === "occurrence" && row.day === later && row.class === "cycling" && row.standard[1] > 0)).toBe(true);
+    expect(await reconcileTime(member, nextPub)).toEqual([]);
+  } finally { await rm(vaultRoot, {recursive: true, force: true}); }
+}
+
 export async function typedRunScenario(auth: HostedNativeMemberAuth, provider: "whoop" | "fitbit") {
   const member = auth.member.id, db = getPrisma(), week = offset(monday,7);
   vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
