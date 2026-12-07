@@ -17,7 +17,7 @@ import {
   resetHostedOpsMemberUsageForResetAll,
 } from "@/src/lib/hosted-ops/member-usage";
 import {
-  signalHostedRuntimeRecheckRuntime,
+  signalHostedAllowanceRuntimeRecheck,
 } from "@/src/lib/hosted-orchestration/signal-runtime";
 import {
   createHostedPostCommitDeadline,
@@ -273,7 +273,7 @@ async function signalHostedOpsRuntimeRecheck(
 ): Promise<void> {
   await waitForHostedPostCommitOperation({
     deadlineMs,
-    operation: (abortSignal) => signalHostedRuntimeRecheckRuntime({
+    operation: (abortSignal) => signalHostedAllowanceRuntimeRecheck({
       abortSignal,
       userId: memberId,
     }),

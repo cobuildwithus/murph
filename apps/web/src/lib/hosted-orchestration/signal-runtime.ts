@@ -27,7 +27,11 @@ import {
 } from "../hosted-mailbox/runtime-access";
 import {
   hostedOnboardingError,
+  isHostedOnboardingError,
 } from "../hosted-onboarding/errors";
+import {
+  readGameChatAllowanceBorrowers,
+} from "../hosted-onboarding/member-access";
 import {
   ensureHostedWorkspace,
   type HostedWorkspaceRecord,
@@ -252,6 +256,24 @@ export async function signalHostedRuntimeRecheckRuntime(
     }),
     userId: input.userId,
   });
+}
+
+/** A committed billing or allowance change for this member. Game rooms that
+ * borrow its balance hold work on it too, so each is rechecked once first.
+ * The member's own recheck runs last and its errors reach the caller as before. */
+export async function signalHostedAllowanceRuntimeRecheck(
+  input: SignalHostedRuntimeControlInput,
+): Promise<HostedRuntimeSignalResult> {
+  const prisma = input.prisma ?? getPrisma();
+  for (const userId of await readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma })) {
+    try {
+      await signalHostedRuntimeRecheckRuntime({ ...input, prisma, userId });
+    } catch (error) {
+      // It lost runtime access after the read, so it has no held work to reopen.
+      if (!isHostedOnboardingError(error) || error.code !== "HOSTED_RUNTIME_USER_INACTIVE") throw error;
+    }
+  }
+  return await signalHostedRuntimeRecheckRuntime({ ...input, prisma });
 }
 
 export async function signalHostedRuntimeOwnerReleasedRuntime(

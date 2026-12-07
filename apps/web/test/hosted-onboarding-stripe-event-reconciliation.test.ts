@@ -56,7 +56,7 @@ const mocks = vi.hoisted(() => ({
   sendHostedStripePaymentNotificationEmail: vi.fn(),
   sendHostedSubscriptionCancellationEmailForMember: vi.fn(),
   signalHostedMemberActivationRuntimeWakeBestEffortResult: vi.fn(),
-  signalHostedRuntimeRecheckRuntime: vi.fn(),
+  signalHostedAllowanceRuntimeRecheck: vi.fn(),
   startStripeWorkflow: vi.fn(),
   stripe: {
     events: {
@@ -315,7 +315,7 @@ vi.mock(
 );
 
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
-  signalHostedRuntimeRecheckRuntime: mocks.signalHostedRuntimeRecheckRuntime,
+  signalHostedAllowanceRuntimeRecheck: mocks.signalHostedAllowanceRuntimeRecheck,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-workflow-start", () => ({
@@ -691,7 +691,7 @@ describe("hosted Stripe event reconciliation", () => {
       signalAccepted: true,
       workflowIdPresent: true,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockResolvedValue({
+    mocks.signalHostedAllowanceRuntimeRecheck.mockResolvedValue({
       signalAccepted: true,
       workflowId: "hosted-user-runtime:member_123",
     });
@@ -1141,7 +1141,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(mocks.findMemberForStripeCheckoutSession).not.toHaveBeenCalled();
     expect(mocks.prepareHostedLegacySyntheticFamilyCleanupTx).not.toHaveBeenCalled();
     expect(mocks.applyStripeCheckoutCompleted).not.toHaveBeenCalled();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       prisma: prisma.client,
       userId: "member_123",
@@ -1262,7 +1262,7 @@ describe("hosted Stripe event reconciliation", () => {
       ).toHaveBeenCalledOnce();
     });
     try {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     } finally {
       paymentNotification.resolve("sent");
       await expect(reconciliation).resolves.toMatchObject({
@@ -1286,7 +1286,7 @@ describe("hosted Stripe event reconciliation", () => {
       purchaseId: "hucp_purchase_123",
       wakeRequired: true,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockReturnValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockReturnValueOnce(
       runtimeRecheck.promise,
     );
 
@@ -1297,7 +1297,7 @@ describe("hosted Stripe event reconciliation", () => {
     });
 
     await vi.waitFor(() => {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     });
     try {
       expect(
@@ -1396,7 +1396,7 @@ describe("hosted Stripe event reconciliation", () => {
 
     expect(grantCount).toBe(1);
     expect(mocks.reconcileHostedUsageCreditStripeEvent).toHaveBeenCalledTimes(2);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       attemptCount: 7,
       processedAt: expect.any(Date),
@@ -1661,7 +1661,7 @@ describe("hosted Stripe event reconciliation", () => {
       memberIds: ["member_123"],
       prisma: prisma.client,
     });
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
     expect(mocks.signalHostedMemberActivationRuntimeWakeBestEffortResult)
       .toHaveBeenCalledTimes(2);
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
@@ -1712,7 +1712,7 @@ describe("hosted Stripe event reconciliation", () => {
     });
 
     expect(mocks.applyStripeDisputeUpdated).toHaveBeenCalledTimes(1);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       activationResultJson: {
         activationMailboxItemIds: ["mailbox_access_restored_dispute"],
@@ -1751,8 +1751,8 @@ describe("hosted Stripe event reconciliation", () => {
     })).resolves.toMatchObject({ status: "completed" });
 
     expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       prisma: prisma.client,
       userId: "member_123",
@@ -1832,7 +1832,7 @@ describe("hosted Stripe event reconciliation", () => {
           .mockRejectedValueOnce(new Error("payment notification unavailable"))
           .mockResolvedValueOnce("sent");
       }
-      mocks.signalHostedRuntimeRecheckRuntime
+      mocks.signalHostedAllowanceRuntimeRecheck
         .mockRejectedValueOnce(new Error("runtime unavailable"))
         .mockResolvedValueOnce({
           signalAccepted: true,
@@ -1860,7 +1860,7 @@ describe("hosted Stripe event reconciliation", () => {
 
       expect(mocks.reconcileHostedAiUsageGateForBillingModeChangeTx)
         .toHaveBeenCalledOnce();
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
       expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
       expect(mocks.sendHostedStripePaymentNotificationEmail).toHaveBeenCalledTimes(
         eventKind === "invoice" ? 2 : 0,
@@ -1989,7 +1989,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(grantCount).toBe(1);
     expect(mocks.stripe.events.retrieve).toHaveBeenCalledTimes(2);
     expect(mocks.reconcileHostedUsageCreditStripeEvent).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       attemptCount: 7,
       processedAt: expect.any(Date),
@@ -2200,7 +2200,7 @@ describe("hosted Stripe event reconciliation", () => {
         purchaseId: "hucp_purchase_123",
         wakeRequired: true,
       });
-    mocks.signalHostedRuntimeRecheckRuntime
+    mocks.signalHostedAllowanceRuntimeRecheck
       .mockRejectedValueOnce(new Error("Temporal unavailable"))
       .mockResolvedValueOnce({
         signalAccepted: true,
@@ -2227,7 +2227,7 @@ describe("hosted Stripe event reconciliation", () => {
       status: "completed",
     });
 
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       processedAt: expect.any(Date),
       status: HostedStripeEventStatus.completed,
@@ -2249,7 +2249,7 @@ describe("hosted Stripe event reconciliation", () => {
         purchaseId: "hucp_purchase_123",
         wakeRequired: true,
       });
-      mocks.signalHostedRuntimeRecheckRuntime.mockImplementation(
+      mocks.signalHostedAllowanceRuntimeRecheck.mockImplementation(
         async () => await new Promise<never>(() => {}),
       );
 
@@ -2267,7 +2267,7 @@ describe("hosted Stripe event reconciliation", () => {
       );
       await result;
 
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
         abortSignal: expect.objectContaining({ aborted: true }),
         prisma: prisma.client,
         userId: "member_123",
@@ -3371,7 +3371,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(mocks.applyStripeSubscriptionUpdated).not.toHaveBeenCalled();
     expect(mocks.writeHostedMemberStripeBillingTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedSubscriptionCancellationEmailForMember).not.toHaveBeenCalled();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
     expect(mocks.stripe.subscriptions.cancel).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toMatchObject({
       attemptCount: 1,

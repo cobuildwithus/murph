@@ -3,10 +3,15 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 import type { AssistantUsageRecord } from "@murphai/hosted-execution/assistant-usage";
 import { describe, expect, it, vi } from "vitest";
+import { readGameChatFundingRooms } from "@/src/lib/game/chat-access";
 import { claimHostedRuntime, retireHostedRuntime, releaseHostedRuntimeAfterRetirement } from "@/src/lib/hosted-execution/runtime-owner";
 import { readStrictHostedMemberAccess } from "@/src/lib/hosted-onboarding/member-access";
-import { readHostedAiUsageGate } from "@/src/lib/hosted-execution/usage-allowance";
+import { readHostedAiUsageGate, resolveHostedAiUsageGate } from "@/src/lib/hosted-execution/usage-allowance";
 import { recordHostedAiUsageRecordsAndSendLimitNotices } from "@/src/lib/hosted-execution/usage";
+import { appendHostedUsageCreditGrantTx } from "@/src/lib/hosted-execution/usage-credit-grant";
+import { lockHostedUsageCreditBeneficiaryTx } from "@/src/lib/hosted-execution/usage-credit-ledger";
+import { signalHostedAllowanceRuntimeRecheck } from "@/src/lib/hosted-orchestration/signal-runtime";
+import type { HostedRuntimeTemporalSignalClient } from "@/src/lib/hosted-orchestration/temporal-client";
 
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
 const databaseUrl = process.env.DATABASE_URL ?? "";
@@ -107,6 +112,97 @@ describe.skipIf(!enabled)("shared game allowance PostgreSQL", () => {
       await prisma.hostedRuntimeOwner.deleteMany({ where: { userId: { in: ids } } });
       await prisma.hostedThreadContainer.deleteMany({ where: { memberId: { in: ids } } });
       await prisma.hostedMember.deleteMany({ where: { id: { in: ids } } });
+      await prisma.$disconnect();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("wakes each room borrowing an announcement room once when credit lands there, and no other room", async () => {
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
+    const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+    const suffix = randomUUID();
+    const id = (role: string) => `wake_${role}_${suffix}`;
+    const [first, second, third, fourth, payer] = ["first", "second", "third", "fourth", "payer"].map(id);
+    const [primary, borrowOne, borrowTwo, paid, otherPrimary, otherBorrow] =
+      ["primary", "borrow_one", "borrow_two", "paid", "other_primary", "other_borrow"].map(id);
+    const people = [first, second, third, fourth, payer];
+    const rooms = [primary, borrowOne, borrowTwo, paid, otherPrimary, otherBorrow];
+    const gameIds = [id("game"), id("other_game")];
+    const now = new Date();
+    try {
+      await prisma.hostedMember.createMany({ data: [
+        ...people.map(memberId => ({ id: memberId, billingStatus: memberId === payer ? "active" as const : "canceled" as const })),
+        ...rooms.map(memberId => ({ id: memberId, billingStatus: "canceled" as const })),
+      ] });
+      const room = async (memberId: string, ownerMemberId: string, pair: string[]) => {
+        await prisma.hostedThreadContainer.create({ data: { memberId, ownerMemberId,
+          participants: { create: pair.map(participantMemberId => ({ participantMemberId,
+            handleLookupKey: `synthetic_${participantMemberId}`, firstSeenAt: now, lastSeenAt: now })) },
+        } });
+        await prisma.hostedThreadRoute.create({ data: { channel: "linq", containerMemberId: memberId,
+          threadLookupKey: `synthetic_${memberId}`, threadIdentityLookupKey: `synthetic_${memberId}` } });
+      };
+      for (const memberId of [primary, borrowOne, borrowTwo]) await room(memberId, first, [first, second]);
+      // Same pair, but its paying owner gives it its own balance.
+      await room(paid, payer, [first, second]);
+      for (const memberId of [otherPrimary, otherBorrow]) await room(memberId, third, [third, fourth]);
+      await prisma.gameProfile.createMany({ data: [first, second, third, fourth].map(memberId => ({
+        memberId, firstNameEncrypted: "synthetic-sealed", timeZone: "UTC",
+      })) });
+      for (const [gameId, chatContainerMemberId, pair] of [
+        [gameIds[0], primary, [first, second]], [gameIds[1], otherPrimary, [third, fourth]],
+      ] as const) {
+        await prisma.game.create({ data: { id: gameId, createdBy: pair[0], wordsOwnerMemberId: pair[0], status: "live",
+          chatContainerMemberId, terms: { v: 1, versions: [] }, termsWordsEncrypted: "synthetic-sealed",
+          players: { create: pair.map((memberId, seat) => ({ memberId, seat, joinedAt: new Date("2030-01-01T12:00:00Z"), timeZone: "UTC" })) },
+        } });
+      }
+      // The paid room is funded by the game too; only its own access stops it borrowing.
+      expect(Object.fromEntries(await readGameChatFundingRooms({ memberIds: rooms, now, prisma }))).toEqual({
+        [primary]: primary, [borrowOne]: primary, [borrowTwo]: primary, [paid]: primary,
+        [otherPrimary]: otherPrimary, [otherBorrow]: otherPrimary,
+      });
+
+      await resolveHostedAiUsageGate({ memberId: primary, now, prisma });
+      const period = await prisma.hostedAiUsagePeriod.findFirstOrThrow({ where: { memberId: primary } });
+      await prisma.hostedAiUsagePeriod.update({
+        where: { memberId_periodStart: { memberId: primary, periodStart: period.periodStart } },
+        data: { blockedAt: now, spentUsdMicros: period.limitUsdMicros },
+      });
+      for (const memberId of [primary, borrowOne, borrowTwo]) {
+        await expect(readHostedAiUsageGate({ memberId, now, prisma })).resolves.toMatchObject({
+          allowed: false, reason: "ai_usage_limit_exceeded",
+        });
+      }
+
+      await prisma.$transaction(async (tx) => {
+        await appendHostedUsageCreditGrantTx({
+          effectiveAt: now, grantUsdMicros: 2_000_000n,
+          lockedBeneficiary: await lockHostedUsageCreditBeneficiaryTx({ beneficiaryMemberId: primary, tx }),
+          semanticSourceKey: `synthetic-grant:${suffix}`,
+          source: { kind: "starter", sourceReferenceLookupKey: `synthetic-grant:${suffix}` },
+          tx,
+        });
+      });
+      for (const memberId of [primary, borrowOne, borrowTwo]) {
+        await expect(readHostedAiUsageGate({ memberId, now, prisma })).resolves.toMatchObject({ allowed: true });
+      }
+
+      const signaled: string[] = [];
+      const client: HostedRuntimeTemporalSignalClient = {
+        withAbortSignal: async (_abortSignal, fn) => await fn(),
+        withDeadline: async (_deadline, fn) => await fn(),
+        workflow: { signalWithStart: async (_type, options) => { signaled.push(options.workflowId); } },
+      };
+      await signalHostedAllowanceRuntimeRecheck({ client, prisma, userId: primary });
+      expect(signaled.at(-1)).toBe(`hosted-user-runtime:${primary}`);
+      expect(signaled.slice(0, -1).sort()).toEqual([borrowOne, borrowTwo].sort().map(memberId => `hosted-user-runtime:${memberId}`));
+    } finally {
+      await prisma.game.deleteMany({ where: { id: { in: gameIds } } });
+      await prisma.hostedUsageCreditGrant.deleteMany({ where: { beneficiaryMemberId: primary } });
+      await prisma.hostedUsageCreditEntry.deleteMany({ where: { beneficiaryMemberId: primary } });
+      await prisma.hostedThreadContainer.deleteMany({ where: { memberId: { in: rooms } } });
+      await prisma.hostedMember.deleteMany({ where: { id: { in: [...rooms, ...people] } } });
       await prisma.$disconnect();
       vi.unstubAllEnvs();
     }
