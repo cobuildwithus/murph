@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "r26.2"
-MODEL_SHA256 = "cdf36e2fd007efda0fac57f67e16257530376dbdff7007e5f55955eb687be854"
-REFERENCE_SHA256 = "2a0b30eab5ba93e7f82a4bcdc76738f4820bc0ab58ea0289f8c22f38df2550f7"
+VERSION = "r26.3"
+MODEL_SHA256 = "8bf10c42f9ebe70f04d973fb1e2b438d2434513a4567409a8864b8f5c2d15f7a"
+REFERENCE_SHA256 = "06042b6df4e8ed3ce289b3e0531da752c679c900d17d94388c2d30663320f676"
 
 
 TARGETS_SHA256 = "8db80e0698be703d44666645efe62cce318730dfa9aa7cf1cf5ef220d157dd97"
@@ -54,7 +54,7 @@ def list_targets(study, questions):
 def release_cases(study):
     receipt = json.loads((study / "qa/freeze.json").read_bytes())
     if receipt["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.2")
+        raise ValueError(f"Expected frozen release {VERSION}")
     digest = hashlib.sha256()
     for path in sorted((study / "model").iterdir()):
         if path.is_file():
@@ -68,12 +68,13 @@ def release_cases(study):
     if golden != json.loads(raw):
         raise ValueError("Golden files differ from frozen reference")
     cases = [row for rows in golden.values() for row in rows]
-    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 2444
+    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 3286
             and len(golden.get("round25.json", [])) == 147
             and len(golden.get("round26.json", [])) == 98
             and len(golden.get("round261.json", [])) == 768
-            and len(golden.get("round262.json", [])) == receipt["new_reference_histories"] == 360):
-        raise ValueError("Expected 2444 distinct cases, including 147 R25, 98 R26, 768 R26.1 and 360 R26.2 histories")
+            and len(golden.get("round262.json", [])) == 360
+            and len(golden.get("round263.json", [])) == receipt["new_reference_histories"] == 842):
+        raise ValueError("Expected 3286 distinct cases, including 147 R25, 98 R26, 768 R26.1, 360 R26.2 and 842 R26.3 histories")
     if not all(any(r["history"].values()) and r["expected"]["version"] == VERSION for r in cases):
         raise ValueError(f"Every history must be nonempty and scored with {VERSION}")
     return cases
@@ -86,7 +87,7 @@ def main(study):
     from hazard import BACKGROUND
 
     if age.M["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.2")
+        raise ValueError(f"Expected frozen release {VERSION}")
 
     web = Path(__file__).resolve().parents[2]
     def write(path, data):

@@ -1,5 +1,5 @@
 import { completeWear, durations, stepWear, type WearBySource, type WearDates } from "./wear-days";
-import { comparableLabSpecimen, labDraw, latestDraw, latestAcquisitions, labSamples, representativeDraw, resolvedSample, sameLabSample, type LabDraw as Candidate } from "./lab-draws";
+import { comparableLabSpecimen, labDraw, latestReading, latestAcquisitions, labSamples, representativeDraw, resolvedSample, sameLabSample, type LabDraw as Candidate, type RowReading } from "./lab-draws";
 import {
   between,
   interp,
@@ -363,9 +363,6 @@ function unit(x: unknown) {
     .replace(/[µμ]/g, "u")
     .replaceAll(" ", "");
 }
-function last(rows: Candidate[]) {
-  return latestDraw(rows)?.value ?? null;
-}
 function validLabValue(key: string, v: number, profile: Observation) {
   if (key === "crp") return v <= model.policy.protocol.crp_max;
   if (["hdl", "total_cholesterol"].includes(key))
@@ -414,11 +411,15 @@ function lipidPairs(components: (Candidate & { marker: string })[], labs: Map<st
       reported: "",
       revision: -1,
       value,
+      // No record holds this value, and the HDL result's verdict is not a verdict on it.
+      flag: null,
+      workedOut: true,
     };
     labs.set("non_hdl", [...(labs.get("non_hdl") ?? []), candidate]);
   }
 }
-export function labValues(data: MemberEvidence, at: string) {
+/** Each lab row's newest valid draw: its value, and what its copies say to the rule for a flagged result. */
+export function labReadings(data: MemberEvidence, at: string) {
   const labs = new Map<string, Candidate[]>(),
     components: (Candidate & { marker: string })[] = [];
   for (const r of data.labs ?? []) {
@@ -437,7 +438,18 @@ export function labValues(data: MemberEvidence, at: string) {
       components.push({ ...candidate, marker: key });
   }
   lipidPairs(components, labs);
-  return Object.fromEntries([...labs].map(([k, rows]) => [k, last(rows)])) as Record<string, number | null>;
+  const values: Record<string, number | null> = {},
+    readings: Record<string, RowReading> = {};
+  for (const [key, rows] of labs) {
+    const { draw, reading } = latestReading(rows);
+    values[key] = draw?.value ?? null;
+    // The published LDL row is `ldl_c`. The row named `ldl` reads the lipid bridge's own acquisition.
+    if (reading) readings[key === "ldl" ? "ldl_c" : key] = reading;
+  }
+  return { values, readings };
+}
+export function labValues(data: MemberEvidence, at: string) {
+  return labReadings(data, at).values;
 }
 /** Freeze the selected specimen's reference at its first eligible disclosure, including after correction. */
 export function rdwDisclosure(data: MemberEvidence, at: string) {
@@ -737,7 +749,7 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
   const ci = history.filter((r) => effectiveAnswer(r, at));
   const recent = ci.filter((r) => distance(at, rowDay(r)) <= model.policy.protocol.check_valid_days);
   const result: Rows = {},
-    labs = labValues(data, at),
+    { values: labs, readings } = labReadings(data, at),
     limit = restrictions(data.profile);
   function add(k: string, x: unknown, q = 1) {
     const v = number(x);
@@ -783,5 +795,5 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
       );
   habitualFactors(ci, recent, at, age, sex, add, result, swap);
   if (!legacy) adjustDiastolic(result, bp, age, data);
-  return { result, ci, labs };
+  return { result, ci, labs, readings };
 }

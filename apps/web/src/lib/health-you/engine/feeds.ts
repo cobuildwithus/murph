@@ -71,6 +71,12 @@ export function adapt(member: Observation, history: Observation = {}): MemberEvi
   const profile = demographics(member);
   const result: MemberEvidence = { profile, joined: day(member.joined) || undefined };
   for (const k of families) result[k] = [...records(history[k]), ...records(member[k])];
+  // The ranges of rows the model works out are pooled, the history's listed first.
+  const ranges: Record<string, unknown[]> = {};
+  for (const source of [history, member])
+    for (const [key, entries] of Object.entries(isObject(source.row_ranges) ? source.row_ranges : {}))
+      if (Array.isArray(entries)) (ranges[key] ??= []).push(...entries);
+  if (Object.keys(ranges).length) result.row_ranges = ranges;
   const context = (r: Observation, key: string) => result.feed_context!.push({ ...r, context_key: key });
   result.wear_days = result.wear_days!.filter(
     (r) =>

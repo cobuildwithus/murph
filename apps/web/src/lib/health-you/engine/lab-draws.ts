@@ -15,6 +15,13 @@ function labInstant(stamp: string) {
   return stamp.includes("T") ? (normalizeStrictIsoTimestamp(stamp) ?? "") : "";
 }
 
+/** The app's verdict for a result, behind its High and Low words. Any other value says nothing. */
+export type RangeFlag = "high" | "low" | "normal";
+function rangeFlag(row: Observation): RangeFlag | null {
+  const flag = row.range_flag;
+  return flag === "high" || flag === "low" || flag === "normal" ? flag : null;
+}
+
 export function labDraw(row: Observation, value: number | null) {
   const raw = String(row.collected_at ?? "");
   const instant = labInstant(raw);
@@ -31,6 +38,9 @@ export function labDraw(row: Observation, value: number | null) {
     reported: labInstant(reported) || reported,
     revision: number(row.revision) ?? 0,
     value,
+    flag: rangeFlag(row),
+    /** The model worked this value out from other results, so no record holds it. */
+    workedOut: false,
   };
 }
 export type LabDraw = ReturnType<typeof labDraw>;
@@ -113,6 +123,27 @@ export function representativeDraw<T extends LabDraw>(rows: T[]) {
 }
 
 export function latestDraw<T extends LabDraw>(rows: T[], requireSameSpecimen = false) {
+  return latestReading(rows, requireSameSpecimen).draw;
+}
+
+/**
+ * What a blood row's own result says to the rule that a flagged result earns no years: the value it holds, whether
+ * the app flags it high or low, and whether the model worked it out. A row the model works out is read against
+ * `row_ranges` instead.
+ */
+export type RowReading = { value: number; flagged: boolean } | "workedOut";
+
+/**
+ * The newest valid draw and what its tied copies say. The copies that carry a verdict must all carry the same one;
+ * a copy that says nothing is ignored.
+ */
+export function latestReading<T extends LabDraw>(rows: T[], requireSameSpecimen = false) {
   const winners = latestAcquisitions(resolvedDraws(rows), requireSameSpecimen);
-  return representativeDraw(winners);
+  const draw = representativeDraw(winners);
+  if (!draw || draw.value === null) return { draw };
+  const verdicts = new Set(winners.flatMap((row) => (row.flag ? [row.flag] : [])));
+  const reading: RowReading = winners.every((row) => row.workedOut)
+    ? "workedOut"
+    : { value: draw.value, flagged: verdicts.size === 1 && !verdicts.has("normal") };
+  return { draw, reading };
 }
