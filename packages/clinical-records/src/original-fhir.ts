@@ -95,109 +95,13 @@ export function clinicalSearchPageComparison(text: string): string {
   }
   const links = root.get("link");
   if (Array.isArray(links)) {
-    const retained = links.filter(link => !isIncidentalSearchLink(link));
+    const retained = links.filter(link => !(link instanceof Map && link.size === 2 && typeof link.get("url") === "string"
+      && (link.get("relation") === "self" || link.get("relation") === "next")));
     if (retained.length) root.set("link", retained);
     else root.delete("link");
   }
   omitEphemeralEntryUrls(root);
   return canonical(root);
-}
-
-const ALLOWED_BOUNDED_BUNDLE_KEYS = new Set(["resourceType", "type", "id", "meta", "link", "total", "entry"]);
-const NON_NEGATIVE_INTEGER_TOKEN = /^(?:0|[1-9]\d*)$/u;
-
-function isIncidentalSearchLink(link: Value): boolean {
-  return link instanceof Map && link.size === 2 && typeof link.get("url") === "string"
-    && (link.get("relation") === "self" || link.get("relation") === "next");
-}
-
-function isNonNegativeIntegerValue(value: Value): value is { numericToken: string } {
-  return value !== null && typeof value === "object" && "numericToken" in value
-    && NON_NEGATIVE_INTEGER_TOKEN.test(value.numericToken);
-}
-
-function hasOnlyIncidentalBoundedEnvelope(root: Map<string, Value>): boolean {
-  for (const key of root.keys()) {
-    if (!ALLOWED_BOUNDED_BUNDLE_KEYS.has(key)) return false;
-  }
-  const id = root.get("id");
-  if (id !== undefined && typeof id !== "string") return false;
-  const meta = root.get("meta");
-  if (meta !== undefined) {
-    if (!(meta instanceof Map)) return false;
-    for (const [key, val] of meta) {
-      if (key !== "lastUpdated" || typeof val !== "string") return false;
-    }
-  }
-  const links = root.get("link");
-  if (links !== undefined && (!Array.isArray(links) || !links.every(isIncidentalSearchLink))) return false;
-  const total = root.get("total");
-  if (total !== undefined && !isNonNegativeIntegerValue(total)) return false;
-  return true;
-}
-
-function readSearchsetBundleRoot(text: string): Map<string, Value> | null {
-  let root: Value;
-  try { root = readOriginalJson(text); } catch { return null; }
-  return root instanceof Map && root.get("resourceType") === "Bundle" && root.get("type") === "searchset" ? root : null;
-}
-
-function extractSearchEntryKey(entry: Value): string | null {
-  if (!(entry instanceof Map)) return null;
-  const resource = entry.get("resource");
-  if (!(resource instanceof Map)) return null;
-  const type = resource.get("resourceType");
-  const id = resource.get("id");
-  if (typeof type !== "string" || !type || type === "OperationOutcome" || typeof id !== "string" || !id) return null;
-  return `${type}/${id}`;
-}
-
-function isZeroOrAbsentTotal(total: Value | undefined): boolean {
-  return total === undefined || (isNonNegativeIntegerValue(total) && total.numericToken === "0");
-}
-
-/**
- * Exhaustive bounded-window searchset evidence: returns null on invalid or
- * ambiguous JSON, unexpected Bundle metadata/extensions, OperationOutcome,
- * unidentified resources, or duplicate Type/id identities. Preserves every
- * normalized entry envelope (including non-ephemeral fullUrl/issuer links).
- */
-export function clinicalBoundedWindowEntries(text: string): ReadonlyMap<string, string> | null {
-  const root = readSearchsetBundleRoot(text);
-  if (!root || !hasOnlyIncidentalBoundedEnvelope(root)) return null;
-  const entries = root.get("entry");
-  if (entries === undefined) return isZeroOrAbsentTotal(root.get("total")) ? new Map() : null;
-  if (!Array.isArray(entries)) return null;
-  if (entries.length === 0) return isZeroOrAbsentTotal(root.get("total")) ? new Map() : null;
-  omitEphemeralEntryUrls(root);
-  const result = new Map<string, string>();
-  for (const entry of entries) {
-    const key = extractSearchEntryKey(entry);
-    if (!key || result.has(key)) return null;
-    result.set(key, canonical(entry));
-  }
-  return result;
-}
-
-/**
- * Indexes normalized searchset entries from a keeper page using the same entry
- * canonicalization as `clinicalBoundedWindowEntries`. Skips OperationOutcome
- * entries and marks duplicate Type/id identities as null (ambiguous).
- */
-export function indexClinicalSearchEntries(text: string): ReadonlyMap<string, string | null> | null {
-  const root = readSearchsetBundleRoot(text);
-  if (!root) return null;
-  const entries = root.get("entry");
-  if (entries === undefined) return new Map();
-  if (!Array.isArray(entries)) return null;
-  omitEphemeralEntryUrls(root);
-  const result = new Map<string, string | null>();
-  for (const entry of entries) {
-    const key = extractSearchEntryKey(entry);
-    if (!key) continue;
-    result.set(key, result.has(key) ? null : canonical(entry));
-  }
-  return result;
 }
 
 // Only unreferenced, Bundle-local UUIDs on uniquely identified resources are incidental.

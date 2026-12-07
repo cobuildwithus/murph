@@ -1127,10 +1127,16 @@ checkpoints can advance or disappear independently.
 
 Each run that publishes evidence adds a private ledger file. A published batch
 can add an empty change row. A proved repeat that reuses existing evidence adds
-no row or shard. Published receipts remain available by their original run ID,
-except that a superseded zero-effect pre-repeat-elision SMART run retired by
-the one-time duplicate clinical raw cleanup reads like a proved repeat, loses
-run-ID lookup, and loses replay protection for re-supplied input.
+no row or shard. Published receipts remain available by their original run ID.
+A clinical raw batch may carry `retired.json`
+(`murph.clinical-raw-retirement.v1`). It binds the batch manifest's digest and
+lists manifest resource files and downloaded attachments that were deleted as
+copies of evidence kept elsewhere on the same connection, or as search pages
+that hold no resources. Validation accepts
+those listed files as absent; every other manifest rule still applies. The
+one-time hosted pass that writes it retires only pre-repeat-elision copies that
+no event revision, receipt, repeat locator, active enrichment job or minimized
+document names.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before
 the batch can proceed. Deploy Core

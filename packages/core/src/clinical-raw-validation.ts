@@ -1,5 +1,10 @@
 import path from "node:path";
-import { clinicalFhirManifestPathSchema, clinicalRawManifestSchema } from "@murphai/clinical-records";
+import {
+  CLINICAL_RAW_RETIREMENT_FILENAME,
+  clinicalFhirManifestPathSchema,
+  clinicalRawManifestSchema,
+  clinicalRawRetirementSchema,
+} from "@murphai/clinical-records";
 import { readJsonFile } from "./fs.ts";
 import { safeStatAndHashVaultFile } from "./raw-artifact-integrity.ts";
 import type { ValidationIssue } from "./types.ts";
@@ -56,7 +61,11 @@ export async function validateClinicalRawSnapshot(
       artifacts.push({ relativePath: `${directory}/${attachment.relativePath}`, sha256: attachment.sha256, byteSize: attachment.byteLength });
     }
   }
-  const boundFiles = new Set([manifestPath, ...artifacts.map(artifact => artifact.relativePath)]);
+  const retirementPath = `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`;
+  const retired = rawFiles.includes(retirementPath)
+    ? await readRetiredPaths(vaultRoot, manifestPath, retirementPath, directory, artifacts, invalid)
+    : new Set<string>();
+  const boundFiles = new Set([manifestPath, retirementPath, ...artifacts.map(artifact => artifact.relativePath)]);
   for (const relativePath of rawFiles) {
     if (relativePath.startsWith(`${directory}/`) && !boundFiles.has(relativePath)) {
       invalid("Clinical raw artifact is not bound by its snapshot manifest.", relativePath);
@@ -66,15 +75,61 @@ export async function validateClinicalRawSnapshot(
     artifacts.push({ relativePath: manifest.batch.previous.manifestPath, sha256: manifest.batch.previous.sha256 });
   }
   for (const artifact of artifacts) {
-    const actual = await safeStatAndHashVaultFile(vaultRoot, artifact.relativePath);
-    if (actual.kind === "invalid") {
-      issues.push({ severity: "error", code: actual.code, message: actual.message, path: artifact.relativePath });
-    } else if (actual.kind === "missing") {
-      issues.push({ severity: "error", code: "RAW_REFERENCE_MISSING", message: "Clinical manifest evidence is missing.", path: artifact.relativePath });
-    } else if (actual.integrity.sha256 !== artifact.sha256
-      || (artifact.byteSize !== undefined && actual.integrity.byteSize !== artifact.byteSize)) {
-      invalid("Clinical manifest evidence bytes or sha256 do not match.", artifact.relativePath);
-    }
+    const issue = await checkArtifact(vaultRoot, artifact, retired);
+    if (issue) issues.push(issue);
   }
   return issues;
+}
+
+/** A listed file must hold its manifest bytes; it may be absent only when its batch's retirement record lists it. */
+async function checkArtifact(
+  vaultRoot: string,
+  artifact: { relativePath: string; sha256: string; byteSize?: number },
+  retired: ReadonlySet<string>,
+): Promise<ValidationIssue | null> {
+  const actual = await safeStatAndHashVaultFile(vaultRoot, artifact.relativePath);
+  if (actual.kind === "invalid") {
+    return { severity: "error", code: actual.code, message: actual.message, path: artifact.relativePath };
+  }
+  if (actual.kind === "missing") {
+    return retired.has(artifact.relativePath)
+      ? null
+      : { severity: "error", code: "RAW_REFERENCE_MISSING", message: "Clinical manifest evidence is missing.", path: artifact.relativePath };
+  }
+  if (actual.integrity.sha256 !== artifact.sha256
+    || (artifact.byteSize !== undefined && actual.integrity.byteSize !== artifact.byteSize)) {
+    return { severity: "error", code: "RAW_MANIFEST_INVALID", message: "Clinical manifest evidence bytes or sha256 do not match.", path: artifact.relativePath };
+  }
+  return null;
+}
+
+/**
+ * A retirement record names manifest artifacts that were removed as copies of
+ * evidence kept elsewhere. It must bind this manifest's bytes and list only its
+ * resource files and downloaded attachments; anything else invalidates it.
+ */
+async function readRetiredPaths(
+  vaultRoot: string,
+  manifestPath: string,
+  retirementPath: string,
+  directory: string,
+  artifacts: ReadonlyArray<{ relativePath: string }>,
+  invalid: (message: string, artifactPath?: string) => void,
+): Promise<Set<string>> {
+  let parsed: ReturnType<typeof clinicalRawRetirementSchema.safeParse>;
+  try {
+    parsed = clinicalRawRetirementSchema.safeParse(await readJsonFile(vaultRoot, retirementPath));
+  } catch {
+    invalid("Clinical raw retirement record could not be read.", retirementPath);
+    return new Set();
+  }
+  const manifestFile = await safeStatAndHashVaultFile(vaultRoot, manifestPath);
+  const listed = new Set(artifacts.map(artifact => artifact.relativePath));
+  const retired = new Set(parsed.success ? parsed.data.files.map(file => `${directory}/${file}`) : []);
+  if (!parsed.success || manifestFile.kind !== "ok" || manifestFile.integrity.sha256 !== parsed.data.manifestSha256
+    || retired.size !== parsed.data.files.length || [...retired].some(file => !listed.has(file))) {
+    invalid("Clinical raw retirement record does not match its snapshot manifest.", retirementPath);
+    return new Set();
+  }
+  return retired;
 }
