@@ -1,7 +1,5 @@
-import {
-  assertCurrentManualMealPhotoUploadAuthorityTx,
-  readAndValidateManualMealPhotoUpload,
-} from "@/src/lib/device-sync/meal-photo-capture";
+import { assertCurrentCompanionUploadAuthorityTx } from "@/src/lib/device-sync/companion-upload-request";
+import { readAndValidateManualMealPhotoUpload } from "@/src/lib/device-sync/meal-photo-capture";
 import { ingestCompanionMealPhoto } from "@/src/lib/device-sync/meal-photo-ingestion";
 import { jsonOk, withJsonError } from "@/src/lib/device-sync/settings-http";
 import {
@@ -24,7 +22,7 @@ export const POST = withJsonError(async (request: Request) => {
 
   return jsonOk(await ingestCompanionMealPhoto({
     assertCurrentAuthorityTx: async (tx) =>
-      await assertCurrentManualMealPhotoUploadAuthorityTx({
+      await assertCurrentCompanionUploadAuthorityTx({
         auth,
         prisma: tx,
       }),

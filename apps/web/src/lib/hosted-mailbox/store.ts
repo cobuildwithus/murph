@@ -1023,13 +1023,21 @@ async function appendHostedMailboxEnvelopeInternalTx(input: {
   return result;
 }
 
-export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
-  envelope: HostedExecutionMealPhotoCapturedWake;
+/**
+ * Appends the wake for one staged app upload. Each attempt stages its own
+ * object, so a retry of the same upload re-appends the first accepted wake and
+ * its staging instead of conflicting on the new staging key.
+ */
+export async function appendHostedStagedUploadMailboxEnvelopeTx<
+  TWake extends HostedMailboxProducerEnvelope,
+>(input: {
+  envelope: TWake;
   prepared: PreparedHostedMailboxItemAppendCrypto;
+  sameUpload(existing: HostedExecutionWake): existing is TWake;
   tx: HostedMailboxMutationTx;
 }): Promise<AppendHostedMailboxItemResult & {
-  claimedMealPhotoKey: string;
-  captureReceipt?: { captureId: string; capturedAt: string };
+  accepted: TWake;
+  existing: HostedExecutionWake | null;
 }> {
   await acquireHostedMailboxDedupeAppendLockTx({
     dedupeKey: input.envelope.eventId,
@@ -1041,18 +1049,31 @@ export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
     prisma: input.tx,
     userId: input.envelope.userId,
   });
-  const canonicalEnvelope = existing?.kind === "meal-photo.captured"
-    && hasSameMealPhotoCapture(existing, input.envelope)
-    ? existing
-    : input.envelope;
+  const accepted = existing && input.sameUpload(existing) ? existing : input.envelope;
   const appended = await appendHostedMailboxEnvelopeWithPreparedCryptoTx({
-    envelope: canonicalEnvelope,
+    envelope: accepted,
     prepared: input.prepared,
     tx: input.tx,
   });
+  return { ...appended, accepted, existing };
+}
+
+export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
+  envelope: HostedExecutionMealPhotoCapturedWake;
+  prepared: PreparedHostedMailboxItemAppendCrypto;
+  tx: HostedMailboxMutationTx;
+}): Promise<AppendHostedMailboxItemResult & {
+  claimedMealPhotoKey: string;
+  captureReceipt?: { captureId: string; capturedAt: string };
+}> {
+  const { accepted, existing, ...appended } = await appendHostedStagedUploadMailboxEnvelopeTx({
+    ...input,
+    sameUpload: (existing): existing is HostedExecutionMealPhotoCapturedWake =>
+      existing.kind === "meal-photo.captured" && hasSameMealPhotoCapture(existing, input.envelope),
+  });
   return {
     ...appended,
-    claimedMealPhotoKey: canonicalEnvelope.mealPhoto.mealPhotoKey,
+    claimedMealPhotoKey: accepted.mealPhoto.mealPhotoKey,
     // A retry may render an edited version of a photo whose first response was
     // lost. Preserve strict payload binding, but let its authenticated owner
     // recover the original acceptance without replacing or re-enqueuing it.
@@ -1489,6 +1510,25 @@ export async function hasHostedMailboxAutomationEngagementSince(input: {
   });
 
   return row !== null;
+}
+
+/** Counts a member's recent items from one producer; a retry of `excludeDedupeKey` is not new. */
+export async function countRecentHostedMailboxItems(input: {
+  dedupeKeyPrefix: string;
+  excludeDedupeKey: string;
+  kind: HostedExecutionWake["kind"];
+  prisma?: HostedMailboxStoreClient;
+  since: Date;
+  userId: string;
+}): Promise<number> {
+  return (input.prisma ?? getPrisma()).hostedMailboxItem.count({
+    where: {
+      createdAt: { gte: input.since },
+      dedupeKey: { not: input.excludeDedupeKey, startsWith: input.dedupeKeyPrefix },
+      kind: input.kind,
+      userId: input.userId,
+    },
+  });
 }
 
 export async function readHostedMailboxItemByDedupeKey(input: {

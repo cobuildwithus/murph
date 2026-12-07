@@ -107,6 +107,24 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 | POST `message-preference` | `{ mode }` | `{ messageMode }` |
 | GET `processor-approvals` | — | `{ processors: [{ id, name, purpose, version, approved }], alsoUsed: [{ id, name, purpose }] }` |
 | POST `processor-approvals/[id]` | `{ version, approved: boolean }` | `{ processors: [{ id, name, purpose, version, approved }] }` |
+| POST `lab-results` | raw PDF, JPEG or PNG bytes; header `Idempotency-Key: <UUID>` | 202 `{ accepted: true, duplicate }` |
+
+`lab-results` sends one lab report to Murph as if the member had texted it.
+Web types the file from its bytes, ignoring the declared content type, stages
+it encrypted and appends a turn with the line "Here are my lab results." on the
+member's direct route. Murph reads it through the ordinary inbox attachment
+path and replies there. On iMessage and Telegram the turn joins the member's
+texted conversation; on email it starts a new one, as a new email does. The app
+sends photos as JPEG because Murph cannot read HEIC. The cap is 4 MiB because
+Vercel's request body limit is 4.5 MB; the app offers texting for larger files.
+A member can send 20 files an hour. A retry with the same key and file returns
+`duplicate: true` and sends nothing again. Bearer and launch consent failures
+use the shared companion errors. Otherwise: 400 `LAB_FILE_UPLOAD_INVALID`
+(missing or non-UUID key), 409 `LAB_FILE_DIRECT_ROUTE_REQUIRED`, 413
+`LAB_FILE_TOO_LARGE`, 415 `LAB_FILE_TYPE_UNSUPPORTED`, 422
+`LAB_FILE_DEDUPE_CONFLICT` (key reused for a different file), 429
+`LAB_FILE_RATE_LIMITED` and 503 `LAB_FILE_STORAGE_UNAVAILABLE` (storage is down
+or not set up); 429 and 503 are retryable.
 
 On a start response requiring named approval, the app fetches the current list,
 displays one tick per named company and sends one decision per request. It
