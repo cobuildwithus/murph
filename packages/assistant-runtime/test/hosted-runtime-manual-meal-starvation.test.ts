@@ -295,7 +295,11 @@ test.each((["pending", "dirty-ack", "continuation", "retained-dirty-ack", "retai
             redactedJson: expect.objectContaining({ dirtyAckRecordedCount: 1,
               retainedMailboxOwnerPresent: true, stillDirty: false }) }),
         ]));
-        expect(pending.some((item) => item.wake.kind === "device-sync.wake")).toBe(true);
+        if (shape === "retained-due-dirty-ack") {
+          expect(pending.some((item) => item.wake.kind === "device-sync.wake")).toBe(false);
+        } else {
+          expect(pending.some((item) => item.itemId === deviceItem.id)).toBe(true);
+        }
       }
       if (shape === "retained-future-dirty-ack") {
         // Real photo intake also installs the ordinary future managed automations
