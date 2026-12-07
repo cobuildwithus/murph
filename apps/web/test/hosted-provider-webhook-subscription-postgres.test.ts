@@ -65,6 +65,7 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
       "Provider webhook subscriptions no longer match Murph's code-owned lists, so Murph misses webhooks it acts on.",
       "Stripe: the webhook lacks 4 types Murph acts on: payment_intent.canceled, payment_intent.payment_failed, payment_intent.processing, payment_intent.succeeded.",
       "Telegram: could not read the webhook subscription.",
+      "Run `pnpm --dir apps/web provider-webhooks:sync` with production credentials to see the diff, then add --apply to register the lists.",
       `Checked ${NOW.toISOString()}.`,
     ]);
 

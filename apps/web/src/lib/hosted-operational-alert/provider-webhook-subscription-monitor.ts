@@ -6,13 +6,16 @@ import { runHostedOperationalEmailIncident, type HostedOperationalAlertMonitorSp
   type HostedOperationalAlertPrismaClient, type HostedOperationalAlertSend } from "./incident-email-monitor";
 import {
   describeProviderWebhookProblem,
+  PROVIDER_WEBHOOK_SYNC_COMMAND,
   readProviderWebhookSubscriptionHealth,
   type ProviderWebhookAdapter,
+  type ProviderWebhookEnv,
   type ProviderWebhookSubscriptionHealth,
 } from "./provider-webhook-subscriptions";
 
 function buildSpec(input: {
   adapters?: readonly ProviderWebhookAdapter[];
+  env: ProviderWebhookEnv;
   signal?: AbortSignal;
 }): HostedOperationalAlertMonitorSpec<ProviderWebhookSubscriptionHealth, HostedOperationalAlertPrismaClient> {
   return {
@@ -29,7 +32,7 @@ function buildSpec(input: {
       stateInvalidCode: "PROVIDER_WEBHOOKS_STATE_INVALID", stateInvalidMessage: "Provider webhook alert state is invalid.",
       unknownSendErrorCode: "PROVIDER_WEBHOOKS_SEND_FAILED",
     },
-    readHealth: ({ now }) => readProviderWebhookSubscriptionHealth({ adapters: input.adapters, now, signal: input.signal }),
+    readHealth: ({ now }) => readProviderWebhookSubscriptionHealth({ ...input, now }),
     buildDetails: ({ health, incidentId, now, phase, message }) => ({
       schema: "murph.provider-webhook-subscription-alert.v1", health,
       incidentId, phase, lastEvaluatedAt: now.toISOString(), message: message ?? null,
@@ -37,6 +40,7 @@ function buildSpec(input: {
     buildMessage: ({ health, now, notificationKind }) => [
       `${notificationKind === "reminder" ? "Reminder: " : ""}Provider webhook subscriptions no longer match Murph's code-owned lists, so Murph misses webhooks it acts on.`,
       ...health.problems.map(describeProviderWebhookProblem),
+      `Run \`${PROVIDER_WEBHOOK_SYNC_COMMAND}\` with production credentials to see the diff, then add --apply to register the lists.`,
       `Checked ${now.toISOString()}.`,
     ].join("\n"),
   };
@@ -44,17 +48,18 @@ function buildSpec(input: {
 
 export async function runHostedProviderWebhookSubscriptionAlertMonitor(input: {
   adapters?: readonly ProviderWebhookAdapter[];
-  env?: Readonly<Record<string, string | undefined>>;
+  env?: ProviderWebhookEnv;
   now?: Date;
   prisma?: HostedOperationalAlertPrismaClient;
   sendAlert?: HostedOperationalAlertSend;
   signal?: AbortSignal;
 } = {}) {
-  const alertConfig = readHostedRuntimeLatencyAlertConfig(input.env ?? process.env);
+  const env = input.env ?? process.env;
+  const alertConfig = readHostedRuntimeLatencyAlertConfig(env);
   if (!alertConfig) return { configured: false, outcome: "disabled" as const };
   const now = input.now ?? new Date();
   const prisma = input.prisma ?? getPrisma();
-  const spec = buildSpec(input);
+  const spec = buildSpec({ adapters: input.adapters, env, signal: input.signal });
   const health = await spec.readHealth({ now, prisma });
   return { configured: true, ...await runHostedOperationalEmailIncident({
     alertConfig, initialHealth: health, initialNow: now, now: input.now,

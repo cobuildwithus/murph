@@ -1622,13 +1622,21 @@ with a compatible build. No production activation or rollback is implied by a PR
 - The same `RESEND_API_KEY`, `HOSTED_LINQ_ALERT_EMAIL_FROM`, and
   `HOSTED_LINQ_ALERT_EMAILS` configuration enables Stripe failure alerts and
   positive-payment notifications. No time-zone setting is required. The
-  production Stripe webhook endpoint is configured by hand and must subscribe
-  to every type in `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
+  production Stripe webhook endpoint must subscribe to every type in
+  `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
   (`packages/hosted-execution/src/provider-webhook-events.ts`), the same list the
   local `stripe listen --events` listener forwards. A static test fails when
   code handles a type the list omits. The five-minute alert cron compares the
   live endpoint, the Linq subscription and the Telegram webhook with their
-  code-owned lists and opens one operator incident naming every gap. The minute
+  code-owned lists and opens one operator incident naming every gap. To fix a
+  gap, run `pnpm --dir apps/web provider-webhooks:sync` with production
+  `STRIPE_SECRET_KEY`, `LINQ_API_TOKEN`, `TELEGRAM_BOT_TOKEN`,
+  `TELEGRAM_WEBHOOK_SECRET` and `HOSTED_ONBOARDING_PUBLIC_BASE_URL` in the
+  environment. It only reads and prints each provider's diff; add `--apply` to
+  write the code-owned lists (Stripe `enabled_events`, the Linq subscription's
+  events and version, and Telegram `setWebhook` with url, secret and
+  `allowed_updates`). It never creates an endpoint, because a new one has a new
+  signing secret. The minute
   Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
   from Stripe after a two-minute grace, emailing that the webhook was missed.
   In live mode the same cron also lists every handled type Stripe created
