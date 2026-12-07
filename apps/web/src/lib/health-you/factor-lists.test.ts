@@ -769,6 +769,21 @@ it("reads an eGFR worked out from newer creatinine against its lab's own range, 
   expect(toneAt(flagged.bar!)).toBe("near");
 });
 
+it("draws no band on a row or its result for a value on a limit its lab leaves out, which its flag puts outside", () => {
+  const views = (value: number) => buildViews(input(oneLab("apob", "mg/dL", value), date,
+    [labDraw("apob", value, "mg/dL", { high: 90, exclusive: true })]));
+  // Under "<90", 90 is high, and a band would draw it on its green edge.
+  const on = views(90);
+  expect(on.markers.apob).toMatchObject({ flag: "high", labRange: null });
+  const row = on.you.factors.find(f => f.key === "apob")!;
+  expect(row.list).toBe("needsWork");
+  expect(labels(row) ?? []).not.toContain("90");
+  // Under it, the band is drawn on both.
+  const under = views(89);
+  expect(under.markers.apob).toMatchObject({ flag: "normal", labRange: { high: 90 } });
+  expect(labels(under.you.factors.find(f => f.key === "apob")!)).toEqual(["90"]);
+});
+
 it("draws a lab's range on a bar the engine charges, off only from where a result costs a year", () => {
   // At 55 a lone ApoB result's cost rounds to a year from 143.12 on a bar from 40 to 160. The lab's limit is under 90.
   for (const value of [80, 110]) {

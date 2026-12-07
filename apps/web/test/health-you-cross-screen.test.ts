@@ -28,14 +28,12 @@ const KNOWN: Record<string, string> = {
   "results.stale:unit-not-listed": "A unit outside inputs.ts sourceLabUnits (a (calc) suffix, ng/dL, mIU/mL, million/uL) hides the newest draw.",
   "results.missing:unit-not-listed": "The same, so the result never lists (red cells, testosterone, free T4).",
   "results.missing:same-day-conflict": "Copies disagree on every day a result was drawn, so no value can be told and views.ts bloodViews lists none.",
-  "page.flagged-on-limit": "A value on an exclusive limit (HbA1c 5.7 against <5.7) is flagged, but labRange drops `exclusive`, so the band holds the dot.",
   // A row against its result page.
   "row.reads-older-draw": "The engine reads an older draw when the newest is in a unit it cannot price (LDL in mmol/L); pricing it changes ages.",
   "row.shows-other-value": "The row's value and its page's value differ in text (any of the above).",
   "row.reads-older-draw:comparator": "The engine never prices a result printed with < or > (pricing it changes ages), so the row reads the draw before the one its page shows.",
   "row.shows-other-value:comparator": "The same, in the values the row and the page write.",
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, priced from an older draw (see row.reads-older-draw), lists Healthy.",
-  "row.flagged-dot-on-green-edge": "A flagged result's dot sits on the green edge: an exclusive limit, or a flag the lab gave against its own range.",
   "row.lab-normal-needs-work-no-gain": "A lab-normal result in green lists Needs work with no gain: factorList ignores the cost when the model's band says out.",
   // Years against lists, and what the app adds up.
   "ios.flagged-keeping-you-young": "A result its lab flags lists Needs work but keeps the model's negative years; YouFactorSide.split puts it under Keeping you young.",

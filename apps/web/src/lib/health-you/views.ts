@@ -286,9 +286,11 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
  * contradict it. Both a marker's detail and a row's bar read it.
  */
 function labLimits(last: MarkerInput): LabLimits | null {
-  const { low, high } = last.range ?? {};
+  const { low, high, exclusive } = last.range ?? {};
   if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
   if (low === undefined && high === undefined) return null;
+  // A value on a limit its lab leaves out ("<5.7" for 5.7) is flagged, but a band would draw it on its green edge.
+  if (exclusive && (last.value === low || last.value === high)) return null;
   return { low: low ?? null, high: high ?? null };
 }
 function labRange(last: MarkerInput) {
@@ -752,7 +754,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, flagged(lab));
   const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
   const shown = labBar(k, input, current, lab) ?? { scale, better, bar: drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
-    priced => ownLines(k, input, current, priced, Number(point!.nearest), kept)) };
+    priced => ownLines(k, input, current, priced, Number(point!.nearest), kept), flagged(lab)) };
   const bar: Factor["bar"] = shown.bar, fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   const before = bar && earlierReading(k, now, weeks);
@@ -767,10 +769,12 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
 /**
  * The bar is sent only when its dot says what the row's list says. A bar drawn from what the engine charges
  * a lone reading is sent only when its dot also says how much the row costs and its lines are this member's.
+ * A reading its lab flags is never drawn on Healthy, not even on its edge.
  */
 function drawnBar(scale: FactorScale | null, at: number | undefined, list: "healthy" | "needsWork", years: number,
-  texts: ReturnType<typeof barTexts>, own: (priced: Priced) => boolean): Factor["bar"] {
+  texts: ReturnType<typeof barTexts>, own: (priced: Priced) => boolean, labFlagged: boolean): Factor["bar"] {
   if (!scale?.bar || at === undefined || !barAgrees(scale.bar, at, list)) return null;
+  if (labFlagged && barAgrees(scale.bar, at, "healthy")) return null;
   const { priced } = scale;
   if (priced && ((list === "needsWork" && !severityAgrees(scale.bar, at, years)) || !own(priced))) return null;
   return { ...scale.bar, you: at, youText: texts.you(scale) };

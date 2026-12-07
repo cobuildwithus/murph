@@ -418,7 +418,8 @@ describe("dated private replica projections", () => {
       labRange: { low: 70.271, high: 99.1001, unit: "mg/dL" },
     });
     expect(markers.glucose.whatRaisesIt).toBeTruthy();
-    expect(markers.apob.labRange).toEqual({ low: null, high: 90, unit: "mg/dL" });
+    // On a limit its lab leaves out, 90 is high, and a band would draw it on Healthy's edge.
+    expect(markers.apob.labRange).toBeNull();
     // The lab's Normal with no range of its own stands on Murph's typical range, marked as Murph's.
     expect(markers.albumin.labRange).toEqual({ low: 3.5, high: 5, unit: "g/dL", source: "murph" });
     // The lab's High inside its own range stands, with no band to contradict it.
