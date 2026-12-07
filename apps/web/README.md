@@ -934,7 +934,7 @@ Hosted onboarding extras:
   avoid pinning a number or tag) enable hosted Retell phone calls, signed `ask_murph`
   custom-function verification, and signed Retell lifecycle webhooks. Keep the
   published Retell agent configured for basic-attributes-only storage. Every
-  created call carries its own webhook URL, `RETELL_WEBHOOK_EVENT_TYPES` and
+  created call carries its own webhook URL, `HOSTED_RETELL_WEBHOOK_EVENT_TYPES` and
   `murph_public_base_url`, all from this app's public HTTPS origin
   (`HOSTED_ONBOARDING_PUBLIC_BASE_URL`), so the agent's dashboard webhook
   settings do not decide what Murph receives.
@@ -1624,7 +1624,7 @@ with a compatible build. No production activation or rollback is implied by a PR
   positive-payment notifications. No time-zone setting is required. The
   production Stripe webhook endpoint is configured by hand and must subscribe
   to every type in `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
-  (`packages/hosted-execution/src/stripe-webhook-events.ts`), the same list the
+  (`packages/hosted-execution/src/provider-webhook-events.ts`), the same list the
   local `stripe listen --events` listener forwards. A static test fails when
   code handles a type the list omits. The minute Stripe cron compares the live
   endpoint with the list once an hour and emails the operator about any missing

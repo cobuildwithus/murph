@@ -4,8 +4,8 @@ Configure these fields on the published Retell agent version. Murph stores the f
 not the raw transcript.
 
 Each created call carries its own webhook URL (`/api/retell/webhook` on the
-app's public origin) and the events in `RETELL_WEBHOOK_EVENT_TYPES`
-(`apps/web/src/lib/phone-calls/retell-runtime.ts`), so the agent's
+app's public origin) and the events in `HOSTED_RETELL_WEBHOOK_EVENT_TYPES`
+(`packages/hosted-execution/src/provider-webhook-events.ts`), so the agent's
 dashboard webhook settings do not need to list them. Murph verifies the raw `X-Retell-Signature` and updates the existing
 `HostedPhoneCall` row idempotently. For an ordinary call, `call_analyzed` is the
 result boundary. When Retell reports `call_transfer`, that analysis describes

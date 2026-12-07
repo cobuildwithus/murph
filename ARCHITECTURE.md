@@ -1628,14 +1628,14 @@ voting and acknowledging a vote do not establish completion of the chosen activi
 
 Deploy the additive poll migration, then Web, then the runtime tool. Existing
 runtimes remain compatible. Keep Web's poll callback while new runtimes exist;
-keep Telegram poll webhook consumption while open polls exist. Ensure a manually
-restricted Telegram webhook `allowed_updates` includes both `poll` and
-`poll_answer`. Default Telegram updates include both. After rollout, create/read a synthetic poll on each channel
+keep Telegram poll webhook consumption while open polls exist. Telegram
+`allowed_updates` and the Linq subscription's events and version come from the
+code-owned lists in `packages/hosted-execution/src/provider-webhook-events.ts`.
+After rollout, create/read a synthetic poll on each channel
 and vote/read/close on Telegram. Apply the additive result-notification migration
 before Web. Existing runtime notification consumers accept its unchanged envelope;
 there is no new wake kind or runtime protocol. Retain the column and webhook
-handlers while tracked polls remain. Linq subscriptions must use version
-`2026-02-03` and include `poll.vote.added` and `poll.vote.removed`. Verify early
+handlers while tracked polls remain. Verify early
 votes stay quiet and one threshold crossing wakes the originating conversation;
 replayed votes must not produce a second announcement.
 

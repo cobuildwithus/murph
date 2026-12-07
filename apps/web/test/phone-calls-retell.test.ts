@@ -159,7 +159,7 @@ describe("Retell phone-call runtime", () => {
     expect(body).toEqual({
       agent_override: {
         agent: {
-          webhook_events: ["call_ended", "call_analyzed", "transfer_ended"],
+          webhook_events: ["call_analyzed", "call_ended", "transfer_ended"],
           webhook_url: "https://app.example.test/api/retell/webhook",
         },
         retell_llm: {
@@ -220,7 +220,7 @@ describe("Retell phone-call runtime", () => {
     expect(body).toEqual({
       agent_override: {
         agent: {
-          webhook_events: ["call_ended", "call_analyzed", "transfer_ended"],
+          webhook_events: ["call_analyzed", "call_ended", "transfer_ended"],
           webhook_url: "https://local-tunnel.example.test/api/retell/webhook",
         },
         retell_llm: {

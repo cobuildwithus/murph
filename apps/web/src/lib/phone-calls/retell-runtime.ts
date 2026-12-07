@@ -1,4 +1,8 @@
 import {
+  HOSTED_RETELL_WEBHOOK_EVENT_TYPES,
+  HOSTED_RETELL_WEBHOOK_PATH,
+} from "@murphai/hosted-execution/provider-webhook-events";
+import {
   Retell,
   UnprocessableEntityError,
 } from "retell-sdk";
@@ -28,14 +32,7 @@ import {
 const RETELL_API_BASE_URL = "https://api.retellai.com";
 const RETELL_START_TIMEOUT_MS = 15_000;
 const RETELL_BASIC_ATTRIBUTES_ONLY_STORAGE_SETTING = "basic_attributes_only";
-const RETELL_WEBHOOK_PATH = "/api/retell/webhook";
 const RETELL_PUBLIC_BASE_DYNAMIC_VARIABLE = "murph_public_base_url";
-/**
- * Every Retell webhook event the webhook route acts on. Each created call
- * carries this list, so the published agent's dashboard webhook settings never
- * decide what Murph receives, locally or in production.
- */
-export const RETELL_WEBHOOK_EVENT_TYPES = ["call_ended", "call_analyzed", "transfer_ended"] as const;
 const RETELL_MISSING_ASSET_MESSAGE =
   "Cannot find requested asset under given api key.";
 
@@ -351,8 +348,8 @@ type RetellAgentOverride = NonNullable<CallCreatePhoneCallParams["agent_override
 function buildRetellAgentOverride(publicBaseOrigin: string): RetellAgentOverride {
   return {
     agent: {
-      webhook_events: [...RETELL_WEBHOOK_EVENT_TYPES],
-      webhook_url: buildRetellCallbackUrl(publicBaseOrigin, RETELL_WEBHOOK_PATH),
+      webhook_events: [...HOSTED_RETELL_WEBHOOK_EVENT_TYPES],
+      webhook_url: buildRetellCallbackUrl(publicBaseOrigin, HOSTED_RETELL_WEBHOOK_PATH),
     },
     retell_llm: {
       start_speaker: "agent",

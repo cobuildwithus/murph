@@ -3,8 +3,8 @@ import "server-only";
 import {
   HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
   HOSTED_STRIPE_WEBHOOK_PATH,
-  listMissingHostedStripeWebhookEventTypes,
-} from "@murphai/hosted-execution/stripe-webhook-events";
+  listMissingProviderWebhookTypes,
+} from "@murphai/hosted-execution/provider-webhook-events";
 import type Stripe from "stripe";
 
 import { logHostedOnboardingDiagnostic } from "./logging";
@@ -55,7 +55,7 @@ export async function checkHostedStripeWebhookSubscription(input: {
   const missingEventTypes = murphEndpoints.length === 0
     ? [...HOSTED_STRIPE_WEBHOOK_EVENT_TYPES]
     : [...new Set(murphEndpoints.flatMap((endpoint) =>
-        listMissingHostedStripeWebhookEventTypes(endpoint.enabled_events)
+        listMissingProviderWebhookTypes(HOSTED_STRIPE_WEBHOOK_EVENT_TYPES, endpoint.enabled_events)
       ))].sort();
   if (missingEventTypes.length === 0) {
     return { kind: "complete" };
