@@ -673,23 +673,27 @@ function urinalysisRow(row: BrowserVaultLabResultRow, key: string, readable: boo
   return high != null && (urineRanges[key]?.(high) ?? false);
 }
 
+type LabCandidate = { row: BrowserVaultLabResultRow; key: string; reading: ReturnType<typeof displayReading> };
 /**
  * One day's reading a lab printed in two units, one of them the unit Murph reads it in: the copy converted from the
- * other unit goes when it agrees with a printed one to within 1%, so its rounding never contradicts the printed copy.
+ * other unit goes when it agrees to within 1% with a printed copy Murph can read (released, final, exact, in a unit it
+ * reads and from a specimen that counts), so its rounding never contradicts the printed copy.
  */
-function convertedCopies(rows: BrowserVaultLabResultRow[]) {
-  const key = (row: BrowserVaultLabResultRow) =>
-    [resolveLabResultMetricDefinition(row.metricKey)?.key ?? row.metricKey, row.date, row.normalizedUnit].join("|");
+function convertedCopies(candidates: LabCandidate[]) {
+  const slot = ({ row, key }: LabCandidate) => [key, row.date, row.normalizedUnit].join("|");
   const converted = (row: BrowserVaultLabResultRow) =>
     row.unit !== null && normalizeUnit(row.unit) !== normalizeUnit(row.normalizedUnit);
   const printed = new Map<string, number[]>();
-  for (const row of rows) {
-    if (row.normalizedValue === null || converted(row)) continue;
-    printed.set(key(row), [...(printed.get(key(row)) ?? []), row.normalizedValue]);
+  for (const candidate of candidates) {
+    if (!candidate.reading || converted(candidate.row)) continue;
+    const values = printed.get(slot(candidate)) ?? [];
+    values.push(candidate.reading.value);
+    printed.set(slot(candidate), values);
   }
-  return new Set(rows.filter((row) => {
-    const value = row.normalizedValue;
-    return value !== null && converted(row) && (printed.get(key(row)) ?? []).some((v) => Math.abs(v - value) <= Math.abs(v) / 100);
+  return new Set(candidates.filter((candidate) => {
+    const value = candidate.row.normalizedValue;
+    return value !== null && converted(candidate.row)
+      && (printed.get(slot(candidate)) ?? []).some((v) => Math.abs(v - value) <= Math.abs(v) / 100);
   }));
 }
 
@@ -709,6 +713,27 @@ function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, u
   { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" });
 }
 
+type LabEntry = LabCandidate & { marker: string; unit: string | null; observation: Observation; modelKey: string };
+/** A result's draw for its marker, and what the Blood page shows of it when Murph can read it. */
+function addLabDraw(entry: LabEntry, byMarker: Map<string, LabDraw[]>, display: Map<LabDraw, MarkerInput>, member: Member) {
+  const { row, key, reading, marker, unit, observation, modelKey } = entry;
+  const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
+  const group = byMarker.get(key) ?? [];
+  group.push(draw);
+  byMarker.set(key, group);
+  if (!reading) return;
+  const typical = typicalFor(row, key, reading.value, unit, member);
+  display.set(draw, {
+    date: row.date,
+    key,
+    label: youLabel(marker) ?? youLabel(key)!,
+    ...reading,
+    ...(typical && { typical }),
+    system: markerSystem(marker),
+    modelKey,
+  });
+}
+
 function readLabs(
   rows: BrowserVaultLabResultRow[],
   from: string,
@@ -720,7 +745,7 @@ function readLabs(
 ) {
   const byMarker = new Map<string, LabDraw[]>();
   const display = new Map<LabDraw, MarkerInput>();
-  const copies = convertedCopies(rows);
+  const candidates: LabEntry[] = [];
   let hasRecentLabReport = false;
   for (const row of rows) {
     if (!day(row.date) || row.date > asOf) continue;
@@ -732,28 +757,19 @@ function readLabs(
     if (!released(observation, asOf)) continue;
     if (observation.status !== "pending") hasRecentLabReport = true;
     // Keep the existing scoring and marker horizon, independently of report recency.
-    if (!def || row.date < from || copies.has(row)) continue;
+    if (!def || row.date < from) continue;
     const modelKey = labFactorKey(marker, unit, row);
     const reading = comparableLabSpecimen(modelKey, row.specimenKind)
       ? displayReading(row, modelKey, unit, def.canonicalUnit ?? null)
       : null;
-    if (urinalysisRow(row, def.key, reading !== null)) continue;
-    labRows.push(observation);
-    const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
-    const group = byMarker.get(def.key) ?? [];
-    group.push(draw);
-    byMarker.set(def.key, group);
-    if (!reading) continue;
-    const typical = typicalFor(row, def.key, reading.value, unit, member);
-    display.set(draw, {
-      date: row.date,
-      key: def.key,
-      label: youLabel(marker) ?? youLabel(def.key)!,
-      ...reading,
-      ...(typical && { typical }),
-      system: markerSystem(marker),
-      modelKey,
-    });
+    if (!urinalysisRow(row, def.key, reading !== null))
+      candidates.push({ row, key: def.key, reading, marker, unit, observation, modelKey });
+  }
+  const copies = convertedCopies(candidates);
+  for (const entry of candidates) {
+    if (copies.has(entry)) continue;
+    labRows.push(entry.observation);
+    addLabDraw(entry, byMarker, display, member);
   }
   appendLatestMarkers(byMarker, display, markers);
   return hasRecentLabReport;
