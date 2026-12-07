@@ -40,6 +40,7 @@ import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepte
 import { labFlag, printedDecimals, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 import { typicalRange } from "./typical-ranges";
+import { labFactorKey, withLabVerdicts } from "./views";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
 const metricKeys = ["activity-minutes", ...model.feeds.projectable.filter((k) => !pressureKeys.includes(k))];
@@ -160,7 +161,8 @@ export function projectYouInputs(
         fat_g: m.fatGrams,
       })),
     );
-  const evidence = adapt({
+  // The age reads each lab result with the flag these screens give it.
+  const evidence = withLabVerdicts(adapt({
     profile: { birth_year: demo.birthYear, biological_sex: demo.biologicalSex },
     joined: toLocalDayKey(joinedAt, timeZone),
     metrics,
@@ -171,7 +173,7 @@ export function projectYouInputs(
     meals,
     checkins: [...assessments.checkins, ...conditions],
     fitness_tests: assessments.tests,
-  });
+  }), markers);
   const historyFrom = [from, evidence.joined!].sort().at(-1)!;
 
   const hasTiming = Array.isArray(timing);
@@ -572,16 +574,6 @@ function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canon
   };
 }
 
-function labFactorKey(marker: string, unit: string | null, row: BrowserVaultLabResultRow) {
-  return (
-    labs[marker]?.[0] ??
-    (marker === "lpa" && unit === normalizeUnit("nmol/L")
-      ? "lpa_molar"
-      : marker === "glucose" && row.fastingStatus === "fasting"
-        ? "fasting_glucose"
-        : marker)
-  );
-}
 function labObservation(
   row: BrowserVaultLabResultRow,
   marker: string,
@@ -762,7 +754,7 @@ function readLabs(
     if (observation.status !== "pending") hasRecentLabReport = true;
     // Keep the existing scoring and marker horizon, independently of report recency.
     if (!def || row.date < from) continue;
-    const modelKey = labFactorKey(marker, unit, row);
+    const modelKey = labFactorKey(marker, unit, row.fastingStatus === "fasting");
     const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
     if (!urinalysisRow(row, def.key, reading !== null))
       candidates.push({ row, key: def.key, reading, marker, unit, observation, modelKey });

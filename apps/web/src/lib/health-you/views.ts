@@ -12,8 +12,9 @@ import { commitmentFacts } from "./commitments/facts";
 import { ageAt, MODEL_VERSION, pauseReason, score, snapshot, targetHeadline, type DateReadings } from "./engine";
 import { derivedFrom, unpricedLabs } from "./engine/clinical-markers";
 import { WEARABLE_FRESH_DAYS } from "./engine/daily";
-import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
+import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type MemberEvidence, type Observation, type RowRange } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
+import { normalizeUnit } from "@murphai/health-metrics";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -332,7 +333,7 @@ type LabResult = ReturnType<typeof labResults>[number];
 /** A value the row opening a result worked out from newer results is that result's newest reading too. */
 function newestReading(input: YouInputs, current: Score | null, { reads, last, group }: LabResult) {
   const k = reads ? undefined : Object.keys(workedFrom).find((m) => current?.rows[m] && group.some((r) => r.modelKey === m));
-  const worked = k ? labReading(k, current!.rows[k], input, input.asOf) : null;
+  const worked = k ? labReading(k, current!.rows[k], input, input.asOf, current!.workedOut.includes(k)) : null;
   return worked?.workedOut && worked.date >= last.date ? worked : last;
 }
 function resultSummary(key: string, last: MarkerInput) {
@@ -697,17 +698,30 @@ const workedFrom: Record<string, string[]> = {
  * holds the row's own value. Both read the value the vault normalized, so a draw holds it exactly. A value Murph
  * can work out (eGFR from creatinine, insulin resistance, non-HDL) takes a lab's report of it only when none of the
  * readings it is worked out from was drawn later, so a value worked out from a newer draw never takes the flag an
- * older report of the same marker gave a number that happens to match. Otherwise it is read as worked out.
+ * older report of the same marker gave a number that happens to match. Otherwise it is read as worked out. For
+ * today's row the engine says which it did (`worked`), so the flag shown is the one the age read.
  */
-function labReading(k: string, row: Contribution, input: YouInputs, at: string) {
-  // The engine never reads a result printed past a value ("<0.2").
-  const draws = input.markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= at && m.value === row.value);
-  const date = draws.map((m) => m.date).sort().at(-1), parts = lookup(workedFrom, k) ?? [];
+function labReading(k: string, row: Contribution, input: YouInputs, at: string, worked?: boolean) {
+  const date = input.markers.filter((m) => reports(m, k, row.value) && m.date <= at).map((m) => m.date).sort().at(-1);
+  const parts = lookup(workedFrom, k) ?? [];
+  if (worked === false) return date ? reportOn(input.markers, k, date, row.value) : null;
   // A part drawn later means the engine may have worked the row's value out from it.
   const later = (r: Observation) => parts.includes(String(r.marker)) && rowDay(r) > String(date) && rowDay(r) <= at;
-  if (date && !(input.evidence.labs ?? []).some(later)) return sameDay(draws.filter((m) => m.date === date));
+  if (!worked && date && !(input.evidence.labs ?? []).some(later)) return reportOn(input.markers, k, date, row.value);
   return parts.length ? workedOut(k, parts, row, input, at) : null;
 }
+/** Whether a lab report holds the value a row reads. The engine never reads a result printed past a value ("<0.2"). */
+const reports = (m: MarkerInput, k: string, value: Contribution["value"]) => m.modelKey === k && !m.comparator && m.value === value;
+/** A day's lab report of a value a row reads: that day's copies of it, as one. */
+function reportOn(markers: MarkerInput[], k: string, date: string, value: Contribution["value"]) {
+  const copies = markers.filter((m) => reports(m, k, value) && m.date === date);
+  return copies.length ? sameDay(copies) : null;
+}
+/** The lab reports of a test in one unit, oldest first. The latest one's range is that test's range. */
+function testReports(markers: MarkerInput[], k: string, unit: string) {
+  return markers.filter((m) => m.modelKey === k && displayUnit(m.unit) === displayUnit(unit)).sort((a, b) => a.date.localeCompare(b.date));
+}
+const testRange = (report: MarkerInput) => report.range ?? report.typical;
 
 /**
  * A value Murph worked out from other results, as a reading of its own: dated by the newest of them, and read
@@ -717,12 +731,35 @@ function labReading(k: string, row: Contribution, input: YouInputs, at: string) 
 function workedOut(k: string, parts: string[], row: Contribution, { markers, evidence }: YouInputs, at: string): MarkerInput | null {
   const date = (evidence.labs ?? []).filter((r) => parts.includes(String(r.marker)) && r.status !== "pending" && rowDay(r) <= at)
     .map(rowDay).sort().at(-1);
-  const report = markers.filter((m) => m.modelKey === k && m.date <= at && displayUnit(m.unit) === displayUnit(row.unit))
-    .sort((a, b) => a.date.localeCompare(b.date)).at(-1);
+  const report = testReports(markers, k, row.unit).filter((m) => m.date <= at).at(-1);
   if (typeof row.value !== "number" || !date || !report) return null;
-  const { key, analyte, label, unit, system, typical } = report, range = report.range ?? typical;
+  const { key, analyte, label, unit, system, typical } = report, range = testRange(report);
   return { date, key, analyte, label, unit, system, modelKey: k, value: row.value, flag: labFlag(row.value, null, range),
     ...(range && { range }), ...(!report.range && typical && { rangeSource: "murph" as const }), workedOut: true };
+}
+/** The row a lab record is read by. Fasting glucose and Lp(a) in nmol/L have rows of their own. */
+export function labFactorKey(marker: string, unit: string | null, fasting: boolean) {
+  return lookup(model.labs, marker)?.[0]
+    ?? (marker === "lpa" && unit === normalizeUnit("nmol/L") ? "lpa_molar" : marker === "glucose" && fasting ? "fasting_glucose" : marker);
+}
+/**
+ * The member's evidence, carrying what these screens say of each lab result. The age reads it, so a result shown
+ * High or Low earns no years. Each lab record takes the flag of its reading as `range_flag`: the one `labReading`
+ * gives a row that holds the record's value from its day, on every record of that test, day and value. Each row
+ * Murph can work out takes `row_ranges`: every lab report of its test, with the range `workedOut` reads against.
+ */
+export function withLabVerdicts(evidence: MemberEvidence, markers: MarkerInput[]): MemberEvidence {
+  const labs = evidence.labs?.map((r) => {
+    const value = number(r.value);
+    const k = labFactorKey(String(r.marker), normalizeUnit(typeof r.unit === "string" ? r.unit : null), r.fasting === true);
+    return { ...r, range_flag: value === null ? undefined : reportOn(markers, k, rowDay(r), value)?.flag ?? undefined };
+  });
+  const ranges = Object.keys(workedFrom).map((k) => [k, testReports(markers, k, lookup(model.candidates, k)?.unit ?? "mg/dL")
+    .map((report): RowRange => {
+      const range = testRange(report);
+      return [report.date, range?.low ?? null, range?.high ?? null, range?.exclusive === true];
+    })] as const);
+  return { ...evidence, labs, row_ranges: Object.fromEntries(ranges) };
 }
 const flagged = (lab: Pick<MarkerInput, "flag"> | null | undefined) => lab?.flag === "high" || lab?.flag === "low";
 /** A row's lab flag, for the app to keep a flagged reading out of what keeps a member young. */
@@ -764,7 +801,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const point = scale?.read(now, displayValue(k, now, saved, texts.value).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
-  // With no age to compare, the row's own years stand in. A reading its lab flags keeps the model's years and gain.
+  // With no age to compare, the row's own years stand in. A reading its lab flags lists Needs work whatever it costs.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, flagged(lab));
   const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
   const shown = labBar(k, input, current, lab) ?? { scale, better, bar: drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
@@ -825,7 +862,7 @@ function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], sta
       : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
     return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
   });
-  const labs = new Map(shown.map(([k]) => [k, labReading(k, current.rows[k], input, input.asOf)]));
+  const labs = new Map(shown.map(([k]) => [k, labReading(k, current.rows[k], input, input.asOf, current.workedOut.includes(k))]));
   const listed = new Map(state === "lifestyle" ? [] : shown.map(([k, r]) =>
     [k, listFields(k, input, current, r.contribution_tenths, weeks, state === "ready", kept, labs.get(k) ?? null)]));
   // A reading's years include what its worked-out value adds, so the pair shows the larger number once.

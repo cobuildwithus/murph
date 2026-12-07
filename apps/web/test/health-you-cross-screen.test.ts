@@ -49,7 +49,6 @@ const BY_DESIGN: Record<string, string> = {
   // member's age and sex, so a reading below target but better than average lists Needs work with negative years.
   "rows.needs-work-but-young": "Below target but better than average: Needs work with negative years (steps, sleep).",
   "rows.needs-work-but-young:lab": "The same, for a lab row.",
-  "rows.needs-work-but-young:lab-flagged": "A result its lab flags lists Needs work and keeps the model's years, which may be negative; its labFlag lets the app keep it out of Keeping you young.",
   "ios.needs-work-keeping-you-young": "The same rows on the blood sheet, which sorts by the years' sign: a Needs work row with negative years and no lab flag sits under Keeping you young.",
   "known.lab-normal-needs-work":
     "A lab-normal result sits in green on its lab's range while the model charges a little, so the row lists Needs work.",

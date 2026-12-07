@@ -12,7 +12,7 @@ import { normalizeUnit, resolveLabResultMetricDefinition } from "@murphai/health
 import type { BrowserVaultLabResultRow } from "@murphai/query/browser-replica";
 import type { Bundle, Factor } from "../../src/lib/health-you/contract";
 import { score } from "../../src/lib/health-you/engine";
-import { fields, lookup, model, offset, type Contribution, type Observation } from "../../src/lib/health-you/engine/model";
+import { fields, lookup, model, offset, type Contribution } from "../../src/lib/health-you/engine/model";
 import { comparableLabSpecimen } from "../../src/lib/health-you/engine/lab-draws";
 import { derivedFrom } from "../../src/lib/health-you/engine/clinical-markers";
 import { publicFactorKey } from "../../src/lib/health-you/views";
@@ -204,17 +204,15 @@ function sameDayFlag(copies: MarkerInput[]) {
   const [flag = null] = flags.size === 1 && !(abnormal && flags.has("normal")) ? flags : [];
   return { ...first, flag, range: ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined };
 }
-function rowDraw(k: string, row: Contribution, input: YouInputs) {
+function rowDraw(k: string, row: Contribution, input: YouInputs, workedOut: boolean) {
   // A result printed past a value is never priced, so the row cannot be reading it.
   const draws = input.markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= input.asOf && m.value === row.value);
   const date = draws.map((m) => m.date).sort().at(-1);
   // The newest displayed draw holding the row's value, whether or not `labReading` takes its report.
   const match = date ? sameDayFlag(draws.filter((m) => m.date === date)) ?? draws.find((m) => m.date === date)! : null;
-  if (!date) return { draw: null, match, partLater: false };
-  const parts = lookup(workedFrom, k) ?? [];
-  const partLater = (input.evidence.labs ?? []).some((r: Observation) =>
-    parts.includes(String(r.marker)) && String(r.date).slice(0, 10) > date && String(r.date).slice(0, 10) <= input.asOf);
-  return { draw: partLater ? null : sameDayFlag(draws.filter((m) => m.date === date)), match, partLater };
+  // The engine says whether it worked today's value out. A value it worked out is no report's own, whatever number
+  // an older report holds; one it read is the report's, whatever was drawn since.
+  return { draw: date && !workedOut ? sameDayFlag(draws.filter((m) => m.date === date)) : null, match, workedOut };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -395,7 +393,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       const worked = !!page.workedOut && !!row && page.value === row.value;
       // The text the server writes the result in; a view without it is written as the app writes a number.
       const pageText = page.valueText ?? iosNumber(page.value);
-      const read = k && row ? rowDraw(k, row, input!) : null;
+      const read = k && row ? rowDraw(k, row, input!, current!.workedOut.includes(k)) : null;
       const own = worked ? { key: f.markerKey!, date: pageDate!, flag: page.flag } : null;
       const draw = own ?? read?.draw ?? null, match = own ?? read?.match ?? null;
       if (page.workedOut && !worked) add("row.worked-out-differs", f.key, `row ${f.value}, page ${pageText}`);
@@ -408,7 +406,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
         add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw" + (page.comparator ? ":comparator" : ""), f.key,
           `row ${match.key}@${match.date}${match.flag ? " " + match.flag : ""}, page ${f.markerKey}@${pageDate}${page.flag ? " " + page.flag : ""}`);
       }
-      if (read?.partLater && match && !worked) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
+      if (read?.workedOut && match && !worked) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: the model worked the value out`);
       const sameDraw = !!match && analyteOf(match.key) === analyte && match.date === pageDate;
       if (sameDraw && draw && draw.flag !== page.flag) add("row.flag-differs-from-page", f.key, `${draw.flag} / ${page.flag}`);
       if (sameDraw && pageText !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${pageText}"`);
@@ -461,6 +459,8 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
         add("rows.off-dot-costs-nothing" + (labFlaggedRow ? ":lab-flagged" : f.markerKey ? ":lab" : ""), f.key, `${f.list}, ${f.yearsText}`);
       if (dotGreen && t > 0 && healthy) add("rows.green-dot-costs-years", f.key, f.yearsText);
     }
+    // A result shown High or Low earns no years: the age reads the same flag the row carries.
+    if (f.labFlag && f.years < 0) add("row.flagged-earns-years", f.key, `${f.labFlag}, years ${f.yearsText}`);
     // A row its lab flags lists Needs work whatever the model charges, by design; the rest list by the bar.
     const why = labFlaggedRow ? ":lab-flagged" : f.markerKey ? ":lab" : "";
     if (f.list === "needsWork" && t < 0) add("rows.needs-work-but-young" + why, f.key, `${f.yearsText}, dot ${dot.join("/") || "no bar"}`);
