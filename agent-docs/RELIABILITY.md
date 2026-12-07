@@ -3000,12 +3000,15 @@ Current product admission, delivery and native runtime safety rules remain.
   `grantSlotReleasedAt` marker is null, it also reserves one future grant slot.
   Local expiry or ambiguous failure does not release that reservation. Exact
   expired-and-unpaid Checkout evidence may release from webhook, explicit
-  retrieve/expire, binding, or account-deletion finalization; an exact canceled
-  saved-card PaymentIntent may release from its explicit terminal owner. A
-  saved-card release fallback, recoverable provider state, and ordinary local
-  expiry remain reserved until the minute Stripe cron, an hour after the frozen
-  expiry, runs the account-deletion absence proof on a reference-free row and
-  releases it when Stripe holds no Session. The migration backfill marks only
+  retrieve/expire, binding, or account-deletion finalization; a verified
+  delayed-payment failure on a complete unpaid Session releases from its
+  webhook; an exact canceled saved-card PaymentIntent may release from its
+  explicit terminal owner. A saved-card release fallback, recoverable provider
+  state, and ordinary local expiry remain reserved until the minute Stripe
+  cron, an hour after the frozen expiry, runs the account-deletion absence
+  proof on a reference-free row and releases it when Stripe holds no Session.
+  Account deletion runs that proof before detaching a payer, so payer deletion
+  never leaves a payerless row holding a slot. The migration backfill marks only
   rows whose durable references plus terminal reconciliation prove those same
   provider-final cases, excludes automatic-refill ordinals from reference-free
   proof, and leaves every other historical null-marker row conservatively

@@ -13,6 +13,7 @@ import {
 } from "./usage-credit-offers";
 import {
   isHostedUsageCreditCheckoutEvent,
+  isHostedUsageCreditCheckoutReleaseEvent,
   prepareHostedUsageCreditCheckoutEvent,
   reconcileHostedUsageCreditCheckoutEventTx,
   type HostedUsageCreditPreparedCheckoutEvent,
@@ -238,7 +239,7 @@ async function readStripeReconciliationFirstMemberId(
   prisma: PrismaClient | Prisma.TransactionClient,
 ): Promise<string> {
   if (
-    event.type === "checkout.session.expired" &&
+    isHostedUsageCreditCheckoutReleaseEvent(event.type) &&
     purchase.payerMemberId &&
     await readHostedUsageCreditPurchaseMemberLockOrder({
       beneficiaryMemberId: purchase.beneficiaryMemberId,
