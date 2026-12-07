@@ -407,17 +407,27 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     const identityRead = vi.spyOn(db.hostedMemberIdentity, "findMany");
     const singleIdentityRead = vi.spyOn(db.hostedMemberIdentity, "findUnique");
     const phoneBatch = vi.spyOn(identityCodecs, "readHostedMemberIdentityPhoneNumberBatch");
+    const debtorIdentityCalls = (viewerId: string) => identityRead.mock.calls.filter(([args]) => {
+      const memberFilter = args?.where?.memberId;
+      const ids = typeof memberFilter === "object" && memberFilter && "in" in memberFilter ? memberFilter.in : null;
+      return !(Array.isArray(ids) && ids.length === 1 && ids[0] === viewerId);
+    });
     const home = await readHome(holder);
-    expect(identityRead).toHaveBeenCalledTimes(1);
+    expect(identityRead).toHaveBeenCalledTimes(2);
     expect(identityRead).toHaveBeenCalledWith({
+      where: { memberId: { in: [holder] }, phoneNumberVerifiedAt: { not: null } },
+      select: { memberId: true, phoneNumberEncrypted: true },
+    });
+    const debtorCalls = debtorIdentityCalls(holder);
+    expect(debtorCalls).toHaveLength(1);
+    expect(debtorCalls[0][0]).toEqual({
       where: { memberId: { in: expect.arrayContaining(debtors) }, phoneNumberVerifiedAt: { not: null } },
       select: { memberId: true, phoneNumberEncrypted: true },
     });
-    const memberFilter = identityRead.mock.calls[0][0]?.where?.memberId;
+    const memberFilter = debtorCalls[0][0]?.where?.memberId;
     expect(typeof memberFilter === "object" && memberFilter?.in).toHaveLength(3);
-    // The existing self area-code read is the only scalar identity read.
-    expect(singleIdentityRead).toHaveBeenCalledTimes(1);
-    expect(singleIdentityRead).toHaveBeenCalledWith({ where: { memberId: holder } });
+    // Self area-code now uses the narrow verified-phone projection instead of reading the full identity row.
+    expect(singleIdentityRead).not.toHaveBeenCalled();
     expect(phoneBatch).toHaveBeenCalledTimes(1);
     expect(phoneBatch.mock.calls[0][0].map(identity => identity.memberId).sort()).toEqual(debtors.slice(0, 2).sort());
     expect(home.wallet.held).toHaveLength(6);
@@ -430,12 +440,14 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     identityRead.mockClear();
     phoneBatch.mockClear();
     expect((await readHome(debtors[0])).wallet.owed.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
+    expect(debtorIdentityCalls(debtors[0])).toHaveLength(0);
     await db.gameTicket.updateMany({ where: { gameId: { in: games } }, data: { status: "redeemed", redeemedAt: new Date() } });
+    identityRead.mockClear();
+    phoneBatch.mockClear();
     const redeemed = await readHome(holder);
     expect(redeemed.wallet.redeemed).toHaveLength(6);
     expect(redeemed.wallet.redeemed.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
+    expect(debtorIdentityCalls(holder)).toHaveLength(0);
     expect(phoneBatch).not.toHaveBeenCalled();
   });
 
@@ -456,7 +468,12 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     const identityRead = vi.spyOn(db.hostedMemberIdentity, "findMany");
     const home = await readHome(holder, true);
     expect(home.wallet.held.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
+    const debtorCalls = identityRead.mock.calls.filter(([args]) => {
+      const memberFilter = args?.where?.memberId;
+      const ids = typeof memberFilter === "object" && memberFilter && "in" in memberFilter ? memberFilter.in : null;
+      return !(Array.isArray(ids) && ids.length === 1 && ids[0] === holder);
+    });
+    expect(debtorCalls).toHaveLength(0);
   });
 
   describe("invite recovery after install", () => {
