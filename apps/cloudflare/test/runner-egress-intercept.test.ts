@@ -6641,6 +6641,9 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         message: "Hosted runner provider egress completed.",
       }),
     );
+    // Each usage write runs in the background, so let this one finish before
+    // the next request: otherwise the two writes can reach fetch in either order.
+    await Promise.all(waitUntilPromises);
 
     const malformedSegments = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
