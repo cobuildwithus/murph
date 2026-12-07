@@ -844,8 +844,9 @@ function isHostedUsageCreditPurchaseSafeForAccountDeletion(input: Pick<
     return false;
   }
 
-  // Read only by the payment_failed arms below.
-  const isTerminalUnboundAutomaticRefillFailure =
+  // A refill charge with no Stripe reference at all; read only by the
+  // payment_failed arms below.
+  const isUnboundAutomaticRefill =
     input.groupSponsorshipAuthorizationId !== null &&
     input.groupSponsorshipChargeOrdinal !== null &&
     input.groupSponsorshipChargeOrdinal > 0 &&
@@ -873,7 +874,7 @@ function isHostedUsageCreditPurchaseSafeForAccountDeletion(input: Pick<
       case HostedUsageCreditPurchaseStatus.expired:
         return input.grantSlotReleasedAt !== null && input.paidAt === null;
       case HostedUsageCreditPurchaseStatus.payment_failed:
-        return isTerminalUnboundAutomaticRefillFailure ||
+        return isUnboundAutomaticRefill ||
           input.stripeCheckoutSessionLookupKey !== null;
       case HostedUsageCreditPurchaseStatus.fulfilled:
         return Boolean(
@@ -907,7 +908,7 @@ function isHostedUsageCreditPurchaseSafeForAccountDeletion(input: Pick<
       // no provider event left, so deletion proves absence and releases it
       // while the payer's keys still exist; it is never detached holding one.
       return hasSessionProof || (
-        isTerminalUnboundAutomaticRefillFailure &&
+        isUnboundAutomaticRefill &&
         input.grantSlotReleasedAt !== null
       );
     case HostedUsageCreditPurchaseStatus.fulfilled:

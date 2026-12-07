@@ -41,6 +41,7 @@ vi.mock("@/src/lib/linq/api", () => ({
 import { runHostedProviderWebhookSubscriptionAlertMonitor } from "@/src/lib/hosted-operational-alert/provider-webhook-subscription-monitor";
 import {
   checkProviderWebhookSubscription,
+  describeProviderWebhookError,
   describeProviderWebhookProblem,
   PROVIDER_WEBHOOK_ADAPTERS,
   type ProviderWebhookAdapter,
@@ -204,7 +205,28 @@ describe("Linq adapter", () => {
     expect(mocks.linqUpdate).toHaveBeenCalledWith("sub_murph", {
       subscribed_events: withListed(HOSTED_LINQ_WEBHOOK_EVENT_TYPES.filter((type) => !type.startsWith("poll.")), HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
       target_url: `${TARGET}?version=2026-02-03`,
-    }, { signal: undefined });
+    });
+  });
+
+  it("sync still adds the types when another subscription already holds the pinned URL, and says why the URL stayed", async () => {
+    // Linq allows a URL once per account, inactive subscriptions included.
+    const unpinned = { subscribed_events: HOSTED_LINQ_WEBHOOK_EVENT_TYPES.filter((type) => !type.startsWith("poll.")), target_url: TARGET };
+    mocks.linqList.mockResolvedValue({
+      subscriptions: [subscription(unpinned), subscription({ id: "sub_old", is_active: false })],
+    });
+    await expect(sync("Linq")).resolves.toBe([
+      "Added the missing code-owned event types and payload version 2026-02-03 to 1 subscription(s).",
+      `1 kept an unpinned URL because another Linq subscription already uses ${TARGET}?version=2026-02-03, and Linq allows a URL once per account; delete that one or pin this one by hand.`,
+    ].join(" "));
+    expect(mocks.linqUpdate).toHaveBeenCalledExactlyOnceWith("sub_murph", {
+      subscribed_events: withListed(unpinned.subscribed_events, HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
+    });
+
+    // Of two unpinned subscriptions, only the first can take the pinned URL.
+    mocks.linqUpdate.mockClear();
+    mocks.linqList.mockResolvedValue({ subscriptions: [subscription(unpinned), subscription({ ...unpinned, id: "sub_second" })] });
+    await expect(sync("Linq")).resolves.toMatch(/to 2 subscription\(s\)\. 1 kept an unpinned URL/u);
+    expect(mocks.linqUpdate.mock.calls.map(([id, body]) => [id, "target_url" in body])).toEqual([["sub_murph", true], ["sub_second", false]]);
   });
 
   it("sync leaves a pinned subscription's URL alone and skips a complete one", async () => {
@@ -217,7 +239,7 @@ describe("Linq adapter", () => {
     );
     expect(mocks.linqUpdate).toHaveBeenCalledExactlyOnceWith("sub_murph", {
       subscribed_events: [...lacking, "message.edited"],
-    }, { signal: undefined });
+    });
   });
 });
 
@@ -285,6 +307,17 @@ describe("Telegram adapter", () => {
     });
   });
 
+  it("sync names exactly the listed types on a webhook left on Telegram's default set", async () => {
+    // Telegram's default also sends types Murph does not handle, such as edits; naming the list stops those.
+    mocks.callHostedTelegramApi
+      .mockResolvedValueOnce({ ok: true, result: { pending_update_count: 0, url: WEBHOOK_URL } })
+      .mockResolvedValueOnce({ ok: true, result: true });
+    await expect(sync("Telegram")).resolves.toBe("Added the missing code-owned update types to the webhook.");
+    const sent = mocks.callHostedTelegramApi.mock.lastCall?.[0] as { body: { allowed_updates: string[] }; method: string };
+    expect(sent.method).toBe("setWebhook");
+    expect([...sent.body.allowed_updates].sort()).toEqual([...HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES].sort());
+  });
+
   it("sync sends nothing when the live webhook rejects the secret, points elsewhere, or a credential is missing", async () => {
     info({});
     probe.mockResolvedValue(new Response(null, { status: 401 }));
@@ -306,28 +339,59 @@ describe("checkProviderWebhookSubscription", () => {
   const fake = (check: ProviderWebhookAdapter["check"]): ProviderWebhookAdapter =>
     ({ check, provider: "Stripe", sync: async () => "unused" });
 
-  it("retries one failed read, and reports a second failure as one unavailable problem", async () => {
+  /** Runs a check to completion, skipping the pause before its retry. */
+  async function settleCheck(adapterUnderTest: ProviderWebhookAdapter) {
+    vi.useFakeTimers();
+    try {
+      const pending = checkProviderWebhookSubscription(adapterUnderTest, { env: ENV });
+      await vi.runAllTimersAsync();
+      return await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("retries one failed read after a pause, and reports a second failure as one unavailable problem", async () => {
     const flaky = vi.fn<ProviderWebhookAdapter["check"]>()
       .mockRejectedValueOnce(new Error("Synthetic timeout."))
       .mockResolvedValueOnce([]);
-    await expect(checkProviderWebhookSubscription(fake(flaky), { env: ENV })).resolves.toEqual([]);
+    vi.useFakeTimers();
+    try {
+      const pending = checkProviderWebhookSubscription(fake(flaky), { env: ENV });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(flaky).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(flaky).toHaveBeenCalledTimes(2);
     expect(mocks.logHostedOnboardingDiagnostic).not.toHaveBeenCalled();
 
-    const down = vi.fn<ProviderWebhookAdapter["check"]>(async () => { throw new Error("This API key lacks webhook endpoint read access."); });
-    await expect(checkProviderWebhookSubscription(fake(down), { env: ENV })).resolves.toEqual([{ kind: "unavailable", provider: "Stripe" }]);
+    const down = vi.fn<ProviderWebhookAdapter["check"]>(async () => {
+      throw Object.assign(new Error("This API key lacks webhook endpoint read access."), { name: "StripePermissionError", statusCode: 403 });
+    });
+    await expect(settleCheck(fake(down))).resolves.toEqual([{ kind: "unavailable", provider: "Stripe" }]);
     expect(down).toHaveBeenCalledTimes(2);
     expect(mocks.logHostedOnboardingDiagnostic).toHaveBeenCalledExactlyOnceWith(
       "hosted-operational-alert.provider-webhook-subscription",
-      { kind: "unavailable", provider: "Stripe", reason: "unhandled" },
+      { kind: "unavailable", provider: "Stripe", reason: "StripePermissionError (HTTP 403)" },
     );
     await expect(checkProviderWebhookSubscription(fake(async () => null), { env: ENV })).resolves.toBeNull();
   });
 
   it("reads Telegram's response strictly", async () => {
     mocks.callHostedTelegramApi.mockResolvedValue({ ok: false, description: "Unauthorized" });
-    await expect(checkProviderWebhookSubscription(adapter("Telegram"), { env: ENV }))
-      .resolves.toEqual([{ kind: "unavailable", provider: "Telegram" }]);
+    await expect(settleCheck(adapter("Telegram"))).resolves.toEqual([{ kind: "unavailable", provider: "Telegram" }]);
+  });
+
+  it("names a failure by its code or HTTP status, never its message", () => {
+    expect(describeProviderWebhookError(Object.assign(new Error("Unauthorized token linq-secret"), { name: "AuthenticationError", status: 401 })))
+      .toBe("AuthenticationError (HTTP 401)");
+    expect(describeProviderWebhookError(Object.assign(new Error("Rate limited"), { name: "StripeRateLimitError", statusCode: 429 })))
+      .toBe("StripeRateLimitError (HTTP 429)");
+    expect(describeProviderWebhookError(new TypeError("fetch failed"))).toBe("TypeError");
+    expect(describeProviderWebhookError("boom")).toBe("string");
   });
 
   it("describes each problem in one line", () => {

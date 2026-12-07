@@ -63,12 +63,15 @@ describe("syncProviderWebhooks", () => {
 
   it("reports a failed apply and the gap that remains", async () => {
     const stripe = fakeAdapter("Stripe", [[MISSING]]);
-    stripe.sync.mockRejectedValueOnce(new Error("This API key lacks webhook endpoint write access."));
+    stripe.sync.mockRejectedValueOnce(Object.assign(
+      new Error("This API key lacks webhook endpoint write access."),
+      { name: "StripePermissionError", statusCode: 403 },
+    ));
 
     await expect(syncProviderWebhooks({ adapters: [stripe], apply: true, env: {}, log })).resolves.toBe(false);
     expect(lines).toEqual([
       "Stripe: the webhook lacks 1 type Murph acts on: payment_intent.succeeded.",
-      "Stripe: apply failed: This API key lacks webhook endpoint write access.",
+      "Stripe: apply failed, StripePermissionError (HTTP 403): This API key lacks webhook endpoint write access.",
       "Stripe: the webhook lacks 1 type Murph acts on: payment_intent.succeeded.",
     ]);
   });

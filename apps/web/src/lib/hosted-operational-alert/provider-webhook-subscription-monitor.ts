@@ -68,7 +68,8 @@ export async function runHostedProviderWebhookSubscriptionAlertMonitor(input: {
   if (!alertConfig) return { configured: false, outcome: "disabled" as const };
   const now = input.now ?? new Date();
   const prisma = input.prisma ?? getPrisma();
-  const providers = await Promise.all((input.adapters ?? PROVIDER_WEBHOOK_ADAPTERS).map(async (adapter) => {
+  // Settle every provider, so one failed email does not hide the others' results.
+  const settled = await Promise.allSettled((input.adapters ?? PROVIDER_WEBHOOK_ADAPTERS).map(async (adapter) => {
     const spec = buildSpec({ adapter, env, signal: input.signal });
     const health = await spec.readHealth({ now, prisma });
     return [adapter.provider, await runHostedOperationalEmailIncident({
@@ -76,5 +77,8 @@ export async function runHostedProviderWebhookSubscriptionAlertMonitor(input: {
       prisma, sendAlert: input.sendAlert, signal: input.signal, spec,
     })] as const;
   }));
+  const failure = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failure) throw failure.reason;
+  const providers = settled.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
   return { configured: true, providers: Object.fromEntries(providers) };
 }

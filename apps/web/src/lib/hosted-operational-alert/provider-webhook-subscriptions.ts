@@ -25,6 +25,8 @@ import { normalizeNullableString } from "../primitives";
 import { probeTelegramWebhookSecret } from "./telegram-webhook-secret-probe";
 
 const PROVIDER_REQUEST_TIMEOUT_MS = 10_000;
+/** A failed read is tried again after this pause, so a brief provider blip is not reported. */
+const PROVIDER_READ_RETRY_DELAY_MS = 2_000;
 /** The listed types Telegram sends only when `allowed_updates` names them. */
 const TELEGRAM_OPT_IN_UPDATE_TYPES: readonly HostedTelegramWebhookUpdateType[] = ["message_reaction", "message_reaction_count"];
 
@@ -47,13 +49,14 @@ export type ProviderWebhookEnv = Readonly<Record<string, string | undefined>>;
  * One provider's live subscription against its code-owned list. `check`
  * returns null when `env` has no credential for the provider and throws when
  * the read fails. `sync` only adds missing listed types to Murph's existing
- * subscription, never removes one and never creates an endpoint, and says
- * what it did or why it did nothing.
+ * subscription and never creates an endpoint, and says what it did or why it
+ * did nothing. It never removes a type the subscription names; a Telegram
+ * webhook on Telegram's unnamed default set gets the listed types instead.
  */
 export type ProviderWebhookAdapter = {
   check(input: { env: ProviderWebhookEnv; signal?: AbortSignal }): Promise<ProviderWebhookProblem[] | null>;
   provider: ProviderWebhookProvider;
-  sync(input: { env: ProviderWebhookEnv; signal?: AbortSignal }): Promise<string>;
+  sync(input: { env: ProviderWebhookEnv }): Promise<string>;
 };
 
 async function readStripeEndpoints(env: ProviderWebhookEnv) {
@@ -110,7 +113,10 @@ async function readLinqSubscriptions(env: ProviderWebhookEnv, signal: AbortSigna
   // Local tunnels may share the account, so only the app's own origin counts.
   const murph = subscriptions.filter((subscription) =>
     subscription.is_active && isWebhookUrl(subscription.target_url, target));
-  return { murph, run, target };
+  // Linq allows each target URL once per account, active or not.
+  const pinnedUrlTaken = subscriptions.some((subscription) =>
+    isWebhookUrl(subscription.target_url, target) && readLinqVersion(subscription) === HOSTED_LINQ_WEBHOOK_VERSION);
+  return { murph, pinnedUrlTaken, run, target };
 }
 
 const linqAdapter: ProviderWebhookAdapter = {
@@ -127,26 +133,34 @@ const linqAdapter: ProviderWebhookAdapter = {
         listMissingProviderWebhookTypes(HOSTED_LINQ_WEBHOOK_EVENT_TYPES, subscription.subscribed_events))),
     ];
   },
-  async sync({ env, signal }) {
-    const subscriptions = await readLinqSubscriptions(env, signal);
+  async sync({ env }) {
+    const subscriptions = await readLinqSubscriptions(env, undefined);
     if (!subscriptions?.murph.length) {
       return "No active subscription at the app's Linq webhook; nothing sent. Re-activate Murph's subscription in Linq. A new one has a new signing secret for LINQ_WEBHOOK_SECRET.";
     }
     const targetUrl = `${subscriptions.target}?version=${HOSTED_LINQ_WEBHOOK_VERSION}`;
+    let pinnedUrlTaken = subscriptions.pinnedUrlTaken;
     let updated = 0;
+    let unmoved = 0;
     for (const subscription of subscriptions.murph) {
       const pinned = readLinqVersion(subscription) === HOSTED_LINQ_WEBHOOK_VERSION;
       if (pinned && listMissingProviderWebhookTypes(HOSTED_LINQ_WEBHOOK_EVENT_TYPES, subscription.subscribed_events).length === 0) {
         continue;
       }
+      // Only an unpinned subscription moves, and only while no subscription holds the pinned URL.
+      const move = !pinned && !pinnedUrlTaken;
       await subscriptions.run((client) => client.webhookSubscriptions.update(subscription.id, {
         subscribed_events: withListedTypes(subscription.subscribed_events, HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
-        // Linq allows each target URL once per account, so only an unpinned subscription moves.
-        ...(pinned ? {} : { target_url: targetUrl }),
-      }, { signal }));
+        ...(move ? { target_url: targetUrl } : {}),
+      }));
+      pinnedUrlTaken ||= move;
+      unmoved += pinned || move ? 0 : 1;
       updated += 1;
     }
-    return `Added the missing code-owned event types and payload version ${HOSTED_LINQ_WEBHOOK_VERSION} to ${updated} subscription(s).`;
+    return [
+      `Added the missing code-owned event types and payload version ${HOSTED_LINQ_WEBHOOK_VERSION} to ${updated} subscription(s).`,
+      ...(unmoved === 0 ? [] : [`${unmoved} kept an unpinned URL because another Linq subscription already uses ${targetUrl}, and Linq allows a URL once per account; delete that one or pin this one by hand.`]),
+    ].join(" ");
   },
 };
 
@@ -196,24 +210,26 @@ const telegramAdapter: ProviderWebhookAdapter = {
       listMissingProviderWebhookTypes(HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES, readTelegramSubscribedTypes(info.allowed_updates)),
     ]);
   },
-  async sync({ env, signal }) {
+  async sync({ env }) {
     const access = readTelegramAccess(env);
     const secret = normalizeNullableString(env.TELEGRAM_WEBHOOK_SECRET);
     if (!access || !secret) {
       return "Needs TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET and HOSTED_ONBOARDING_PUBLIC_BASE_URL; nothing sent.";
     }
-    const info = await readTelegramWebhookInfo(access.botToken, signal);
+    const info = await readTelegramWebhookInfo(access.botToken, undefined);
     // Only the type list changes here; pointing the bot at a URL is a person's call.
     if (!isWebhookUrl(info.url, access.target)) {
       return `The webhook is not at ${access.target}; set it by hand. Nothing sent.`;
     }
     // setWebhook also resends the secret; a wrong one would lock Telegram out.
-    const status = await probeTelegramWebhookSecret({ secret, signal, timeoutMs: PROVIDER_REQUEST_TIMEOUT_MS, url: info.url });
+    const status = await probeTelegramWebhookSecret({ secret, timeoutMs: PROVIDER_REQUEST_TIMEOUT_MS, url: info.url });
     if (status !== 400) {
       return `The live webhook did not accept TELEGRAM_WEBHOOK_SECRET (HTTP ${status}); nothing sent.`;
     }
     telegramAccepted.parse(await callHostedTelegramApi({
       body: {
+        // On Telegram's unnamed default set this names the listed types only, so
+        // default types Murph does not handle (edits, channel posts) stop.
         allowed_updates: withListedTypes(readTelegramSubscribedTypes(info.allowed_updates), HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES),
         ...(info.max_connections ? { max_connections: info.max_connections } : {}),
         secret_token: secret,
@@ -222,7 +238,6 @@ const telegramAdapter: ProviderWebhookAdapter = {
       botToken: access.botToken,
       method: "setWebhook",
       readJson: true,
-      ...(signal ? { signal } : {}),
     }));
     return "Added the missing code-owned update types to the webhook.";
   },
@@ -231,9 +246,9 @@ const telegramAdapter: ProviderWebhookAdapter = {
 export const PROVIDER_WEBHOOK_ADAPTERS: readonly ProviderWebhookAdapter[] = [linqAdapter, stripeAdapter, telegramAdapter];
 
 /**
- * One provider's problems, null when unconfigured. A read is tried twice, so a
- * single slow response is not reported; a second failure is one "unavailable"
- * problem.
+ * One provider's problems, null when unconfigured. A failed read is tried again
+ * after a pause, so a brief blip is not reported; a second failure is one
+ * "unavailable" problem.
  */
 export async function checkProviderWebhookSubscription(
   adapter: ProviderWebhookAdapter,
@@ -243,15 +258,28 @@ export async function checkProviderWebhookSubscription(
     try {
       return await adapter.check({ env: input.env, signal: input.signal });
     } catch (error) {
-      if (attempt < 2 && !input.signal?.aborted) continue;
+      if (attempt < 2 && !input.signal?.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, PROVIDER_READ_RETRY_DELAY_MS));
+        continue;
+      }
       logHostedOnboardingDiagnostic("hosted-operational-alert.provider-webhook-subscription", {
         kind: "unavailable",
         provider: adapter.provider,
-        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
+        reason: describeProviderWebhookError(error),
       });
       return [{ kind: "unavailable", provider: adapter.provider }];
     }
   }
+}
+
+/** Why a provider call failed, without its message: an error code, or the error's name and HTTP status. */
+export function describeProviderWebhookError(error: unknown): string {
+  if (isHostedOnboardingError(error)) return error.code;
+  if (!(error instanceof Error)) return typeof error;
+  // Linq's SDK errors carry `status`, Stripe's `statusCode`.
+  const { status, statusCode } = error as { status?: unknown; statusCode?: unknown };
+  const http = typeof status === "number" ? status : typeof statusCode === "number" ? statusCode : null;
+  return http === null ? error.name : `${error.name} (HTTP ${http})`;
 }
 
 export function describeProviderWebhookProblem(problem: ProviderWebhookProblem): string {

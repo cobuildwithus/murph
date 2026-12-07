@@ -258,25 +258,26 @@ export async function signalHostedRuntimeRecheckRuntime(
 }
 
 /** A committed billing or allowance change for this member. Game rooms that
- * borrow its balance hold work on it too, so each is rechecked once first. The
- * funding read already admitted them, so their access is not read again. The
- * member's own recheck always runs, and its errors reach the caller as before;
- * a borrower failure is rethrown after it, so the caller can retry. */
+ * borrow its balance hold work on it too, so each is rechecked alongside it,
+ * once. The funding read already admitted them, so their access is not read
+ * again. Every signal runs even when another fails. A borrower failure wins
+ * over the member's own outcome: callers retry on it, while some treat the
+ * member's inactive error as done. */
 export async function signalHostedAllowanceRuntimeRecheck(
   input: SignalHostedRuntimeControlInput,
 ): Promise<HostedRuntimeSignalResult> {
   const prisma = input.prisma ?? getPrisma();
-  let borrowerFailure: { error: unknown } | null = null;
-  try {
-    for (const userId of await readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma })) {
-      await signalHostedRetentionRuntimeRecheck({ ...input, prisma, userId });
-    }
-  } catch (error) {
-    borrowerFailure = { error };
-  }
-  const result = await signalHostedRuntimeRecheckRuntime({ ...input, prisma });
-  if (borrowerFailure) throw borrowerFailure.error;
-  return result;
+  const [borrowers, member] = await Promise.allSettled([
+    readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma }).then((userIds) =>
+      Promise.allSettled(userIds.map((userId) => signalHostedRetentionRuntimeRecheck({ ...input, prisma, userId })))),
+    signalHostedRuntimeRecheckRuntime({ ...input, prisma }),
+  ]);
+  const borrowerFailure = borrowers.status === "rejected"
+    ? borrowers
+    : borrowers.value.find((signal): signal is PromiseRejectedResult => signal.status === "rejected");
+  if (borrowerFailure) throw borrowerFailure.reason;
+  if (member.status === "rejected") throw member.reason;
+  return member.value;
 }
 
 export async function signalHostedRuntimeOwnerReleasedRuntime(

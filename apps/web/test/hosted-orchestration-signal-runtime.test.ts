@@ -374,7 +374,7 @@ describe("hosted runtime Temporal signaling", () => {
     );
   });
 
-  it("rechecks each room borrowing the member's allowance once, then the member", async () => {
+  it("rechecks each room borrowing the member's allowance once, alongside the member", async () => {
     mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a", "room_borrow_b"]);
     const abortSignal = new AbortController().signal;
 
@@ -391,10 +391,10 @@ describe("hosted runtime Temporal signaling", () => {
       beneficiaryMemberId: "member_123",
       prisma: mocks.prisma,
     });
-    expect(signaledWorkflowIds()).toEqual([
+    expect(signaledWorkflowIds().sort()).toEqual([
+      "hosted-user-runtime:member_123",
       "hosted-user-runtime:room_borrow_a",
       "hosted-user-runtime:room_borrow_b",
-      "hosted-user-runtime:member_123",
     ]);
     for (const [, options] of mocks.signalWithStart.mock.calls) {
       expect(options.signalArgs).toEqual([{ kind: "runtime_recheck_requested" }]);
@@ -416,15 +416,19 @@ describe("hosted runtime Temporal signaling", () => {
     expect(mocks.hostedMemberFindUnique).toHaveBeenCalledOnce();
   });
 
-  it("still rechecks the member when a borrowing room fails, then keeps that failure retryable", async () => {
-    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
-    mocks.signalWithStart.mockRejectedValueOnce(new Error("Temporal unavailable"));
+  it("still signals every other room and the member when one borrowing room fails, then keeps that failure retryable", async () => {
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a", "room_borrow_b"]);
+    failSignalFor("hosted-user-runtime:room_borrow_a", new Error("Temporal unavailable"));
 
     await expect(signalHostedAllowanceRuntimeRecheck({
       client: buildClient(),
       userId: "member_123",
     })).rejects.toThrow("Temporal unavailable");
-    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:room_borrow_a", "hosted-user-runtime:member_123"]);
+    expect(signaledWorkflowIds().sort()).toEqual([
+      "hosted-user-runtime:member_123",
+      "hosted-user-runtime:room_borrow_a",
+      "hosted-user-runtime:room_borrow_b",
+    ]);
 
     mocks.signalWithStart.mockClear();
     mocks.readGameChatAllowanceBorrowers.mockRejectedValueOnce(new Error("Database unavailable"));
@@ -433,6 +437,19 @@ describe("hosted runtime Temporal signaling", () => {
       userId: "member_123",
     })).rejects.toThrow("Database unavailable");
     expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:member_123"]);
+  });
+
+  it("keeps a borrowing room's failure retryable when the credited member itself is inactive", async () => {
+    // Stripe completes an event on the member's inactive error, so the
+    // borrower's failure must be the one the caller sees.
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
+    mocks.hostedMemberFindUnique.mockResolvedValue(null);
+    failSignalFor("hosted-user-runtime:room_borrow_a", new Error("Temporal unavailable"));
+
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toThrow("Temporal unavailable");
   });
 
   it("signals exact runtime owner releases without upserting workspace", async () => {
@@ -1112,6 +1129,12 @@ describe("hosted runtime Temporal signaling", () => {
     expect(mocks.signalWithStart).not.toHaveBeenCalled();
   });
 });
+
+function failSignalFor(workflowId: string, error: Error) {
+  mocks.signalWithStart.mockImplementation(async (_type, options) => {
+    if (options.workflowId === workflowId) throw error;
+  });
+}
 
 function signaledWorkflowIds(): string[] {
   return mocks.signalWithStart.mock.calls.map(([, options]) => options.workflowId);

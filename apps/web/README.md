@@ -1638,8 +1638,10 @@ with a compatible build. No production activation or rollback is implied by a PR
   environment. It only reads and prints each provider's diff; add `--apply` to
   add the missing types to Murph's existing subscriptions (Stripe
   `enabled_events`, the Linq subscription's events and version, Telegram
-  `allowed_updates`). It never removes a type and never creates an endpoint,
-  because a new one has a new signing secret. Telegram's `setWebhook` also
+  `allowed_updates`). It never removes a type a subscription names and never
+  creates an endpoint, because a new one has a new signing secret. A Telegram
+  webhook left on Telegram's default set gets exactly the listed types, so
+  default types Murph does not handle, such as edits, stop arriving. Telegram's `setWebhook` also
   resends the secret, which Telegram cannot show, so apply first proves the
   secret against the live webhook and leaves a webhook at another URL to a
   person. The minute
