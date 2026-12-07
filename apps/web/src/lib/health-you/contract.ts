@@ -233,7 +233,12 @@ const section = z.object({
 const labFlag = z.enum(["high", "low", "normal"]).nullable();
 /** The lab printed the result past `value`: "<0.2" is a value below 0.2. Absent for an exact result. */
 const comparator = z.enum(["<", "<=", ">", ">="]).optional();
-const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag, comparator });
+/**
+ * Murph worked `value` out from other results, such as eGFR from a newer creatinine, and the row that opens the
+ * result shows the same value. No lab printed it; its flag and range are the latest lab report's range for that test.
+ */
+const workedOut = z.literal(true).optional();
+const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag, comparator, workedOut });
 const blood = z.object({
   latest: maybe(date),
   years: n,
@@ -255,6 +260,7 @@ const marker = z.object({
   // Defaults let a cache written before these fields still say the view was ready.
   flag: labFlag.default(null),
   comparator,
+  workedOut,
   /**
    * The reporting lab's own range for the latest reading, in its unit; one side can be open. `source: "murph"`
    * marks Murph's typical adult range, sent when the lab gave none: an app labels it as typical, not the lab's.

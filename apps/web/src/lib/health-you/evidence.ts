@@ -29,6 +29,8 @@ export interface MarkerInput {
   abnormal?: true;
   /** The result was printed past `value`, such as "<0.2". The age never reads it. */
   comparator?: "<" | "<=" | ">" | ">=";
+  /** Murph worked the value out from other results (eGFR from creatinine): no lab printed it. */
+  workedOut?: true;
   modelKey?: string;
 }
 /**

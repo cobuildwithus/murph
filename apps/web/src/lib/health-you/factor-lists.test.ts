@@ -743,7 +743,7 @@ it("lists a result its own lab flags high or low in Needs work with the model's 
     labels: [{ text: "3.8" }, { text: "10.8" }] });
 });
 
-it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from creatinine keeps its own list and bar", () => {
+it("reads an eGFR worked out from newer creatinine against its lab's own range, never the older draw's flag", () => {
   const rate = "mL/min/1.73m2", earlier = "2032-02-01";
   const creatinine = { date, marker: "creatinine", value: 0.6, unit: "mg/dL" };
   const own = labDraw("creatinine", 0.6, "mg/dL", { low: 0.5, high: 1.05 });
@@ -754,7 +754,11 @@ it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from
   const worked = read([older], [own, labDraw("egfr", 52, rate, undefined, earlier)]);
   expect(worked).toMatchObject({ list: "healthy" });
   expect(Number(worked.value)).toBeGreaterThan(100);
-  expect(read([older], [own, labDraw("egfr", 52, rate, { low: 60 }, earlier)])).toEqual(worked);
+  // The older draw was low against 60. The rate worked out today is read against the same 60, and is in range.
+  const ranged = read([older], [own, labDraw("egfr", 52, rate, { low: 60 }, earlier)]);
+  expect(ranged).toEqual({ ...worked, bar: ranged.bar });
+  expect(labels(ranged)).toEqual(["60"]);
+  expect(toneAt(ranged.bar!)).toBe("healthy");
   // Reported with today's creatinine, the lab's own eGFR is the reading the row reads, and its flag and range count.
   const same = { date, marker: "egfr", value: 115, unit: rate };
   const reportedRate = read([same], [own, labDraw("egfr", 115, rate)]);
@@ -851,22 +855,26 @@ it("writes a lab's limits as the row writes its value, so a range converted from
     .toMatchObject({ youText: "100", labels: [{ text: "30" }, { text: "100.16" }] });
 });
 
-it("keeps a lab's report of a value Murph can work out off a row it works out from a newer draw", () => {
+it("reads a value Murph works out from a newer draw against the range its lab gave the same test, never that report's flag", () => {
   const older = "2031-12-01", man = { age: 55, sex: "male" }, checkins = [{ date, smoking: "never" }];
   const lipids = [{ date, marker: "total_cholesterol", value: 200, unit: "mg/dL", draw_id: "today" },
     { date, marker: "hdl", value: 50, unit: "mg/dL", draw_id: "today" }];
   const nonHdl = (labs: Observation[], markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins, labs }, date, markers))
     .you.factors.find(f => f.key === publicFactorKey("non_hdl"))!;
-  // An older draw reported non-HDL at 150, flagged against under 140. Today's 150 is worked out from today's draw.
-  const report = { date: older, marker: "non_hdl", value: 150, unit: "mg/dL", draw_id: "older" };
-  const worked = nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", undefined, older)]);
+  // An older draw reported non-HDL at 120, in range under 140. Today's 150 is worked out from today's draw, and over it.
+  const report = { date: older, marker: "non_hdl", value: 120, unit: "mg/dL", draw_id: "older" };
+  const worked = nonHdl([report, ...lipids], [labDraw("non_hdl", 120, "mg/dL", undefined, older)]);
   expect(worked.value).toBe("150");
-  expect(nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", { high: 140 }, older)])).toEqual(worked);
+  const over = nonHdl([report, ...lipids], [labDraw("non_hdl", 120, "mg/dL", { high: 140 }, older)]);
+  expect(over).toMatchObject({ value: "150", list: "needsWork" });
+  expect(labels(over)).toEqual(["140"]);
+  expect(toneAt(over.bar!)).toBe("near");
   // Reported on today's draw, the lab's non-HDL is the reading the row reads, and its range counts.
-  const today = nonHdl([...lipids, { ...report, date, draw_id: "today" }], [labDraw("non_hdl", 150, "mg/dL", { high: 140 })]);
+  const today = nonHdl([...lipids, { ...report, date, value: 150, draw_id: "today" }], [labDraw("non_hdl", 150, "mg/dL", { high: 140 })]);
   expect(labels(today)).toEqual(["140"]);
   expect(toneAt(today.bar!)).toBe("near");
-  // Insulin resistance worked out from today's glucose and insulin never takes an older report's flag.
+  // Insulin resistance worked out from today's glucose and insulin has no report in the unit it is written in, so
+  // an older one never gives it a flag or a range.
   const homa = (markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins,
     labs: [{ date, marker: "glucose", value: 90, unit: "mg/dL", fasting: true, panel_id: "draw" },
       { date, marker: "insulin", value: 9, unit: "uIU/mL", fasting: true, panel_id: "draw" }] }, date, markers))

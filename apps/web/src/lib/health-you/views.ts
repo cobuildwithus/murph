@@ -301,16 +301,20 @@ function labResults(input: YouInputs) {
   }).sort((a, b) => a.key.localeCompare(b.key));
 }
 type LabResult = ReturnType<typeof labResults>[number];
-function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
+function bloodViews(input: YouInputs, current: Score | null, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {};
   const all = new Map<string, Bundle["blood"]["all"]["systems"][number]["markers"]>();
   const unchanged: Bundle["blood"]["unchanged"] = [],
     worthALook: typeof unchanged = [];
   let latest: string | undefined,
     inRange = 0;
-  for (const { key, reads, last, daily } of labResults(input)) {
+  for (const { key, reads, last: newest, daily, group } of labResults(input)) {
     const f = factors.find((r) => r.markerKey === key);
     if (reads && !f) continue;
+    // A value the row opening this result worked out from newer results is its newest reading here too.
+    const k = f && !reads ? Object.keys(workedFrom).find((m) => current?.rows[m] && group.some((r) => r.modelKey === m)) : undefined;
+    const worked = k ? labReading(k, current!.rows[k], input, input.asOf) : null;
+    const last = worked?.workedOut && worked.date >= newest.date ? worked : newest;
     const summary = {
       key,
       label: last.label,
@@ -318,6 +322,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       unit: displayUnit(last.unit),
       flag: last.flag,
       ...(last.comparator && { comparator: last.comparator }),
+      ...(last.workedOut && { workedOut: true as const }),
     };
     if (!reads) {
       latest = !latest || latest < last.date ? last.date : latest;
@@ -333,7 +338,8 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       labRange: labRange(last),
       years: f?.years || null,
       target: f?.target,
-      history: daily.flatMap((r) => (r?.unit === last.unit ? [{ date: r.date, value: r.value }] : [])),
+      history: [...daily.flatMap((r) => (r?.unit === last.unit && r.date < last.date ? [{ date: r.date, value: r.value }] : [])),
+        { date: last.date, value: last.value }],
       ...markerText(last),
     };
   }
@@ -652,15 +658,32 @@ const workedFrom: Record<string, string[]> = {
  * holds the row's own value. Both read the value the vault normalized, so a draw holds it exactly. A value Murph
  * can work out (eGFR from creatinine, insulin resistance, non-HDL) takes a lab's report of it only when none of the
  * readings it is worked out from was drawn later, so a value worked out from a newer draw never takes the flag an
- * older report of the same marker gave a number that happens to match.
+ * older report of the same marker gave a number that happens to match. Otherwise it is read as worked out.
  */
-function labReading(k: string, row: Contribution, { markers, evidence }: YouInputs, at: string) {
+function labReading(k: string, row: Contribution, input: YouInputs, at: string) {
   // The engine never reads a result printed past a value ("<0.2").
-  const draws = markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= at && m.value === row.value);
+  const draws = input.markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= at && m.value === row.value);
   const date = draws.map((m) => m.date).sort().at(-1), parts = lookup(workedFrom, k) ?? [];
   // A part drawn later means the engine may have worked the row's value out from it.
   const later = (r: Observation) => parts.includes(String(r.marker)) && rowDay(r) > String(date) && rowDay(r) <= at;
-  return date && !(evidence.labs ?? []).some(later) ? sameDay(draws.filter((m) => m.date === date)) : null;
+  if (date && !(input.evidence.labs ?? []).some(later)) return sameDay(draws.filter((m) => m.date === date));
+  return parts.length ? workedOut(k, parts, row, input, at) : null;
+}
+
+/**
+ * A value Murph worked out from other results, as a reading of its own: dated by the newest of them, and read
+ * against the range of the latest lab report of the same test in the same unit, which is that test's range. None
+ * without such a report to show it beside.
+ */
+function workedOut(k: string, parts: string[], row: Contribution, { markers, evidence }: YouInputs, at: string): MarkerInput | null {
+  const date = (evidence.labs ?? []).filter((r) => parts.includes(String(r.marker)) && r.status !== "pending" && rowDay(r) <= at)
+    .map(rowDay).sort().at(-1);
+  const report = markers.filter((m) => m.modelKey === k && m.date <= at && displayUnit(m.unit) === displayUnit(row.unit))
+    .sort((a, b) => a.date.localeCompare(b.date)).at(-1);
+  if (typeof row.value !== "number" || !date || !report) return null;
+  const { key, analyte, label, unit, system, typical } = report, range = report.range ?? typical;
+  return { date, key, analyte, label, unit, system, modelKey: k, value: row.value, flag: labFlag(row.value, null, range),
+    ...(range && { range }), ...(!report.range && typical && { rangeSource: "murph" as const }), workedOut: true };
 }
 const flagged = (lab: Pick<MarkerInput, "flag"> | null | undefined) => lab?.flag === "high" || lab?.flag === "low";
 
@@ -869,7 +892,7 @@ export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
     ...views,
     age: current && you.age ? ageHistory(input, current, you.age, pasts) : null,
     week: week && { ...week.detail, days: weekDays(input) },
-    ...bloodViews(input, factors, you.notCounted),
+    ...bloodViews(input, current, factors, you.notCounted),
     sleep: section(input, "sleep", factors, you.notCounted),
     fitness: section(input, "fitness", factors, you.notCounted),
     commitments: commitmentFacts(input, you.state === "ready" ? current : null),

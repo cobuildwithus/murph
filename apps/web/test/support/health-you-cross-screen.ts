@@ -333,7 +333,8 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
     }
     for (const [analyte, rows] of newest) {
       const date = rows[0].date, shown = newestOf(analyte);
-      if (shown === date) continue;
+      // A value worked out from newer results can be newer than any lab report of it.
+      if (shown && shown >= date) continue;
       const reasons = rows.map((row) => {
         const hidden = hiddenReason(row);
         if (hidden) return hidden;
@@ -375,9 +376,13 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       if (!ownPage && shownDate(f.markerKey!)! < newestOf(analyte)!) add("row.links-older-alias", f.key, `${f.markerKey} (${analyte})`);
       const k = current && Object.keys(current.rows).find((m) => publicFactorKey(m) === f.key);
       const row = k ? current?.rows[k] : undefined;
-      const read = k && row ? rowDraw(k, row, input!) : null;
-      const draw = read?.draw ?? null, match = read?.match ?? null;
       const pageDate = shownDate(f.markerKey!);
+      // A value Murph worked out is the page's newest reading, the one the row reads.
+      const worked = !!page.workedOut && !!row && page.value === row.value;
+      const read = k && row ? rowDraw(k, row, input!) : null;
+      const own = worked ? { key: f.markerKey!, date: pageDate!, flag: page.flag } : null;
+      const draw = own ?? read?.draw ?? null, match = own ?? read?.match ?? null;
+      if (page.workedOut && !worked) add("row.worked-out-differs", f.key, `row ${f.value}, page ${iosNumber(page.value)}`);
       if (read && !match) {
         // The row's value is on no result page: worked out from other results, or read from a draw the list hides.
         add(k && workedFrom[k] ? "row.value-worked-out" : "row.value-not-on-page", f.key,
@@ -387,7 +392,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
         add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw" + (page.comparator ? ":comparator" : ""), f.key,
           `row ${match.key}@${match.date}${match.flag ? " " + match.flag : ""}, page ${f.markerKey}@${pageDate}${page.flag ? " " + page.flag : ""}`);
       }
-      if (read?.partLater && match) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
+      if (read?.partLater && match && !worked) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
       const sameDraw = !!match && analyteOf(match.key) === analyte && match.date === pageDate;
       if (sameDraw && draw && draw.flag !== page.flag) add("row.flag-differs-from-page", f.key, `${draw.flag} / ${page.flag}`);
       if (sameDraw && iosNumber(page.value) !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${iosNumber(page.value)}"`);

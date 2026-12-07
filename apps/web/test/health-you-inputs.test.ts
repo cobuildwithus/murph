@@ -476,7 +476,7 @@ describe("dated private replica projections", () => {
       observedAt: offset(today, -90) + "T09:00:00Z", metricKey: "egfr", biomarkerKey: null, analyte: "eGFR",
       sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-old",
       fastingStatus: "unknown", parentResultStatus: "abnormal", flag: "low", specimenKind: "serum",
-      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 55, normalizedUnit: "mL/min/1.73m2", normalizedValue: 55,
+      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 55, normalizedUnit: "mL/min/1.73m^2", normalizedValue: 55,
     };
     const newer = { ...older, id: "egfr-new", date: today, observedAt: today + "T09:00:00Z", metricKey: "egfr-ckd-epi",
       drawId: "draw-new", parentResultStatus: "normal" as const, flag: "normal" as const, value: 82, normalizedValue: 82 };
@@ -490,6 +490,30 @@ describe("dated private replica projections", () => {
     expect(views.blood.all.total).toBe(1);
     const row = views.you.factors.find(f => f.key === "egfr");
     expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
+  });
+  it("shows a value worked out from a newer result on its result page, as the row shows it", () => {
+    const r = replica();
+    r.metricRows = [];
+    const egfr: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-lab", date: offset(today, -120),
+      observedAt: offset(today, -120) + "T09:00:00Z", metricKey: "egfr", biomarkerKey: null, analyte: "eGFR",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-old",
+      fastingStatus: "unknown", parentResultStatus: "normal", flag: "normal", specimenKind: "serum",
+      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 88, normalizedUnit: "mL/min/1.73m^2", normalizedValue: 88,
+    };
+    const creatinine = { ...egfr, id: "creatinine-new", date: today, observedAt: today + "T09:00:00Z", metricKey: "creatinine",
+      analyte: "Creatinine", drawId: "draw-new", referenceRange: { low: 0.7, high: 1.3 }, unit: "mg/dL", value: 1.9,
+      normalizedUnit: "mg/dL", normalizedValue: 1.9, flag: "high" as const };
+    r.labResultRows = [egfr, creatinine];
+    const input = read(r), views = buildViews(input);
+    const worked = Number(score(input.evidence, today)!.rows.egfr.value);
+    expect(worked).toBeLessThan(60);
+    const page = views.markers.egfr;
+    // The page's newest point is the row's worked-out value, read against the lab's eGFR range.
+    expect(page).toMatchObject({ value: worked, workedOut: true, flag: "low", labRange: { low: 60, high: null },
+      history: [{ date: offset(today, -120), value: 88 }, { date: today, value: worked }] });
+    expect(views.blood.worthALook.map(m => m.key)).toContain("egfr");
+    expect(views.you.factors.find(f => f.key === "egfr")).toMatchObject({ markerKey: "egfr", list: "needsWork" });
   });
   it("opens a fasting glucose row on its fasting draws alone, and lists glucose once", () => {
     const r = replica();
