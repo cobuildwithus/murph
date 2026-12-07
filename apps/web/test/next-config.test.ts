@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { globSync, readFileSync } from "node:fs";
+import { globSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -534,6 +534,11 @@ test("the medical summary route traces its fonts, PDFKit profile and Unicode dat
   for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf",
     "pdfkit/js/data/sRGB_IEC61966_2_1.icc", "unicode-properties/data.trie"]) {
     assert.ok(paths.some(file => file.endsWith("/" + asset)), `Missing PDF trace asset: ${asset}`);
+  }
+  // Vercel rejects a function that holds a file under a symlinked directory.
+  for (const file of paths) {
+    const absolute = path.join(repoRoot, "apps/web", file);
+    assert.equal(realpathSync(absolute), absolute, `PDF trace asset is reached through a symlink: ${file}`);
   }
 });
 
