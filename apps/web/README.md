@@ -1626,7 +1626,14 @@ with a compatible build. No production activation or rollback is implied by a PR
   code handles a type the list omits. The minute Stripe cron compares the live
   endpoint with the list once an hour and emails the operator about any missing
   type, and it pulls a usage-credit purchase's missed payment or Checkout event
-  from Stripe after a two-minute grace, emailing that the webhook was missed. Positive
+  from Stripe after a two-minute grace, emailing that the webhook was missed.
+  In live mode the same cron also lists every handled type Stripe created
+  between 60 and 5 minutes ago (the last three days once an hour, at UTC
+  minute 47), records any event Murph has no receipt for and starts its
+  reconciliation, with one batch email per pass. The five-minute alert cron
+  emails the operator when billing state is stuck where nothing will move it:
+  a saved-card payment pending 30 minutes, a Checkout purchase open 30 minutes
+  past its expiry, or a Stripe receipt 15 minutes overdue. Positive
   `invoice.paid` events with `billing_reason: subscription_cycle` still drive
   billing reconciliation but intentionally do not send a positive-payment
   notification. Checkout action owners cover mandatory
