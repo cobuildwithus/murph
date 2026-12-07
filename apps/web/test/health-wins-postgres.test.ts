@@ -17,7 +17,7 @@ import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { GET as wins } from "../app/api/game/v1/health/wins/route";
 import { POST as change } from "../app/api/game/v1/health/wins/[id]/change/route";
 import { freezeHealthSelections, prepareHealthCandidates } from "../src/lib/health-wins/card-options";
-import { generateHealthWins, type HealthWinsInput } from "../src/lib/health-wins/engine";
+import { generateHealthWins, type CardSpec, type HealthWinsInput } from "../src/lib/health-wins/engine";
 import * as inputs from "../src/lib/health-wins/inputs";
 import * as companion from "../src/lib/device-sync/companion-numbers";
 import { GET as profile } from "../app/api/game/v1/health/people/[memberId]/profile/route";
@@ -49,7 +49,7 @@ import * as crypto from "../src/lib/health-wins/crypto";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
 import { issueHostedAppSession } from "./support/hosted-auth-session";
-import { experimentReplica } from "./support/health-win-experiment-replica";
+import { experimentReplica, nightlySleepReplica } from "./support/health-win-experiment-replica";
 
 const deferred = vi.hoisted(() => [] as Array<() => Promise<void>>);
 const imageControl = vi.hoisted(() => ({ putPrivateImage: vi.fn(), privateImageDelivery: vi.fn(), purgePrivateImage: vi.fn() }));
@@ -453,6 +453,43 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       ]));
     }
     expect(load).toHaveBeenCalledOnce();
+  });
+
+  it("publishes only the experiment readings shown by each composer using the same rebuilt set", async () => {
+    const author = await person(), partner = await person();
+    await pair(author, partner);
+    const client = createBrowserVaultQueryClient(await nightlySleepReplica());
+    vi.spyOn(companion, "loadPublishedCompanionMetricReplica").mockResolvedValue({ client, state: "ready", freshness: "fresh" });
+    const preview = await wins(author.request("wins?refresh=1"));
+    expect(preview.status).toBe(200);
+    const set: { setRevision: string; candidates: CardSpec[] } = await preview.json();
+    const card = set.candidates.find(candidate => candidate.kind === "experiment_result")!;
+    expect(card.chart.series).toMatchObject([
+      { mean: 375.94, values: [...Array.from({ length: 29 }, (_, i) => 362 + i), 405] },
+      { mean: 450, values: [420, 450, 480] },
+    ]);
+    const meansOnly = { ...card.chart, series: card.chart.series.map(({ label, start, end, mean }) => ({ label, start, end, mean })) };
+    for (const [selection, expected] of [
+      [{ option: "original" }, meansOnly],
+      [{ option: "original", showsExperimentNightlyValues: true }, card.chart],
+      [{ option: "hide_numbers" }, { type: "hidden" }],
+      [{ option: "hide_numbers", showsExperimentNightlyValues: true }, { type: "hidden" }],
+    ] as const) {
+      const id = randomUUID();
+      const receipt = await post(author.request("posts", "POST", {
+        id, setRevision: set.setRevision, cards: [{ candidateId: card.id, ...selection }],
+      }));
+      expect(receipt.status).toBe(200);
+      const { cardsEncrypted } = await db.healthPost.findUniqueOrThrow({ where: { id }, select: { cardsEncrypted: true } });
+      const [stored] = await crypto.openHealthTexts([{
+        memberId: author.id, table: "health_post", rowId: id, field: "card:0", value: cardsEncrypted[0],
+      }]);
+      expect(JSON.parse(stored).spec.chart).toEqual(expected);
+      const page = await feed(partner.request("feed"));
+      expect(page.status).toBe(200);
+      const { posts } = await page.json();
+      expect(posts.find((item: { id: string }) => item.id === id)?.cards[0].spec.chart).toEqual(expected);
+    }
   });
 
   it.each([false, true])("reads one viewer measure privately without changing suggestions or interactions (legacy: %s)", async legacy => {

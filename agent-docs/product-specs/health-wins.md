@@ -18,6 +18,9 @@ once in `label` and uses `unit` for both the Before and During means in `series`
 Each series can also include `values`, the latest 30 observed nights in that
 unit, oldest first. The mean covers the full window. When the saved outcome
 lacks nightly readings for the window, the app shows the existing bars.
+An Original selection publishes those nightly readings only when its composer
+sends `showsExperimentNightlyValues: true` after displaying the dots.
+Otherwise partners receive the two full-window means.
 `adherence.done` and `adherence.target` give the logged and planned counts.
 The subtitle still describes the observed outcome, adherence and any overlap
 for older apps. A game streak needs at least two scheduled days. Each day counts
