@@ -76,6 +76,7 @@ import {
   describeSafeHostedUsageCreditStripeError,
   encryptHostedUsageCreditPurchaseStripeField,
   HOSTED_USAGE_CREDIT_PURCHASE_STRIPE_PRIVATE_FIELDS,
+  isHostedUsageCreditCheckoutFinalNoPayment,
   reconstructHostedUsageCreditStripeCheckoutRequest,
   requireHostedUsageCreditEncryptedValue,
   requireHostedUsageCreditLookupKey,
@@ -1583,8 +1584,11 @@ async function bindHostedUsageCreditCheckoutSession(input: {
       }
       if (current.grantSlotReleasedAt !== null) {
         if (
-          current.status !== HostedUsageCreditPurchaseStatus.expired ||
-          current.paidAt !== null
+          current.paidAt !== null ||
+          !isHostedUsageCreditCheckoutFinalNoPayment({
+            session: input.session,
+            status: current.status,
+          })
         ) {
           throw buildHostedUsageCreditInvariantError(
             "checkout_release_state_invalid",

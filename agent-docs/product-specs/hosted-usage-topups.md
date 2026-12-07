@@ -615,18 +615,29 @@ block explaining that existing credit must be used or a pending payment must
 resolve; it does not suggest another amount.
 
 A new purchase reserves its future grant slot before provider work by persisting
-an unfulfilled row with a null release marker. Local expiry and ambiguous
-failure do not release it. Only provider-correlated final no-payment evidence
-records `grantSlotReleasedAt`: exact expired-and-unpaid Checkout evidence from
-webhook, retrieve/expire, binding, or account-deletion finalization, or an exact
-canceled saved-card PaymentIntent from its explicit terminal owner. Saved-card
-release fallback, local expiry, and ambiguous or recoverable provider state stay
+an unfulfilled row with a null release marker. A slot stays held while the
+purchase could still take money. Local expiry and ambiguous failure do not
+release it. Only provider-correlated final no-payment evidence records
+`grantSlotReleasedAt`: exact expired-and-unpaid Checkout evidence from webhook,
+retrieve/expire, binding, or account-deletion finalization; a verified
+`checkout.session.async_payment_failed` whose live Session is complete and
+unpaid and whose PaymentIntent needs a new payment method or is canceled; or an
+exact canceled saved-card PaymentIntent from its explicit terminal owner. A
+failed delayed payment is final for its Session: Stripe tells the merchant to
+ask for a new order, and Murph never confirms a Checkout PaymentIntent again. A
+released Checkout row must keep matching its live Session, expired and unpaid
+for `expired` or complete and unpaid for `payment_failed`. Saved-card release
+fallback, local expiry, and ambiguous or recoverable provider state stay
 reserved. Existing unfulfilled rows whose marker is null remain conservatively
-reserved. A reference-free `created`, `expired`, or refill `payment_failed` row
-has no provider event left to end that doubt, so the minute Stripe cron runs the
-account-deletion absence proof on it an hour after its frozen expiry: a found
-Session is reconciled from Stripe, and proven absence records the release while
-keeping a refill failure's status. Explicit recovery may clear a prior release
+reserved; a redelivered async failure releases such a row. A reference-free
+`created`, `expired`, or refill `payment_failed` row has no provider event left
+to end that doubt, so the minute Stripe cron runs the account-deletion absence
+proof on it an hour after its frozen expiry: a found Session is reconciled from
+Stripe, and proven absence records the release while keeping a refill failure's
+status. Account deletion runs the same proof before it detaches a payer, so a
+refill failure never loses its payer while holding a slot. Stripe ends every
+Session within 24 hours, so a refill whose frozen period end is more than a day
+away needs no wait for that expiry. Explicit recovery may clear a prior release
 only after reacquiring capacity. At exactly 32 occupied slots, fulfillment is
 allowed only when the exact purchase reservation is replaced by its positive
 active grant; an unreserved grant is rejected at that boundary.
