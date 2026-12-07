@@ -11,6 +11,7 @@ import {
   runWithFreshHostedDomainRootUnwrapCache,
 } from "../hosted-crypto/domain-root-unwrap-cache";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
+import { formatHostedExecutionSafeLogErrorDetails } from "../hosted-execution/logging";
 import {
   readHostedMailboxWakeAfterDedupeLockTx,
   readHostedMailboxWakeByDedupeKey,
@@ -90,9 +91,11 @@ export async function ingestCompanionUpload<TWake extends HostedExecutionWake>(i
   }
 
   const staged = await control.stageMealPhoto({ ...input.upload, userId: input.memberId })
-    .catch(() => {
+    .catch((error: unknown) => {
       // A staged copy whose response was lost expires through the lifecycle rule.
-      console.warn("Companion upload staging failed; the app was asked to retry.");
+      console.warn("Companion upload staging failed; the app was asked to retry.", {
+        ...formatHostedExecutionSafeLogErrorDetails(error, { code: "COMPANION_UPLOAD_STAGING_FAILED" }),
+      });
       throw storageUnavailable();
     });
   const envelope = input.kind.buildWake({ route: preparedDirectRoute, staged });

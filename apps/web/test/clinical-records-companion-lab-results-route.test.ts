@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   deleteMealPhoto: vi.fn(),
   getPrisma: vi.fn(),
   prepareCurrentHostedMemberDirectRoute: vi.fn(),
+  readHostedAiUsageGate: vi.fn(),
   readHostedExecutionControlClientIfConfigured: vi.fn(),
   readHostedMailboxWakeAfterDedupeLockTx: vi.fn(),
   readHostedMailboxWakeByDedupeKey: vi.fn(),
@@ -41,6 +42,9 @@ vi.mock("@/src/lib/legal/consent", async (original) => ({
 vi.mock("@/src/lib/hosted-routing/member-direct-route", () => ({
   assertPreparedHostedMemberDirectRouteTx: mocks.assertPreparedHostedMemberDirectRouteTx,
   prepareCurrentHostedMemberDirectRoute: mocks.prepareCurrentHostedMemberDirectRoute,
+}));
+vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
+  readHostedAiUsageGate: mocks.readHostedAiUsageGate,
 }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({
   readHostedExecutionControlClientIfConfigured: mocks.readHostedExecutionControlClientIfConfigured,
@@ -86,6 +90,7 @@ describe("POST /api/clinical-records/companion/lab-results", () => {
     mocks.assertHostedHistoricalLaunchConsentGranted.mockResolvedValue(undefined);
     mocks.assertCurrentCompanionUploadAuthorityTx.mockResolvedValue(undefined);
     mocks.countRecentHostedMailboxItems.mockResolvedValue(0);
+    mocks.readHostedAiUsageGate.mockResolvedValue({ allowed: true });
     mocks.prepareCurrentHostedMemberDirectRoute.mockResolvedValue({
       contactLookupKey: null, directRoute: DIRECT_ROUTE, memberId: MEMBER_ID,
     });
@@ -313,6 +318,27 @@ describe("POST /api/clinical-records/companion/lab-results", () => {
       .toBeLessThan(mocks.countRecentHostedMailboxItems.mock.invocationCallOrder[0]!);
     expect(mailbox.size).toBe(0);
     expect(mocks.deleteMealPhoto).toHaveBeenCalledExactlyOnceWith({ mealPhotoKey: "1".repeat(40), userId: MEMBER_ID });
+  });
+
+  it("tells the app when the member is over their usage limit, before reading or staging the file", async () => {
+    mocks.readHostedAiUsageGate.mockResolvedValue({ allowed: false, reason: "ai_usage_limit_exceeded" });
+
+    const response = await route.POST(upload(PDF));
+
+    expect(response.status).toBe(402);
+    expect(await response.json()).toMatchObject({ error: { code: "LAB_FILE_USAGE_LIMIT", retryable: true } });
+    expect(mocks.readHostedAiUsageGate).toHaveBeenCalledWith(expect.objectContaining({ memberId: MEMBER_ID }));
+    expect(mocks.stageMealPhoto).not.toHaveBeenCalled();
+    expect(mailbox.size).toBe(0);
+  });
+
+  it("leaves other usage denials to the member's access check", async () => {
+    mocks.readHostedAiUsageGate.mockResolvedValue({ allowed: false, reason: "hosted_access_inactive" });
+
+    const response = await route.POST(upload(PDF));
+
+    expect(response.status).toBe(202);
+    expect(mocks.assertCurrentCompanionUploadAuthorityTx).toHaveBeenCalled();
   });
 
   it.each([

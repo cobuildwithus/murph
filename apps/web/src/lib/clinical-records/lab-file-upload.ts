@@ -23,6 +23,7 @@ import {
   assertCurrentCompanionUploadAuthorityTx,
   readCompanionUploadCaptureId,
 } from "../device-sync/companion-upload-request";
+import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
 import { readRawBodyBuffer } from "../http";
 import {
   appendHostedStagedUploadMailboxEnvelopeTx,
@@ -55,6 +56,7 @@ export async function sendCompanionLabFile(input: {
     throw labFileError("LAB_FILE_UPLOAD_INVALID", 400, "Each file needs a UUID Idempotency-Key header.");
   }
   const eventId = `${LAB_FILE_EVENT_PREFIX}${ids.captureId}`;
+  await assertLabFileUsageAvailable({ memberId, prisma: input.prisma });
   const bytes = await readLabFileBody(input.request);
   const contentType = sniffCompanionFileType(bytes);
   if (!contentType) {
@@ -129,6 +131,26 @@ function labFileUploadKind(input: {
       },
     },
   };
+}
+
+/**
+ * Over the usage limit, Murph would hold the file without a reply: the texted
+ * limit notice needs an inbound message to answer, and an upload has none.
+ * So the app is told now, and the member can send the file again later.
+ */
+async function assertLabFileUsageAvailable(input: {
+  memberId: string;
+  prisma: PrismaClient;
+}): Promise<void> {
+  const gate = await readHostedAiUsageGate({ memberId: input.memberId, prisma: input.prisma });
+  if (!gate.allowed && gate.reason === "ai_usage_limit_exceeded") {
+    throw labFileError(
+      "LAB_FILE_USAGE_LIMIT",
+      402,
+      "You've used all your Murph usage for now, so Murph can't read this yet. Try again once you have more.",
+      true,
+    );
+  }
 }
 
 async function assertLabFileHourlyLimitTx(input: {
