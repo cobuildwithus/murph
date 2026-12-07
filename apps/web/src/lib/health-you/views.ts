@@ -323,6 +323,24 @@ function labResults(input: YouInputs) {
   }).sort((a, b) => a.key.localeCompare(b.key));
 }
 type LabResult = ReturnType<typeof labResults>[number];
+/** A value the row opening a result worked out from newer results is that result's newest reading too. */
+function newestReading(input: YouInputs, current: Score | null, { reads, last, group }: LabResult) {
+  const k = reads ? undefined : Object.keys(workedFrom).find((m) => current?.rows[m] && group.some((r) => r.modelKey === m));
+  const worked = k ? labReading(k, current!.rows[k], input, input.asOf) : null;
+  return worked?.workedOut && worked.date >= last.date ? worked : last;
+}
+function resultSummary(key: string, last: MarkerInput) {
+  return {
+    key,
+    label: last.label,
+    value: last.value,
+    unit: displayUnit(last.unit),
+    flag: last.flag,
+    valueText: labValueText(last),
+    ...(last.comparator && { comparator: last.comparator }),
+    ...(last.workedOut && { workedOut: true as const }),
+  };
+}
 function bloodViews(input: YouInputs, current: Score | null, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {};
   const all = new Map<string, Bundle["blood"]["all"]["systems"][number]["markers"]>();
@@ -330,23 +348,12 @@ function bloodViews(input: YouInputs, current: Score | null, factors: Factor[], 
     worthALook: typeof unchanged = [];
   let latest: string | undefined,
     inRange = 0;
-  for (const { key, reads, last: newest, daily, group } of labResults(input)) {
+  for (const result of labResults(input)) {
+    const { key, reads, daily } = result;
     const f = factors.find((r) => r.markerKey === key);
     if (reads && !f) continue;
-    // A value the row opening this result worked out from newer results is its newest reading here too.
-    const k = f && !reads ? Object.keys(workedFrom).find((m) => current?.rows[m] && group.some((r) => r.modelKey === m)) : undefined;
-    const worked = k ? labReading(k, current!.rows[k], input, input.asOf) : null;
-    const last = worked?.workedOut && worked.date >= newest.date ? worked : newest;
-    const summary = {
-      key,
-      label: last.label,
-      value: last.value,
-      unit: displayUnit(last.unit),
-      flag: last.flag,
-      valueText: labValueText(last),
-      ...(last.comparator && { comparator: last.comparator }),
-      ...(last.workedOut && { workedOut: true as const }),
-    };
+    const last = f ? newestReading(input, current, result) : result.last;
+    const summary = resultSummary(key, last);
     if (!reads) {
       latest = !latest || latest < last.date ? last.date : latest;
       if (last.flag === "normal") inRange++;
