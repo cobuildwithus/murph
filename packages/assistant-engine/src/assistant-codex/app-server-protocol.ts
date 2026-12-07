@@ -172,8 +172,10 @@ export function readCodexTokenUsageBreakdown(
     cacheWrite12hInputTokens > cacheWriteInputTokens ||
     cachedInputTokens === null ||
     inputTokens === null ||
+    cachedInputTokens + cacheWriteInputTokens > inputTokens ||
     outputTokens === null ||
     reasoningOutputTokens === null ||
+    reasoningOutputTokens > outputTokens ||
     totalTokens === null
   ) {
     return null

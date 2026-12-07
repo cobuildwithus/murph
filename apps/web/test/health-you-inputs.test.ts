@@ -561,6 +561,70 @@ describe("dated private replica projections", () => {
     expect(alt.labRange).not.toHaveProperty("source");
     expect(JSON.stringify(views("male"))).not.toContain("synthetic");
   });
+  it("picks a typical range by the result's laboratory, test name and the member's age, and none for cortisol", () => {
+    const r = replica();
+    r.metricRows = [];
+    const lab = (metricKey: string, value: number, unit: string, extra: Partial<BrowserVaultReplica["labResultRows"][number]> = {}) => ({
+      rowSchema: "murph.browser-vault.lab-result-row.v1" as const, id: metricKey, date: today,
+      observedAt: today + "T13:30:00Z", metricKey, biomarkerKey: null, analyte: metricKey, sourceLabel: null,
+      labName: "Quest Diagnostics / Example Clinic", textValue: null, comparator: null, drawId: `draw-${metricKey}`,
+      fastingStatus: "unknown" as const, parentResultStatus: "unknown" as const, flag: null, specimenKind: null,
+      referenceRange: null, value, normalizedValue: value, unit, normalizedUnit: unit, ...extra });
+    r.labResultRows = [
+      lab("magnesium-rbc", 5.1, "mg/dL"),
+      lab("cortisol", 1, "mcg/dL", { analyte: "Cortisol, A.M." }),
+      lab("dhea-sulfate", 200, "mcg/dL"),
+      lab("psa-total", 1.1, "ng/mL"),
+      lab("free-testosterone", 120, "pg/mL", { analyte: "Free Testosterone (Calc)" }),
+      lab("hs-crp", 2, "mg/L", { analyte: "hs-CRP", referenceRange: { text: "Optimal <1.0" } }),
+      lab("ldl-small-particles", 120, "nmol/L", { analyte: "LDL small particles" }),
+    ];
+    const views = (change?: (row: BrowserVaultReplica["labResultRows"][number]) => void) => {
+      const copy = structuredClone(r);
+      if (change) copy.labResultRows.forEach(change);
+      return buildViews(read(copy));
+    };
+    const markers = (change?: (row: BrowserVaultReplica["labResultRows"][number]) => void) => views(change).markers;
+    r.demographics = { ...r.demographics!, birthYear: 1997, birthYearPrecision: "exact" };
+    const quest = views();
+    expect(quest.markers["magnesium-rbc"]).toMatchObject({ flag: "normal", labRange: { low: 4, high: 6.4, source: "murph" } });
+    // A plain morning cortisol may be a dexamethasone suppression sample, where 1 mcg/dL is the normal result: no
+    // basal range calls it low.
+    expect(quest.markers.cortisol).toMatchObject({ flag: null, labRange: null });
+    expect(quest.blood.worthALook.map((m) => m.key)).not.toContain("cortisol");
+    // Turning 35 in 2032 with an exact birth year: Quest's 31–40 band for a man.
+    expect(quest.markers["dhea-sulfate"]).toMatchObject({ flag: "normal", labRange: { low: 93, high: 415, source: "murph" } });
+    expect(quest.markers["psa-total"]).toMatchObject({ flag: "normal", labRange: { low: null, high: 4, source: "murph" } });
+    expect(quest.markers["free-testosterone"]).toMatchObject({ flag: "normal", labRange: { low: 46, high: 224, source: "murph" } });
+    // "Optimal <1.0" is a target, not a range: 2.0 the lab left unflagged is neither high nor in range, and the printed
+    // text still keeps Murph's range out.
+    expect(quest.markers["hs-crp"]).toMatchObject({ flag: null, labRange: null });
+    expect(quest.blood.worthALook.map((m) => m.key)).not.toContain("hs-crp");
+    const normal = markers((row) => { if (row.id === "hs-crp") row.referenceRange = { text: "Reference range <3.0" }; });
+    expect(normal["hs-crp"]).toMatchObject({ flag: "normal", labRange: { low: null, high: 3 } });
+    expect(normal["hs-crp"].labRange).not.toHaveProperty("source");
+    expect(quest.markers["ldl-small-particles"]).toMatchObject({ flag: null, labRange: null });
+
+    // Each laboratory's own interval, and none from a laboratory that isn't named.
+    const labcorp = markers((row) => { row.labName = "Labcorp"; });
+    expect(labcorp["magnesium-rbc"]).toMatchObject({ labRange: { low: 3.7, high: 7 } });
+    // Turning 35 at Labcorp may be 34 or 35, across its 25–34 and 35–44 bands.
+    expect(labcorp["dhea-sulfate"]).toMatchObject({ labRange: null });
+    const mayo = markers((row) => { row.labName = "Mayo Clinic Laboratories"; });
+    expect(mayo["dhea-sulfate"]).toMatchObject({ labRange: { low: 57, high: 522 } });
+    const unnamed = markers((row) => { row.labName = null; });
+    for (const key of ["magnesium-rbc", "free-testosterone", "dhea-sulfate"])
+      expect(unnamed[key], key).toMatchObject({ labRange: null });
+    expect(markers((row) => { row.labName = "Quest Diagnostics Nichols Institute"; })["dhea-sulfate"]).toMatchObject({ labRange: null });
+    // A birth year worked out from a stated age leaves 34–36 possible, still inside 31–40; one turning 31 straddles 30.
+    r.demographics = { ...r.demographics!, birthYearPrecision: "approximate" };
+    expect(markers()["dhea-sulfate"]).toMatchObject({ labRange: { low: 93, high: 415 } });
+    r.demographics = { ...r.demographics!, birthYear: 2001, birthYearPrecision: "exact" };
+    expect(markers()["dhea-sulfate"]).toMatchObject({ labRange: null });
+    // A multi-band risk table is unreadable, and still the lab's: Murph's range stays out.
+    const banded = markers((row) => { if (row.id === "hs-crp") row.referenceRange = { text: "Low <1.0; Average 1.0-3.0; High >3.0" }; });
+    expect(banded["hs-crp"]).toMatchObject({ flag: null, labRange: null });
+  });
   it("lets Murph's typical ranges move only the rows whose lab printed no range, never an age, years or a gain", () => {
     const r = replica();
     const draw = (metricKey: string, value: number, unit: string, extra: Partial<ReturnType<typeof rdwDraw>> = {}) =>

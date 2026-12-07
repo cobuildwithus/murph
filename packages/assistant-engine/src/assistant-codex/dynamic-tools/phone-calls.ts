@@ -76,6 +76,7 @@ export const MURPH_GET_PHONE_CALL_STATUS_TOOL = {
 export const MURPH_STOP_PHONE_CALL_TOOL = {
   namespace: 'murph',
   name: 'stop_phone_call',
+  deferLoading: true,
   description: [
     'Stop one phone call when the user asks to end it.',
     'Pass the phone_call_id returned by create_phone_call or get_phone_call_status.',

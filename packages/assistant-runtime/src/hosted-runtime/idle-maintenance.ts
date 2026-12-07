@@ -6,6 +6,7 @@ import {
   type CodexWarmThreadCompactionOutcome,
 } from "@murphai/assistant-engine/assistant-codex";
 import {
+  clearAssistantSessionCodexContextDigestsByThreadId,
   runAssistantCodexResumeRetention,
   runAssistantTranscriptContentRetention,
 } from "@murphai/assistant-engine/assistant-store";
@@ -386,6 +387,8 @@ export async function runHostedIdleCheckpointMaintenance(input: {
       );
     }
 
+    await clearCompactedThreadContextDigests(outcome, input.vaultRoot);
+
     // Session resolution and record writes must never delay an idle checkpoint
     // or a pending foreground wake.
     void recordIdleCompactionUsage({
@@ -404,6 +407,17 @@ export async function runHostedIdleCheckpointMaintenance(input: {
     wakeWatchAbort.abort();
     await wakeWatch;
   }
+}
+
+async function clearCompactedThreadContextDigests(
+  outcome: CodexWarmThreadCompactionOutcome,
+  vaultRoot: string | null | undefined,
+): Promise<void> {
+  if (outcome.kind !== "compacted" || !vaultRoot) return;
+  await clearAssistantSessionCodexContextDigestsByThreadId(
+    vaultRoot,
+    outcome.threadId,
+  ).catch(() => undefined);
 }
 
 async function maintainHostedIdleStorage(input: {
