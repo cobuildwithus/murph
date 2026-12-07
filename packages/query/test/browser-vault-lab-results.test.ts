@@ -309,7 +309,7 @@ test("publishes only comparable circulating WBC while preserving the source resu
   assert.doesNotMatch(JSON.stringify(counts), /venous blood|capillary blood|specimenType|urine/u);
 });
 
-test("counts a blood result from a report that names blood beside another specimen, in a calculated unit", async () => {
+test("counts a white cell count on a blood and urine report only in thousands per microlitre, and reads calculated units", async () => {
   const count = { analyte: "White blood cells", unit: "Thousand/uL", value: 4.1 };
   const tests = [
     createLabTest("evt_mixed", "2030-01-01T09:00:00Z", [
@@ -318,12 +318,19 @@ test("counts a blood result from a report that names blood beside another specim
       { analyte: "Non-HDL cholesterol", unit: "mg/dL (calc)", value: 124 },
       { analyte: "Iron saturation", unit: "% (calc)", value: 30 },
       { analyte: "Red blood cell count", unit: "Million/uL", value: 5.1 },
+      { analyte: "Iron", unit: "µg/dL", value: 92 },
     ], "blood_and_urine"),
     createLabTest("evt_listed", "2030-02-01T09:00:00Z", [count], "blood_urine"),
     createLabTest("evt_cell_free", "2030-03-01T09:00:00Z", [count], "serum_and_urine"),
     createLabTest("evt_non_hdl_si", "2030-04-01T09:00:00Z", [
       { analyte: "Non-HDL cholesterol", unit: "mmol/L", value: 3 },
     ]),
+    // A urinalysis counts white cells per microlitre or per microscope field.
+    createLabTest("evt_urinalysis_count", "2030-05-01T09:00:00Z", [
+      { analyte: "WBC", unit: "/uL", value: 2400 },
+      { analyte: "WBC", unit: "/HPF", value: 3 },
+    ], "blood_and_urine"),
+    createLabTest("evt_whole_blood", "2030-05-02T09:00:00Z", [{ analyte: "WBC", unit: "cells/uL", value: 6100 }], "whole_blood"),
   ];
   const vault = createVaultReadModel({ entities: tests, metadata: null, vaultRoot: "browser://vault" });
   const replica = await createBrowserVaultReplica({
@@ -336,6 +343,7 @@ test("counts a blood result from a report that names blood beside another specim
   // Neither serum nor urine holds a circulating count.
   assert.deepEqual(read("white-blood-cell-count"), [
     ["2030-01-01", null, 4.1, "10^3/uL"], ["2030-02-01", null, 4.1, "10^3/uL"], ["2030-03-01", null, null, null],
+    ["2030-05-01", null, null, null], ["2030-05-01", null, null, null], ["2030-05-02", "whole_blood", 6.1, "10^3/uL"],
   ]);
   assert.deepEqual(read("ldl-c"), [["2030-01-01", null, 88, "mg/dL"]]);
   assert.deepEqual(read("non-hdl-cholesterol"), [
@@ -343,6 +351,7 @@ test("counts a blood result from a report that names blood beside another specim
   ]);
   assert.deepEqual(read("iron-saturation"), [["2030-01-01", null, 30, "percent"]]);
   assert.deepEqual(read("red-blood-cell-count"), [["2030-01-01", null, 5.1, "10^6/uL"]]);
+  assert.deepEqual(read("iron").map(([, , value, unit]) => [value, unit]), [[92, "mcg/dL"]]);
 });
 
 test("lab-only aliases preserve manual metric selection and goal authority", async () => {

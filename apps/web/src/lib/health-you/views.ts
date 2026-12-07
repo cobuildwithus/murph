@@ -166,6 +166,8 @@ const units: Record<string, string> = {
   "kg/m2": "kg/m²",
   "mL/min/1.73m2": "mL/min/1.73 m²",
   "ug/dL": "µg/dL",
+  "mcg/dL": "µg/dL",
+  "mcg/L": "µg/L",
   "umol/L": "µmol/L",
   "mL/min/1.73m^2": "mL/min/1.73 m²",
   "10^3/uL": "thousand/µL",
@@ -290,7 +292,8 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
   for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const dates = [...new Set(group.map((r) => r.date))].sort();
     const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
-    const last = daily.at(-1);
+    // A day whose copies disagree says nothing, so the latest day whose copies agree stands.
+    const last = daily.filter((r) => r !== null).at(-1);
     if (!last) continue;
     latest = !latest || latest < last.date ? last.date : latest;
     const f = factors.find((r) => r.markerKey === key);

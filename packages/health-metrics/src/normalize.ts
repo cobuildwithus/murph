@@ -190,9 +190,8 @@ function inferUnitFromMetricAlias(metricKey: string): string | null {
   return HOUR_INTENT_DURATION_ALIASES.has(normalizeMetricKey(metricKey)) ? "hours" : null;
 }
 
-const UNIT_ALIASES: Record<string, string> = {
-  "%": "percent",
-  "% by wt": "percent",
+// Units of the body, sleep and activity readings.
+const BODY_UNIT_ALIASES: Record<string, string> = {
   beats_per_minute: "bpm",
   bpm: "bpm",
   count: "count",
@@ -206,13 +205,6 @@ const UNIT_ALIASES: Record<string, string> = {
   "degree c": "degC",
   "degrees c": "degC",
   "degrees celsius": "degC",
-  fl: "fL",
-  calc: "ratio",
-  ratio: "ratio",
-  g_l: "g/L",
-  "g/l": "g/L",
-  g_dl: "g/dL",
-  "g/dl": "g/dL",
   kg: "kg",
   h: "hours",
   hr: "hours",
@@ -234,39 +226,72 @@ const UNIT_ALIASES: Record<string, string> = {
   lbs: "lb",
   pound: "lb",
   pounds: "lb",
-  mg_dl: "mg/dL",
-  "mg/dl": "mg/dL",
-  mg_l: "mg/L",
-  "mg/l": "mg/L",
   mm_hg: "mmHg",
   "mm hg": "mmHg",
   mmhg: "mmHg",
   "ml/kg/min": "mL/kg/min",
+  min: "minutes",
+  mins: "minutes",
+  minute: "minutes",
+  minutes: "minutes",
+  ms: "ms",
+  score: "score",
+};
+
+// Units a lab reports a result in.
+const LAB_UNIT_ALIASES: Record<string, string> = {
+  "%": "percent",
+  "% by wt": "percent",
+  pct: "percent",
+  percent: "percent",
+  percentage: "percent",
+  fl: "fL",
+  calc: "ratio",
+  "(calc)": "ratio",
+  ratio: "ratio",
+  g_l: "g/L",
+  "g/l": "g/L",
+  g_dl: "g/dL",
+  "g/dl": "g/dL",
+  mg_dl: "mg/dL",
+  "mg/dl": "mg/dL",
+  mg_l: "mg/L",
+  "mg/l": "mg/L",
+  "mg/g": "mg/g",
   "ml/min/1.73m2": "mL/min/1.73m^2",
   "ml/min/1.73m^2": "mL/min/1.73m^2",
   "ml/min/1.73": "mL/min/1.73m^2",
   "ml/min/1.73 m2": "mL/min/1.73m^2",
   "ml/min/1.73 m^2": "mL/min/1.73m^2",
   "ml/min/1.73sq m": "mL/min/1.73m^2",
-  min: "minutes",
-  mins: "minutes",
-  minute: "minutes",
-  minutes: "minutes",
   mmol_l: "mmol/L",
   "mmol/l": "mmol/L",
+  umol_l: "umol/L",
+  "umol/l": "umol/L",
+  "nmol/l": "nmol/L",
+  "pmol/l": "pmol/L",
   miu_l: "mIU/L",
   "miu/l": "mIU/L",
-  ms: "ms",
-  ng_ml: "ng/mL",
-  "ng/ml": "ng/mL",
-  pct: "percent",
-  percent: "percent",
-  percentage: "percent",
-  score: "score",
+  uiu_ml: "mIU/L",
+  "uiu/ml": "mIU/L",
+  "µiu/ml": "mIU/L",
+  "μiu/ml": "mIU/L",
+  // A thousand times uIU/mL: its own unit, never an alias of mIU/L.
+  "miu/ml": "mIU/mL",
+  "iu/ml": "IU/mL",
   iu_l: "U/L",
   "iu/l": "U/L",
   u_l: "U/L",
   "u/l": "U/L",
+  ng_ml: "ng/mL",
+  "ng/ml": "ng/mL",
+  "ng/dl": "ng/dL",
+  "pg/ml": "pg/mL",
+  // Micrograms are printed mcg, ug and µg; one spelling, so two copies of one result compare.
+  "mcg/dl": "mcg/dL",
+  "ug/dl": "mcg/dL",
+  "mcg/l": "mcg/L",
+  "ug/l": "mcg/L",
   "10^3/ul": "10^3/uL",
   "10*3/ul": "10^3/uL",
   "10^9/l": "10^3/uL",
@@ -286,29 +311,11 @@ const UNIT_ALIASES: Record<string, string> = {
   "million/ul": "10^6/uL",
   "millions/ul": "10^6/uL",
   "cells/ul": "cells/uL",
-  umol_l: "umol/L",
-  "umol/l": "umol/L",
-  uiu_ml: "mIU/L",
-  "uiu/ml": "mIU/L",
-  "µiu/ml": "mIU/L",
-  "μiu/ml": "mIU/L",
-  // A thousand times uIU/mL: its own unit, never an alias of mIU/L.
-  "miu/ml": "mIU/mL",
-  "iu/ml": "IU/mL",
-  "(calc)": "ratio",
-  "mg/g": "mg/g",
-  "nmol/l": "nmol/L",
-  "pmol/l": "pmol/L",
-  "ng/dl": "ng/dL",
-  "pg/ml": "pg/mL",
-  "mcg/dl": "mcg/dL",
-  "ug/dl": "ug/dL",
-  "mcg/l": "mcg/L",
-  "ug/l": "ug/L",
   angstrom: "Angstrom",
   angstroms: "Angstrom",
 };
-const KNOWN_UNITS = new Set(Object.values(UNIT_ALIASES));
+const UNIT_ALIASES: Record<string, string> = { ...BODY_UNIT_ALIASES, ...LAB_UNIT_ALIASES };
+const LAB_UNITS = new Set(Object.values(LAB_UNIT_ALIASES));
 
 export function normalizeUnit(value: string | null): string | null {
   if (!value) return null;
@@ -318,10 +325,10 @@ export function normalizeUnit(value: string | null): string | null {
   return Object.hasOwn(UNIT_ALIASES, lower) ? UNIT_ALIASES[lower] : normalized;
 }
 
-/** A unit this normalisation names: one of its own spellings, whichever alias the source printed. */
-export function isKnownUnit(value: string | null): boolean {
+/** A unit labs report results in that this normalisation names, whichever of its spellings the lab printed. */
+export function isKnownLabUnit(value: string | null): boolean {
   const unit = normalizeUnit(value);
-  return unit !== null && KNOWN_UNITS.has(unit);
+  return unit !== null && LAB_UNITS.has(unit);
 }
 
 export function unitsEquivalent(left: string | null, right: string | null): boolean {

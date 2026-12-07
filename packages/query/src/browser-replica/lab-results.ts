@@ -96,15 +96,17 @@ function comparableLabResult(point: MetricPoint, value: number | null, specimen:
   const bloodCount = definition?.key === "white-blood-cell-count";
   const specimenKind = bloodCount && isWholeBloodSpecimen(specimen) ? "whole_blood" : readLabSpecimenKind(specimen);
   // Keep the reported value available even when it cannot be compared as a circulating cell count.
-  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood" && !namesBlood(specimen);
+  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood"
+    && !(namesBlood(specimen) && normalizeUnit(point.unit) === "10^3/uL");
   const normalizedValue = comparableUnit === null || incompatibleCount ? null : comparableValue;
   const normalizedUnit = normalizedValue === null ? null : comparableUnit;
   return { normalizedUnit, normalizedValue, specimenKind };
 }
 
 /**
- * A report that names blood beside other specimens ("blood_and_urine") cannot say which one a result came from, so
- * its specimen is unknown for a blood count rather than one that rules the count out.
+ * A report that names blood beside other specimens ("blood_and_urine") cannot say which one a result came from. A
+ * white cell count there is the blood count only in thousands per microlitre: a urinalysis counts white cells per
+ * microlitre or per microscope field.
  */
 function namesBlood(specimen: unknown) {
   return typeof specimen === "string" && specimen.toLowerCase().split(/[^a-z]+/u).includes("blood");
