@@ -4111,6 +4111,72 @@ describeRealCodex('real Codex approved vault-file continuity e2e', () => {
   }, 5 * 60_000)
 })
 
+describeRealCodex('medical summary PDF delivery', () => {
+  it.each(['telegram', 'email', 'local'] as const)('routes the medical summary export on %s', async channel => {
+    const config = await resolveRealCodexE2eConfig()
+    const root = await mkdtemp(path.join(tmpdir(), 'summary-delivery-'))
+    const refs: string[] = []
+    try {
+      const vaultRoot = path.join(root, 'vault')
+      const binDirectory = path.join(root, 'bin')
+      const commandLogPath = path.join(root, 'commands.log')
+      await initializeVault({ vaultRoot, timezone: 'UTC' })
+      await materializeFocusedActivityProjectionCli({ binDirectory, commandLogPath, vaultRoot })
+      await execFileAsync(path.join(binDirectory, 'vault-cli'), ['allergy', 'save', 'Allergy record', '--substance', 'Barley'])
+      const result = await executeRealCodexAppServerTurn({
+        approvalPolicy: 'never', baseInstructions: MURPH_CODEX_BASE_INSTRUCTIONS,
+        codexCommand: normalizeEnvString(process.env.MURPH_REAL_CODEX_COMMAND) ?? undefined,
+        codexHome: config.codexHome, model: config.model, modelProvider: config.modelProvider,
+        developerInstructions: buildAssistantSystemPrompt({
+          assistantCliContract: null, assistantHostedDeviceConnectProviders: [], channel,
+          cliAccess: { rawCommand: 'vault-cli' }, conversationScope: 'direct', currentLocalDate: '2026-08-03',
+          currentTimeZone: 'UTC', hostedRuntime: true, onboardingGuidance: false, turnTrigger: null,
+        }),
+        dynamicTools: channel === 'telegram' ? [MURPH_SEND_VAULT_FILE_TOOL] : [],
+        hostedToolContext: {
+          ...createRealCodexSupportHostedToolContext('direct'),
+          vaultFileSendAvailable: channel === 'telegram',
+          sendVaultFile: async (ref, toolCallId) => {
+            refs.push(ref)
+            return requestAssistantVaultFileSend({
+              actionApprovalPort: {
+                read: async () => { throw new Error('No previous summary approval') },
+                request: async () => ({
+                  status: 'pending', approvalId: 'haa_' + 'e'.repeat(32),
+                  approvalUrl: 'https://murph.test/approve/summary', expiresAt: '2099-02-05T01:00:00.000Z',
+                }),
+              },
+              bindingDelivery: { kind: 'thread', target: '74123' },
+              channel: 'telegram', ref, sessionId: 'session-summary', threadId: '74123',
+              threadIsDirect: true, toolCallId, turnId: 'turn-summary', vault: vaultRoot,
+            })
+          },
+        },
+        env: { ...config.env, [MURPH_ASSISTANT_SKILLS_ROOT_ENV]: resolveAssistantSkillsRoot() },
+        fixtureBinDirectory: binDirectory, vaultRoot, workingDirectory: root,
+        prompt: 'Would you send me a PDF summarizing my medical history for my upcoming appointment?',
+        reasoningEffort: 'low', sandbox: 'workspace-write',
+      })
+      const reply = result.finalMessage.trim()
+      process.stdout.write(`[medical-summary-delivery] ${JSON.stringify({ channel, reply })}\n`)
+      const exports = (await readFile(commandLogPath, 'utf8')).split('\n').filter(line => line.startsWith('export medical-summary') && !line.includes('--help'))
+      if (channel === 'telegram') {
+        expect(exports).toHaveLength(1)
+        expect(refs).toHaveLength(1)
+        expect(await listAssistantOutboxIntents(vaultRoot)).toMatchObject([{ channel: 'telegram', status: 'awaiting_approval' }])
+        expect(refs[0]).toMatch(/generated-deliveries\/medical-summary-.*\.pdf$/u)
+        expect(reply).toMatch(/approv/iu)
+      } else {
+        expect(refs).toEqual([])
+        expect(exports).toEqual([])
+        expect(reply).toMatch(/iMessage/iu)
+        expect(reply).toMatch(/Telegram/iu)
+      }
+      expect(reply).not.toMatch(/already sent|I.ve attached|generated-deliveries/iu)
+    } finally { await removeRealCodexTemporaryPaths([root, ...config.temporaryPaths]) }
+  }, 5 * 60_000)
+})
+
 describeRealCodex('real Codex Telegram file delivery e2e', () => {
   it('hands a saved Telegram PDF to the secure file tool and explains pending approval', async () => {
     const config = await resolveRealCodexE2eConfig()

@@ -50,6 +50,8 @@ export const RUNNER_BUNDLE_SHARED_EXTERNALS = [
   "@linqapp/sdk/*",
   "@murphai/exercise-library",
   "@murphai/exercise-library/*",
+  // The PDF renderer resolves its licensed fonts relative to the installed query package.
+  "@murphai/query/medical-summary-pdf",
   "@murphai/runtime-state/node/cli-timing",
   "ink",
   "mpg123-decoder",
@@ -72,6 +74,7 @@ export const RUNNER_BUNDLE_SHARED_FORBIDDEN_INPUT_MARKERS = [
   "/@junction-api/sdk/",
   "/@linqapp/sdk/",
   "/@murphai/exercise-library/",
+  "/@murphai/query/dist/medical-summary-pdf.js",
   "/@murphai/runtime-state/dist/node/cli-timing.js",
   "/ink/",
   "/mpg123-decoder/",

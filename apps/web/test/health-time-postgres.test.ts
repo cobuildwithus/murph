@@ -1,4 +1,4 @@
-import { shortMovingRun, recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { runEstimateSettlement, shortMovingRun, recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -148,6 +148,12 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await reversedWorkoutScenario(await member(65),kind); } finally { vi.useRealTimers(); }
   },30000);
+
+  it.each([[10, 4], [60, 4], [90, 6]])("settles the live estimate for %i moving minutes at %i mph", async (minutes, mph) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await runEstimateSettlement(await member(21), minutes, mph); } finally { vi.useRealTimers(); }
+  }, 30000);
 
   it.each(["cycling","running"] as const)("keeps one paid Garmin %s occurrence across a connectionless correction", async sport => {
     vi.useFakeTimers({toFake:["Date"]});

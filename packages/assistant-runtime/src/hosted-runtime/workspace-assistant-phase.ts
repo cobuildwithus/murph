@@ -9154,12 +9154,11 @@ function resolveHostedDeviceToolConnectProvider(input: {
 function resolveHostedClinicalRecordsConnectLinkTool(
   port: HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["clinicalRecordsPort"],
 ): NonNullable<AssistantExecutionContext["hosted"]>["clinicalRecordsConnectLinkTool"] | undefined {
-  const createConnectLink = port?.createConnectLink?.bind(port);
-  if (!createConnectLink) {
+  if (!port?.createConnectLink) {
     return undefined;
   }
 
-  return { createConnectLink };
+  return { createConnectLink: port.createConnectLink.bind(port), searchDirectory: port.searchDirectory.bind(port) };
 }
 
 function shouldWriteHostedDeviceConnectContextLog(input: {

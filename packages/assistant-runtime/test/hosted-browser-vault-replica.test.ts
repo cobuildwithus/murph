@@ -106,6 +106,27 @@ describe("hosted browser-vault replica refresh preparation", () => {
     } finally { await rm(root, { force: true, recursive: true }); }
   });
 
+  it("publishes the full-vault medical summary only in the labs shard", async () => {
+    const { initializeVault, setMemoryDisplayName, upsertAllergy, upsertMemory } = await import("@murphai/core");
+    const { readMedicalSummary } = await import("@murphai/query/browser-replica-server");
+    const { createBrowserVaultLabsQueryClient, splitBrowserVaultReplica } = await import("@murphai/query/browser-replica-client");
+    const { createHostedBrowserVaultReplicaForSourceState } = await import("../src/hosted-runtime/browser-vault-replica.ts");
+    const root = await mkdtemp(path.join(os.tmpdir(), "summary-parity-"));
+    try {
+      await initializeVault({ vaultRoot: root, timezone: "America/Chicago" });
+      await setMemoryDisplayName(root, { displayName: "Indigo" });
+      await upsertMemory(root, { section: "Identity", text: "Date of birth: 1975-10-03" });
+      await upsertAllergy({ vaultRoot: root, title: "Synthetic allergy", substance: "Millet", status: "active" });
+      const expected = await readMedicalSummary(root);
+      expect(expected).toMatchObject({ timeZone: "America/Chicago", name: "Indigo", dob: "1975-10-03",
+        sections: [{ heading: "Allergies", rows: [{ label: "Millet", detail: "" }] }] });
+      const replica = await createHostedBrowserVaultReplicaForSourceState({ vaultRoot: root, sourceStateHash: "sample" });
+      const { labs, ...other } = await splitBrowserVaultReplica(replica);
+      expect(JSON.stringify(other)).not.toContain("1975-10-03");
+      expect(createBrowserVaultLabsQueryClient(other.core, labs).replica.medicalSummary).toEqual(expected);
+    } finally { await rm(root, { force: true, recursive: true }); }
+  });
+
   it("projects unreadable memory as unknown without failing the refresh", async () => {
     const { createHostedBrowserVaultReplicaForSourceState, hashHostedBrowserVaultReplicaSources } = await import("../src/hosted-runtime/browser-vault-replica.ts");
     const root = await mkdtemp(path.join(os.tmpdir(), "demographics-unreadable-"));

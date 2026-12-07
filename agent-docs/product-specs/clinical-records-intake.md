@@ -90,12 +90,15 @@ Within a member vault, a completed direct SMART retrieval can corroborate an App
 
 The clinical receipt retains both evidence locations, their integrity bindings and the import's outward counts. Default vault, assistant and Browser reads show the direct parent. A subsequent direct correction, withdrawal or reinstatement governs that presentation. An exact lookup through the old Apple ID shows the direct fact with labelled physical source detail. Edits and deletes operate on the requested physical event. Explicit raw vault inspection retains each source. Direct document enrichment continues to follow its existing source parent.
 
+The companion and CLI render the same printable medical summary. Generation 24 stores bounded label and detail cells, condition status groups, and lab table cells in the labs shard. The PDF prioritizes flagged results and shows up to six additional results. Only results explicitly marked in range by the lab count toward the in-range footnote. Clinical history comes from typed records and embedded FHIR resources. Vitals come from measurement events. The print date uses the member’s time zone when known and UTC otherwise. The embedded fonts support the micro sign in units. Characters outside their coverage, including many non-Latin scripts, can appear as boxes or be lost when copying text.
+
 The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 
 | Method and path | Body | Response |
 | --- | --- | --- |
+| GET `summary-pdf` | — | Inline `application/pdf`, `Cache-Control: no-store`. Empty records return 404 `SUMMARY_EMPTY`. A missing, stale or older publication schedules a refresh and returns retryable 503 `SUMMARY_NOT_READY`. An invalid summary leaves the other lab rows readable and requests a refresh on export. Unexpected read or render failures use the logged clinical 500 response. The bearer session and health-data consent are checked again before release. |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
-| POST `providers/search` | `{ query, near?: { lat, lon } }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each |
+| POST `providers/search` | `{ query?, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; an absent `query` is empty; a `providerId` returns only that portal's grouped row and no doctors, or nothing when the id is unknown, gone or off for this member; `query` is then not searched |
 | POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |
 | POST `providers/office-requests` | `{ doctorDisplayName, matchSource, npi?, practiceName?, city?, state?, postalCode?, websiteUrl? }` | `{ ok: true, requestId, alreadyRequested, requestedAt }` |
 | POST `start` | `{ providerId, appReturn }` | `{ authorizationUrl, completionProof }` |
@@ -790,6 +793,33 @@ retryable failure because it is deterministic and non-mutating. The turn shares 
 in-flight or successful launcher request and clears only an exact rejected request so
 a later explicit invocation can retry. Message-authorized link creation does not use
 automatic transport replay because it creates the live single-use claim.
+
+`murph.search_clinical_records_directory` runs the app's Find search for the fenced
+member through `/api/internal/clinical-records/directory-search` and returns up to five
+hospitals and five doctors. The runtime port's `searchDirectory` rides on the same
+context tool as `createConnectLink`, so the search is offered exactly when the connect
+link is and can always run when offered. It is read-only, so the transport replays it
+once. Each place that can connect carries
+`https://www.withmurph.ai/connect/medical-records?provider=<id>`, the public directory
+id and nothing about the member. A doctor names a hospital (`recordsFrom`) and gets its
+link only through a high-confidence portal match; a hospital where the doctor merely
+has privileges may not hold their records. Places the member already connected are not
+marked; the app's Find shows that. The app reads `provider` and sends companion
+`providers/search` `{ providerId }`; a gone id finds nothing and the app opens plain Find,
+since it opens a place on a single row and a neighbor could be the wrong one. Builds that
+do not read `provider` yet open the records screen without the place. The AASA
+`/connect/?*` claim covers the path. In a browser the static
+`app/connect/medical-records` page serves the preview: `og:title` is "Connect <place> to
+Murph", with the name written the way Murph texts it, and the image is
+`/connect/medical-records/card?provider=<id>`, the place's name over "Connect your
+medical records." in the Murph share frame. A missing id, or one the public directory
+does not list without a member (athenahealth and preview ids), gets "Connect medical
+records | Murph" and the plain card. Any other card address, an unknown id included,
+redirects to the card's one address, so every rendered card is a real place. The page offers the iPhone app,
+and the website's records launcher for someone who cannot use it; web records
+retirement must remove that link. The `health-records` skill owns the conversation for a
+member who cannot name the place.
+
 Once an import is queued, the retrieval runtime uses four signed POST operations:
 
 - `/api/internal/clinical-records/runtime/read-run`

@@ -23,7 +23,7 @@ import { sealGameText } from "../../src/lib/game/crypto";
 import { estimateGoal, earningVersions, occurrenceId, pay, replayWeek, storedPin, type Candidate } from "../../src/lib/health-time/earning-week";
 import { PacedWeek } from "../../src/lib/health-time/paced-week";
 import * as timeEvent from "../../src/lib/health-time/event";
-import { readTime, readTimeWeek } from "../../src/lib/health-time/read";
+import { readRunEstimate, readTime, readTimeWeek } from "../../src/lib/health-time/read";
 import { prepareTimeEntries } from "../../src/lib/health-time/ledger";
 import { commitTimeBatch, reconcileTime } from "../../src/lib/health-time/reconcile";
 import { readWorkoutReservations } from "../../src/lib/health-time/workout-admission";
@@ -275,14 +275,14 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
 }
 
 /** Model a durable historical save using the source's server receipt time. Retry through the real PUT service. */
-async function recorded(memberId: string, kind: "walk" | "ride" | "run", day: string, distanceM: number, time = "09:00", received = day, options: { id?: string; elapsedSec?: number; movingSec?: number; storedDay?: string } = {}) {
+async function recorded(memberId: string, kind: "walk" | "ride" | "run", day: string, distanceM: number, time = "09:00", received = day, options: { id?: string; elapsedSec?: number; movingSec?: number; storedDay?: string; savedAt?: Date } = {}) {
   const summary: RecordedActivitySummary = { id: options.id ?? randomUUID(), kind, startedAt: day + "T"+time+":00Z", elapsedSec: options.elapsedSec ?? 1800,
     movingSec: options.movingSec ?? 1800, route: { distanceM, climbM: 6, splits: Array.from({ length: Math.ceil(distanceM / 1000) }, (_,i) => {
       const meters = Math.min(1000,distanceM - 1000*i);
       return { distanceM: meters, seconds: Math.floor((options.movingSec ?? 1800) * meters / distanceM) };
     }) } };
   const [summaryEncrypted] = await sealHealthTexts([{ ...activitySummaryTarget(memberId,summary.id), value: JSON.stringify(recordedActivitySummary(summary)) }]);
-  await getPrisma().healthActivity.create({ data: { id: summary.id, memberId, day: options.storedDay ?? day, createdAt: noon(received), summaryEncrypted } });
+  await getPrisma().healthActivity.create({ data: { id: summary.id, memberId, day: options.storedDay ?? day, createdAt: options.savedAt ?? noon(received), summaryEncrypted } });
   return summary;
 }
 
@@ -492,6 +492,32 @@ async function importJunctionWorkouts(vaultRoot: string, workouts: Record<string
 async function readTypedWorkouts(vaultRoot: string) {
   const replica = await createBrowserVaultReplica({ ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash: "fixture" });
   return replica.entities.flatMap(row => row.attributes.typedWorkout ? [projectedWorkout.parse(row.attributes.typedWorkout)] : []);
+}
+
+export async function runEstimateSettlement(auth: HostedNativeMemberAuth, minutes: number, mph: number) {
+  const member = auth.member.id, week = offset(monday, 7), movingSec = minutes * 60;
+  vi.setSystemTime(noon(week));
+  const source = launchInputs(week, false, true);
+  source.typedWorkouts = [];
+  await reconcileTime(member, await publication(member, week, source));
+  const before = await readTimeWeek(member, week);
+  expect(storedPin(before.rows)?.pin.pace_providers).toContain("app_recorder");
+
+  const points = await readRunEstimate(auth, new AbortController().signal);
+  // Past the peak the points end and the app holds the last one; the receipt settles at or below it.
+  const point = points?.find(candidate => candidate.movingSeconds === movingSec), held = point ?? points?.at(-1);
+  expect(held?.amount).toBeGreaterThan(0);
+  if (!point) expect(held!.movingSeconds).toBeLessThan(movingSec);
+  expect((await readTimeWeek(member, week)).lastSequence).toBe(before.lastSequence);
+
+  const elapsedSec = movingSec + 120, savedAt = new Date(+noon(week) + elapsedSec * 1000);
+  vi.setSystemTime(savedAt);
+  const run = await recorded(member, "run", week, mph * 1609.344 * minutes / 60, "12:00", week, { movingSec, elapsedSec, savedAt });
+  await timeEvent.reconcileTimeAfterEvent(member, { kind: "recording", recordingId: run.id });
+  const receipt = (await readTimeWeek(member, week)).rows.find(row => row.kind === "occurrence" && row.sourceId === digest(["app_recorder", run.id]));
+  expect(receipt).toMatchObject({ standard: [0, point ? held!.amount : expect.any(Number), expect.any(Number)],
+    settlement: { state: { fact: { method: "absolute" } } } });
+  if (!point) expect((receipt as { standard: [number, number, number] }).standard[1]).toBeLessThanOrEqual(held!.amount);
 }
 
 export async function recorderFirstPace(auth: HostedNativeMemberAuth) {

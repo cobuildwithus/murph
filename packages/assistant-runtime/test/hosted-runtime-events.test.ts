@@ -220,7 +220,7 @@ describe("executeHostedMailboxEvent", () => {
       await initializeVault({ vaultRoot: workspace.vaultRoot, timezone: "UTC" });
       const consume = () => executeHostedMailboxEvent({ wake, runtimeEnv: {}, vaultRoot: workspace.vaultRoot,
         executionContext, runtime: { ...runtime, platform: { ...runtime.platform, clinicalRecordsPort: {
-          readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(),
+          readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn(),
         } } } });
       const first = await consume();
       expect(first.postCheckpointRecord).toBeNull();

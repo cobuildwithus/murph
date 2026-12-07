@@ -7,6 +7,7 @@ export const VERCEL_TELEMETRY_PATHNAMES = [
   "/clubs",
   "/compare",
   "/connect",
+  "/connect/medical-records",
   "/consumer-health-data-privacy-policy",
   "/contact",
   "/design",

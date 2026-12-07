@@ -16,6 +16,7 @@ When you need to read from the vault, use this chooser:
 - `vault-cli timeline` for chronology across journals, events, assessments, and sample summaries
 - `vault-cli memory show` plus targeted `vault-cli knowledge ...` reads for saved user context
 - `vault-cli wearables day` or `wearables ... list` for semantic wearable summaries
+- `vault-cli export medical-summary` for a PDF of the member’s clinical summary. It returns a vault-relative file ref for private delivery, or a null ref when there are no records.
 - family `manifest` commands for immutable import provenance
 
 Clinical runtime imports save source statements as note events with a typed
