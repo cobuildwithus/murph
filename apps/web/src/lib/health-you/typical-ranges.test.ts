@@ -1,7 +1,7 @@
 import { listLabResultMetricDefinitions, normalizeUnit } from "@murphai/health-metrics";
 import { describe, expect, it } from "vitest";
 import { labFlag, type LabBounds } from "./evidence";
-import { morningDraw, TYPICAL_RANGES, typicalRange, type Typical, type TypicalMember } from "./typical-ranges";
+import { TYPICAL_RANGES, typicalRange, type Typical, type TypicalMember } from "./typical-ranges";
 
 const reading = (value: number, unit: string, flag: string | null = null, fasting = false, name = "Result",
   more: { lab?: string | null } = {}) => ({ value, unit, flag, fasting, name, ...more });
@@ -144,53 +144,6 @@ describe("Murph's typical lab ranges", () => {
     });
   });
 
-  describe("cortisol", () => {
-    const cortisol = (lab: string | null, name = "Cortisol, AM", value = 12, flag: string | null = null) =>
-      typicalRange("cortisol", reading(value, "mcg/dL", flag, false, name, { lab }), man);
-    it("calls a draw morning only by its test name", () => {
-      for (const name of ["Cortisol, AM", "Cortisol - A.M.", "CORTISOL AM", "Cortisol (8 a.m.)", "Morning cortisol"])
-        expect(morningDraw(name), name).toBe(true);
-      for (const name of ["Cortisol", "Cortisol, PM", "Cortisol p.m.", "Cortisol, Evening", "Cortisol, Midnight",
-        "Cortisol AM/PM", "Cortisol, Total"])
-        expect(morningDraw(name), name).toBe(false);
-      // A word that only contains "am" is no time.
-      expect(morningDraw("Cortisol, Amplified")).toBe(false);
-      expect(cortisol("Quest Diagnostics", "Cortisol")).toBeUndefined();
-      expect(cortisol("Quest Diagnostics", "Cortisol, PM")).toBeUndefined();
-    });
-    it("reads a morning test on its own laboratory's interval for its method, and gives none otherwise", () => {
-      expect(cortisol("Quest Diagnostics / Example Clinic")).toEqual({ low: 4, high: 22 });
-      expect(cortisol("Quest Diagnostics", "Cortisol, Total, LC/MS, AM")).toEqual({ low: 4.6, high: 20.6 });
-      expect(cortisol("LabCorp Burlington")).toEqual({ low: 6.2, high: 19.4 });
-      expect(cortisol("Laboratory Corporation of America")).toEqual({ low: 6.2, high: 19.4 });
-      expect(cortisol("Mayo Clinic Laboratories")).toEqual({ low: 7, high: 25 });
-      expect(cortisol("Mayo Clinic Laboratories", "Cortisol, Mass Spectrometry, AM")).toEqual({ low: 5, high: 25 });
-      expect(cortisol("Mayo Clinic Laboratories", "Cortisol (LC-MS/MS), a.m.")).toEqual({ low: 5, high: 25 });
-      // Labcorp's mass spectrometry interval isn't in the table.
-      expect(cortisol("Labcorp", "Cortisol, LC/MS/MS, AM")).toBeUndefined();
-      expect(typicalRange("cortisol", reading(12, "µg/dL", null, false, "Cortisol, AM", { lab: "Quest" }), woman))
-        .toEqual({ low: 4, high: 22 });
-      expect(cortisol("Example Hospital Lab")).toBeUndefined();
-      expect(cortisol(null)).toBeUndefined();
-      expect(typicalRange("cortisol", reading(12, "nmol/L", null, false, "Cortisol, AM", { lab: "Quest" }), man)).toBeUndefined();
-      // 5.0 passes Quest's immunoassay and Mayo's mass spectrometry but sits under Labcorp's and Mayo's immunoassay.
-      expect(cortisol("Quest", "Cortisol, AM", 5, "normal")).toEqual({ low: 4, high: 22 });
-      expect(cortisol("Mayo", "Cortisol, AM, Mass Spec", 5, "normal")).toEqual({ low: 5, high: 25 });
-      expect(cortisol("Mayo", "Cortisol, AM", 5, "normal")).toBeUndefined();
-      expect(cortisol("Labcorp", "Cortisol, AM", 5, "normal")).toBeUndefined();
-      expect(cortisol("Labcorp", "Cortisol, AM", 5)).toEqual({ low: 6.2, high: 19.4 });
-    });
-    it("gives none to a stimulation, suppression or timed test, or a free, salivary or urine cortisol", () => {
-      for (const name of ["Cortisol, AM, post dexamethasone", "Cortisol AM (Dex Suppression)", "Cortisol, AM, suppressed",
-        "Cortisol AM, ACTH stimulated", "Cortisol, Cosyntropin, AM", "Cortisol stim AM", "Cortisol AM 30 min",
-        "Cortisol AM 60 Minutes", "Cortisol, AM, 1 hr", "Cortisol, Free, AM", "Salivary Cortisol, AM",
-        "Cortisol, Saliva, Morning", "Cortisol, Urine, AM", "Urinary free cortisol, morning", "Cortisol, AM, LC/MS, post dexamethasone"]) {
-        expect(cortisol("Quest Diagnostics", name), name).toBeUndefined();
-        expect(cortisol("Mayo Clinic Laboratories", name), name).toBeUndefined();
-      }
-    });
-  });
-
   describe("free testosterone", () => {
     const freeT = (name: string, lab: string | null, member: TypicalMember, value = 100, flag: string | null = null) =>
       typicalRange("free-testosterone", reading(value, "pg/mL", flag, false, name, { lab }), member);
@@ -279,10 +232,14 @@ describe("Murph's typical lab ranges", () => {
     expect(typicalRange("psa-free", reading(0.4, "ng/mL"), man)).toBeUndefined();
   });
 
-  it("keep none for white-cell shares and a random urine albumin", () => {
+  it("keep none for white-cell shares, a random urine albumin, free PSA and cortisol", () => {
     for (const key of ["neutrophil-percentage", "lymphocyte-percentage", "monocyte-percentage", "eosinophil-percentage",
-      "basophil-percentage", "urine-albumin-random-without-creatinine", "psa-free", "psa-percent-free"])
+      "basophil-percentage", "urine-albumin-random-without-creatinine", "psa-free", "psa-percent-free", "cortisol"])
       expect(typeof TYPICAL_RANGES[key], key).toBe("string");
+    // A plain morning cortisol may be a dexamethasone suppression sample, where 1 mcg/dL is normal and 6 is not.
+    for (const value of [1, 6, 14])
+      expect(typicalRange("cortisol", reading(value, "mcg/dL", null, false, "Cortisol, A.M.", { lab: "Quest Diagnostics" }), man))
+        .toBeUndefined();
   });
 
   // Every laboratory interval pinned to the numbers its source prints, so a wrong number in the table fails here.
@@ -299,7 +256,6 @@ describe("Murph's typical lab ranges", () => {
     const labcorpCalc = at("free-testosterone", "Labcorp", "Free Testosterone (Calc)", "pg/mL");
     const questCalc = at("free-testosterone", "Quest", "Free Testosterone (Calc)", "pg/mL");
     const dialysis = at("free-testosterone", "Labcorp", "Free Testosterone, Equilibrium Dialysis", "pg/mL");
-    const morning = (lab: string, name = "Cortisol, AM") => at("cortisol", lab, name, "mcg/dL");
     const particles = (key: string, name: string) => at(key, null, name, "nmol/L");
     it.each([
       // Quest, DHEA Sulfate, Immunoassay (402), regional laboratories.
@@ -331,10 +287,6 @@ describe("Murph's typical lab ranges", () => {
       questCalc("female", 40, 0.2, 5), questCalc("male", 40, 46, 224), questCalc("female", 80, 0.3, 5), questCalc("male", 80, 6, 73),
       // Labcorp, free testosterone by equilibrium dialysis (500726), adults.
       dialysis("female", 40, 1.1, 6.3), dialysis("male", 40, 52, 280),
-      // Morning cortisol: Quest 367 and 11281, Labcorp 004051, Mayo CORT and CINP.
-      morning("Quest Diagnostics")("male", 40, 4, 22), morning("Quest Diagnostics", "Cortisol, AM, LC/MS")("male", 40, 4.6, 20.6),
-      morning("Labcorp")("male", 40, 6.2, 19.4), morning("Mayo Clinic Laboratories")("male", 40, 7, 25),
-      morning("Mayo Clinic Laboratories", "Cortisol, AM, LC-MS/MS")("male", 40, 5, 25),
       // Red-cell magnesium: Quest 623, Labcorp 080283.
       at("magnesium-rbc", "Quest Diagnostics", "Magnesium, RBC", "mg/dL")("female", 40, 4, 6.4),
       at("magnesium-rbc", "Labcorp", "Magnesium, RBC", "mg/dL")("female", 40, 3.7, 7),
@@ -358,7 +310,7 @@ describe("Murph's typical lab ranges", () => {
   // value the lab flagged the other way never gets the range.
   describe("every entry", () => {
     const names = ["Result", "hs-CRP", "LDL Particle Number, Ion Mobility", "LDL-P (NMR)", "Free Testosterone (Calc)",
-      "Free Testosterone(Direct)", "Free Testosterone, Equilibrium Dialysis", "Cortisol, AM", "Cortisol, AM, LC/MS"];
+      "Free Testosterone(Direct)", "Free Testosterone, Equilibrium Dialysis"];
     const labs = ["Quest Diagnostics", "Labcorp", "Mayo Clinic Laboratories"];
     const cases = Object.entries(TYPICAL_RANGES).flatMap(([key, entries]) => typeof entries === "string" ? [] :
       entries.flatMap((entry, index) => ("female" in entry.range
@@ -368,7 +320,7 @@ describe("Murph's typical lab ranges", () => {
         })
         : [{ key, index, entry, sex: "male" as const, range: entry.range as LabBounds }])));
     const setup = ({ entry, sex }: { entry: Typical; sex: "female" | "male" }) => {
-      const name = names.find((n) => (!entry.named || entry.named.test(n)) && (!entry.morning || morningDraw(n)));
+      const name = names.find((n) => !entry.named || entry.named.test(n));
       const lab = entry.lab ? labs.find((l) => entry.lab!.test(l)) : null;
       const [from, to] = entry.ages ?? [40, 40];
       // The youngest age certainly inside the band, and an adult's.

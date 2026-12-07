@@ -529,7 +529,7 @@ describe("dated private replica projections", () => {
     expect(alt.labRange).not.toHaveProperty("source");
     expect(JSON.stringify(views("male"))).not.toContain("synthetic");
   });
-  it("picks a typical range by the result's laboratory, test name and the member's age", () => {
+  it("picks a typical range by the result's laboratory, test name and the member's age, and none for cortisol", () => {
     const r = replica();
     r.metricRows = [];
     const lab = (metricKey: string, value: number, unit: string, extra: Partial<BrowserVaultReplica["labResultRows"][number]> = {}) => ({
@@ -540,7 +540,7 @@ describe("dated private replica projections", () => {
       referenceRange: null, value, normalizedValue: value, unit, normalizedUnit: unit, ...extra });
     r.labResultRows = [
       lab("magnesium-rbc", 5.1, "mg/dL"),
-      lab("cortisol", 14, "mcg/dL", { analyte: "Cortisol, AM" }),
+      lab("cortisol", 1, "mcg/dL", { analyte: "Cortisol, A.M." }),
       lab("dhea-sulfate", 200, "mcg/dL"),
       lab("psa-total", 1.1, "ng/mL"),
       lab("free-testosterone", 120, "pg/mL", { analyte: "Free Testosterone (Calc)" }),
@@ -556,8 +556,10 @@ describe("dated private replica projections", () => {
     r.demographics = { ...r.demographics!, birthYear: 1997, birthYearPrecision: "exact" };
     const quest = views();
     expect(quest.markers["magnesium-rbc"]).toMatchObject({ flag: "normal", labRange: { low: 4, high: 6.4, source: "murph" } });
-    // A test named AM: Quest's 8 a.m. immunoassay interval.
-    expect(quest.markers.cortisol).toMatchObject({ flag: "normal", labRange: { low: 4, high: 22, source: "murph" } });
+    // A plain morning cortisol may be a dexamethasone suppression sample, where 1 mcg/dL is the normal result: no
+    // basal range calls it low.
+    expect(quest.markers.cortisol).toMatchObject({ flag: null, labRange: null });
+    expect(quest.blood.worthALook.map((m) => m.key)).not.toContain("cortisol");
     // Turning 35 in 2032 with an exact birth year: Quest's 31–40 band for a man.
     expect(quest.markers["dhea-sulfate"]).toMatchObject({ flag: "normal", labRange: { low: 93, high: 415, source: "murph" } });
     expect(quest.markers["psa-total"]).toMatchObject({ flag: "normal", labRange: { low: null, high: 4, source: "murph" } });
@@ -574,25 +576,14 @@ describe("dated private replica projections", () => {
     // Each laboratory's own interval, and none from a laboratory that isn't named.
     const labcorp = markers((row) => { row.labName = "Labcorp"; });
     expect(labcorp["magnesium-rbc"]).toMatchObject({ labRange: { low: 3.7, high: 7 } });
-    expect(labcorp.cortisol).toMatchObject({ labRange: { low: 6.2, high: 19.4 } });
     // Turning 35 at Labcorp may be 34 or 35, across its 25–34 and 35–44 bands.
     expect(labcorp["dhea-sulfate"]).toMatchObject({ labRange: null });
     const mayo = markers((row) => { row.labName = "Mayo Clinic Laboratories"; });
     expect(mayo["dhea-sulfate"]).toMatchObject({ labRange: { low: 57, high: 522 } });
-    expect(mayo.cortisol).toMatchObject({ labRange: { low: 7, high: 25 } });
     const unnamed = markers((row) => { row.labName = null; });
-    for (const key of ["magnesium-rbc", "cortisol", "free-testosterone", "dhea-sulfate"])
+    for (const key of ["magnesium-rbc", "free-testosterone", "dhea-sulfate"])
       expect(unnamed[key], key).toMatchObject({ labRange: null });
     expect(markers((row) => { row.labName = "Quest Diagnostics Nichols Institute"; })["dhea-sulfate"]).toMatchObject({ labRange: null });
-    // Only the test name says morning: a collection clock, even 08:30 New York time, is no witness.
-    const cortisol = (analyte: string, collectedAt?: string, labName = "Quest Diagnostics") =>
-      markers((row) => { if (row.id === "cortisol") Object.assign(row, { analyte, collectedAt, labName }); }).cortisol;
-    expect(cortisol("Cortisol", "2032-03-01T13:30:00Z")).toMatchObject({ labRange: null });
-    expect(cortisol("Cortisol, PM")).toMatchObject({ labRange: null });
-    expect(cortisol("Cortisol, AM, LC/MS")).toMatchObject({ labRange: { low: 4.6, high: 20.6 } });
-    expect(cortisol("Cortisol, AM, LC-MS/MS", undefined, "Mayo Clinic Laboratories")).toMatchObject({ labRange: { low: 5, high: 25 } });
-    expect(cortisol("Cortisol, AM, LC/MS", undefined, "Labcorp")).toMatchObject({ labRange: null });
-    expect(cortisol("Cortisol AM, post dexamethasone")).toMatchObject({ labRange: null });
     // A birth year worked out from a stated age leaves 34–36 possible, still inside 31–40; one turning 31 straddles 30.
     r.demographics = { ...r.demographics!, birthYearPrecision: "approximate" };
     expect(markers()["dhea-sulfate"]).toMatchObject({ labRange: { low: 93, high: 415 } });

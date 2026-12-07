@@ -15,8 +15,8 @@ import { labFlag, type LabBounds } from "./evidence";
  * 3. The ABIM Laboratory Test Reference Ranges, revised January 2025, for other standard tests.
  * 4. Named guidelines for heart, sugar, kidney and vitamin D markers, where ABIM prints risk categories or the
  *    guideline is what laboratories print.
- * 5. Quest, Labcorp or Mayo's own interval, for a test whose interval depends on the laboratory, the method or the
- *    time of day, given only when the result says which.
+ * 5. Quest, Labcorp or Mayo's own interval, for a test whose interval depends on the laboratory or the method, given
+ *    only when the result says which.
  * A key whose entry is text has no typical range, and the text says why.
  */
 type Sexed = { female: LabBounds | null; male: LabBounds | null };
@@ -30,8 +30,6 @@ export interface Typical {
   named?: RegExp;
   /** Only a result from a laboratory whose name matches, where the major laboratories print intervals that differ. */
   lab?: RegExp;
-  /** Only a morning draw: see `morningDraw`. */
-  morning?: true;
   /** Only a member whose age at the draw is certainly within these years, inclusive. */
   ages?: readonly [number, number];
   source: string;
@@ -110,9 +108,8 @@ const particles = (ionMobility: LabBounds, nmr: LabBounds | null, what: string):
   ...(nmr ? [{ unit: "nmol/L", range: nmr, named: NMR, source: `${NMR_LIPOPROFILE} for ${what}` }] : []),
 ];
 
-// Mass spectrometry reads cortisol and DHEA-S on a different scale from the immunoassays the intervals below come from.
-const MASS_SPEC = String.raw`mass\s*spec|lc[\s/-]*ms|ms\s*/\s*ms`;
-const NOT_MASS_SPEC = new RegExp(`^(?!.*(?:${MASS_SPEC}))`, "iu");
+// Mass spectrometry reads DHEA-S on a different scale from the immunoassays the intervals below come from.
+const NOT_MASS_SPEC = /^(?!.*(?:mass\s*spec|lc[\s/-]*ms|ms\s*\/\s*ms))/iu;
 
 // DHEA-S falls with age, and the laboratories' bands differ widely (a woman of 25 runs from 14 mcg/dL at Quest, 84.8
 // at Labcorp and 83 at Mayo), so a result gets its own laboratory's band, and none from an unnamed one. Quest's
@@ -134,15 +131,6 @@ const DHEAS: Typical[] = [
     [51, 60, [16, 195], [20, 299]], [61, 70, [9.7, 159], [12, 227]], [71, Infinity, [5.3, 124], [6.6, 162]],
   ], mayo("Dehydroepiandrosterone Sulfate, Serum (DHES1)", 113595), { named: NOT_MASS_SPEC, lab: MAYO }),
 ];
-
-// Cortisol follows the time of day and the method: each laboratory's adult morning interval for its own method, for a
-// test named for the morning. A stimulation, suppression or timed test, or a free, salivary or urine cortisol, has
-// cut-offs of its own.
-const NOT_BASAL = String.raw`(?<![a-z])(?:dex|suppress|acth|cosyntropin|stim|saliv|free|urin)|\d\s*-?\s*(?:min|h(?:ou)?r)`;
-const CORTISOL_IMMUNOASSAY = new RegExp(`^(?!.*(?:${NOT_BASAL}|${MASS_SPEC}))`, "iu");
-const CORTISOL_MASS_SPEC = new RegExp(`^(?!.*(?:${NOT_BASAL}))(?=.*(?:${MASS_SPEC}))`, "iu");
-const CORTISOL_AM = (range: LabBounds, lab: RegExp, named: RegExp, source: string): Typical =>
-  ({ unit: "mcg/dL", range, lab, named, morning: true, source });
 
 // Free testosterone differs several-fold by method, and the laboratories disagree within a method (equilibrium
 // dialysis runs 35–155 pg/mL at one and 52–280 at another): the result must name both its method and its laboratory.
@@ -278,19 +266,8 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "sex-hormone-binding-globulin": sexed("nmol/L", [18, 144], [10, 57], `${ABIM} (women not pregnant)`),
   "dhea-sulfate": DHEAS,
   prolactin: all("ng/mL", undefined, 20, ABIM, true),
-  // The laboratories' morning intervals differ (Quest's immunoassay runs from 4.0, Mayo's from 7), so the draw's own
-  // laboratory's, for its method: a test not named for mass spectrometry is the laboratory's immunoassay.
-  cortisol: [
-    CORTISOL_AM(bounds(4, 22), QUEST, CORTISOL_IMMUNOASSAY,
-      `${quest("Cortisol, Total", 367)}: immunoassay, adult 8 a.m. (7–9 a.m.) specimen 4.0–22.0 mcg/dL`),
-    CORTISOL_AM(bounds(4.6, 20.6), QUEST, CORTISOL_MASS_SPEC,
-      `${quest("Cortisol, Total, LC/MS", 11281)}: adult 8:00–10:00 AM 4.6–20.6 mcg/dL`),
-    CORTISOL_AM(bounds(6.2, 19.4), LABCORP, CORTISOL_IMMUNOASSAY, `${labcorp("Cortisol", "004051")}: AM 6.2–19.4 µg/dL`),
-    CORTISOL_AM(bounds(7, 25), MAYO, CORTISOL_IMMUNOASSAY,
-      `${mayo("Cortisol, Serum (CORT), immunoassay", 8545)}: 18 years and over, a.m. 7–25 mcg/dL`),
-    CORTISOL_AM(bounds(5, 25), MAYO, CORTISOL_MASS_SPEC,
-      `${mayo("Cortisol, Mass Spectrometry, Serum (CINP)", 9369)}: a.m. 5–25 mcg/dL`),
-  ],
+  cortisol: "Read against the hour it was drawn and the test it was drawn for: a dexamethasone suppression test runs a "
+    + "plain morning cortisol on its own cut-off, and a result doesn't say which test it belongs to.",
   // Many urologists read a lower limit for younger men; 4.0 is the one the laboratories print for any adult man.
   "psa-total": sexed("ng/mL", null, [undefined, 4], `${quest("PSA, Total", 5363)}: male ≤4.00 ng/mL, female not established; `
     + `${labcorp("Prostate-Specific Antigen (PSA)", "010322")}: male 0–4.0 ng/mL. Neither prints an age-specific limit.`),
@@ -328,16 +305,6 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
 /** µg, ug and mcg are one unit; any other unit must match once normalized. */
 const unitKey = (unit: string | null) => normalizeUnit(unit)?.replace(/^(?:µ|μ|u|mc)g\//u, "mcg/") ?? null;
 
-const AM = /(?<![a-z])(?:a\.?\s?m\.?|morning)(?![a-z])/iu;
-const NOT_AM = /(?<![a-z])(?:p\.?\s?m\.?|afternoon|evening|(?:mid)?night)(?![a-z])/iu;
-/**
- * A morning draw is one whose test name says AM or morning and names no later time. The collection clock is no
- * witness: a report read from a document may stamp its local wall time as UTC.
- */
-export function morningDraw(name: string) {
-  return AM.test(name) && !NOT_AM.test(name);
-}
-
 export interface TypicalMember {
   sex: "female" | "male" | null | undefined;
   /** The age the member turns in the draw's year. */
@@ -361,7 +328,7 @@ export interface TypicalReading {
 function fits(e: Typical, reading: TypicalReading, unit: string | null, member: TypicalMember) {
   return [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting)
     && (!e.named || e.named.test(reading.name)) && (!e.lab || e.lab.test(reading.lab ?? ""))
-    && (!e.morning || morningDraw(reading.name)) && (!e.ages || inBand(e.ages, member));
+    && (!e.ages || inBand(e.ages, member));
 }
 
 /**
