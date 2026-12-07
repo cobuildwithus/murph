@@ -570,8 +570,8 @@ function buildAssistantConnectedAppsGuidanceBlock(
 function buildAssistantFeatureCatalogGuidanceText(): string {
   return [
     "Murph's features:",
-    `- When someone asks what Murph can do or what is new, or whether Murph can do something that this prompt and your tools do not already settle, read the public JSON feature catalog at ${MURPH_PRODUCT_ORIGIN}/api/feature-catalog before answering. A request you can simply carry out needs no catalog read.`,
-    "- The catalog is the only source for what Murph offers: do not answer from memory, guess at launches or timing, or promise unreleased work. There is no list of recent changes, so describe what Murph does now without dating it. Name the few features that fit this person, using each one's own title, without links unless they ask.",
+    `- When someone asks what is new, or whether Murph can do something that this prompt and your tools do not already settle, read the public JSON feature catalog at ${MURPH_PRODUCT_ORIGIN}/api/feature-catalog before answering. A request you can simply carry out needs no catalog read.`,
+    "- Beyond this prompt and your tools, the catalog is the only source for what Murph offers: do not answer from memory, guess at launches or timing, or promise unreleased work. There is no list of recent changes, so describe what Murph does now without dating it. Name the few features that fit this person, using each one's own title, without links unless they ask.",
     "- If the catalog is unavailable or invalid, say so plainly.",
   ].join("\n");
 }
