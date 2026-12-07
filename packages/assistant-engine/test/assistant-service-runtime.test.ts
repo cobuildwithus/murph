@@ -1107,6 +1107,86 @@ describe("assistant delivery orchestration seam", () => {
     );
   });
 
+  it("collapses multi-bubble Telegram replies with deferred song generation into one delivery", async () => {
+    const session = createAssistantSession({
+      binding: {
+        actorId: "telegram-actor",
+        channel: "telegram",
+        conversationKey: "telegram-conversation",
+        delivery: {
+          kind: "thread",
+          target: "telegram-chat",
+        },
+        identityId: "telegram-identity",
+        threadId: "telegram-chat",
+        threadIsDirect: true,
+      },
+    });
+    runtimeState.outbox.deliverMessage.mockResolvedValue({
+      delivery: {
+        channel: "telegram",
+        idempotencyKey: "delivery-telegram-deferred-song",
+        messageLength: 36,
+        providerMessageId: "provider-telegram-song",
+        providerThreadId: null,
+        sentAt: "2026-04-08T11:00:00.000Z",
+        target: "telegram-chat",
+        targetKind: "thread",
+      },
+      intent: {
+        intentId: "intent-telegram-song",
+      },
+      kind: "sent",
+      session: null,
+    });
+
+    await deliverAssistantReply({
+      input: {
+        deliverResponse: true,
+        deliveryIdempotencyKey: "delivery-telegram-deferred-song",
+        prompt: "write me a song",
+        vault: "/vault",
+      },
+      media: [
+        {
+          filename: "walk-song.mp3",
+          kind: "voice_memo",
+          transcript: null,
+          transport: {
+            generation: {
+              durationMs: 15_000,
+              forceInstrumental: false,
+              kind: "elevenlabs_music",
+              modelId: "music_v2_5",
+              outputFormat: "mp3_48000_192",
+              prompt: "Upbeat morning walk song.",
+            },
+            kind: "telegram_generation",
+          },
+        },
+      ],
+      response: "Just wrote your custom song!\n---\nHit play below.",
+      session,
+      sharedPlan: createSharedPlan({
+        conversationPolicy: {
+          audience: {
+            channel: "telegram",
+            threadIsDirect: true,
+          },
+        },
+      }),
+      turnId: "turn-telegram-song",
+    });
+
+    expect(runtimeState.outbox.deliverMessage).toHaveBeenCalledTimes(1);
+    expect(runtimeState.outbox.deliverMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deliveryIdempotencyKey: "delivery-telegram-deferred-song",
+        message: "Just wrote your custom song!\n\nHit play below.",
+      }),
+    );
+  });
+
   it("delivers linq delimiter-only replies as the original literal text", async () => {
     const session = createAssistantSession({
       binding: {

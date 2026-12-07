@@ -1,7 +1,8 @@
 import "server-only";
 
 import { createMcpHandler, Server, isCallToolResult, isLegacyRequest, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
-import { connectionMemberActive, requireConnectionCallback } from "./access";
+import { after } from "next/server";
+import { requireConnectionCallback } from "./access";
 import { requestAction } from "./action-requests";
 import { approvedSnapshot, approvedTool, storedToolsSchema, toolKind } from "./catalog";
 import { ConnectionError, connectionErrorResponse, connectionMessages } from "./errors";
@@ -10,7 +11,6 @@ import { withConnectionClient } from "./upstream";
 
 export async function admitGateway(request: Request, coordinates: { id: string; generation: string; catalog: string }) {
   const memberId = await requireConnectionCallback(request);
-  if (!await connectionMemberActive(memberId)) throw new ConnectionError("not_found", 404);
   const row = await readConnection(memberId, coordinates.id);
   if (row.status !== "on" || String(row.generation) !== coordinates.generation || row.catalog !== coordinates.catalog) {
     throw new ConnectionError("not_found", 404);
@@ -48,7 +48,8 @@ export async function handleConnectionMcp(request: Request, coordinates: { id: s
           });
           if (!isCallToolResult(result)) throw new ConnectionError("not_mcp");
           if (Buffer.byteLength(JSON.stringify(result)) > 262144) throw new ConnectionError("limit");
-          await markConnectionUsed(current);
+          const updateLastUsed = () => markConnectionUsed(current);
+          try { after(updateLastUsed); } catch { await updateLastUsed(); }
           return { content: result.content, structuredContent: result.structuredContent, isError: result.isError };
         } catch (error) {
           const message = error instanceof ConnectionError ? connectionMessages[error.code] : connectionMessages.unreachable;

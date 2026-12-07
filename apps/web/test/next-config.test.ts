@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -287,8 +287,8 @@ test("next.config externalizes one Temporal client instance in every server arti
     createHostedWebSmokeEnvironment(createProcessEnv({})),
   );
 
-  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client"]);
-  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client"]);
+  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
+  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
 });
 
 test("hosted web smoke can isolate concurrent dev and production runs with a dist-dir suffix", () => {
@@ -525,6 +525,24 @@ test("next.config traces generated Health Commons route files without the monoli
     JSON.stringify(productionNextConfig.outputFileTracingIncludes),
     /generated\/catalog\.json/u,
   );
+});
+
+test("the medical summary route traces its fonts and Unicode data", () => {
+  const includes = productionNextConfig.outputFileTracingIncludes?.["/api/clinical-records/companion/summary-pdf"];
+  assert.ok(includes);
+  const paths = globSync(includes, { cwd: path.join(repoRoot, "apps/web") });
+  for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf", "unicode-properties/data.trie"]) {
+    assert.ok(paths.some(file => file.endsWith("/" + asset)), `Missing PDF trace asset: ${asset}`);
+  }
+});
+
+test("no traced include reaches a file through a symlink, which Vercel cannot package", () => {
+  for (const [route, includes] of Object.entries(productionNextConfig.outputFileTracingIncludes ?? {})) {
+    for (const file of globSync(includes, { cwd: path.join(repoRoot, "apps/web") })) {
+      const absolute = path.join(repoRoot, "apps/web", file);
+      assert.equal(realpathSync(absolute), absolute, `${route} traces ${file} through a symlink`);
+    }
+  }
 });
 
 test("next.config traces bundled image assets for the iMessage nutrition route", () => {

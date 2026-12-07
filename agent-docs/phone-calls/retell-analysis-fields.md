@@ -3,9 +3,10 @@
 Configure these fields on the published Retell agent version. Murph stores the final analysis result,
 not the raw transcript.
 
-Subscribe the Retell webhook to `call_ended`, `call_analyzed`, and
-`transfer_ended` only, pointing at
-`/api/retell/webhook`. Murph verifies the raw `X-Retell-Signature` and updates the existing
+Each created call carries its own webhook URL (`/api/retell/webhook` on the
+app's public origin) and the events in `HOSTED_RETELL_WEBHOOK_EVENT_TYPES`
+(`packages/hosted-execution/src/provider-webhook-events.ts`), so the agent's
+dashboard webhook settings do not need to list them. Murph verifies the raw `X-Retell-Signature` and updates the existing
 `HostedPhoneCall` row idempotently. For an ordinary call, `call_analyzed` is the
 result boundary. When Retell reports `call_transfer`, that analysis describes
 only the automated leg, so Murph defers result persistence and notification
@@ -27,7 +28,7 @@ callbacks do not arrive. When that authenticated retrieval proves a transfer
 ended but the result callback was lost, the same workflow also finalizes the
 generic unknown post-handoff result through the existing result and mailbox
 path before it completes.
-For local development, `RETELL_WEBHOOK_PUBLIC_BASE_URL` may point individual created calls at
+For local development, `RETELL_WEBHOOK_PUBLIC_BASE_URL` points those per-call callbacks at
 the local public tunnel without changing the published agent or workspace webhook configuration.
 
 ```text

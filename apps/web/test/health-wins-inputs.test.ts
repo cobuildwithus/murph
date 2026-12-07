@@ -28,7 +28,7 @@ import { generateHealthWins } from "../src/lib/health-wins/engine";
 import { chooseSeeYours } from "../src/lib/health-wins/engine/see-yours";
 import { mapKey } from "../src/lib/game/progress/place-art-make";
 import { artPath } from "../src/lib/game/progress/place-art";
-import { experimentReplica } from "./support/health-win-experiment-replica";
+import { experimentReplica, nightlySleepReplica } from "./support/health-win-experiment-replica";
 
 const today = "2026-09-24";
 const signal = new AbortController().signal;
@@ -100,6 +100,45 @@ it("adapts canonical means, overlap windows and adherence, withholding private c
   expect(JSON.stringify(result)).not.toContain("custom-slug");
   expect(readHealthWinExperiments([first, outcome("exp_unknown", "Unclassified")], [], [], today)).toEqual([]);
   expect(readHealthWinExperiments([{ ...first, metricResults: [{ ...first.metricResults[0]!, statistic: "sum" }] }], [], [], today)).toEqual([]);
+});
+
+it("sends the latest 30 observed nights in minutes and keeps the full-window means", async () => {
+  const replica = await nightlySleepReplica();
+  mock.session.mockResolvedValue({ state: "ready", client: createBrowserVaultQueryClient(replica) });
+  const { input } = await readHealthWinInputs(memberId, mock.authority, today, signal);
+  const card = generateHealthWins(input).find(candidate => candidate.kind === "experiment_result");
+  const before = [...Array.from({ length: 31 }, (_, i) => 360 + i), 405];
+  const during = [420, 450, 480];
+  const mean = (values: number[]) => Math.round(values.reduce((sum, n) => sum + n, 0) / values.length * 100) / 100;
+  expect(card?.chart).toMatchObject({ type: "two_bars", metric: "sleep_total_min", unit: "min", series: [
+    { label: "Before", mean: mean(before), values: before.slice(-30) },
+    { label: "During", mean: mean(during), values: during },
+  ] });
+});
+
+it("omits nightly values when a legacy outcome has only window means", () => {
+  const experiments = readHealthWinExperiments([outcome("exp_legacy", "Cycling")], [], [], today);
+  const [card] = generateHealthWins({ member: { today, age: null, sex: null, wearableProvider: null }, experiments });
+  if (card.chart.type !== "two_bars") throw Error("Expected an experiment chart");
+  expect(card.chart.series.map(series => series.mean)).toEqual([62, 60]);
+  for (const series of card.chart.series) expect(series).not.toHaveProperty("values");
+});
+
+it("omits dots only for the phase whose measurement falls outside the displayed dates", () => {
+  const trial = outcome("exp_anchors", "Stretching");
+  const metric: ExperimentOutcome["metricResults"][number] = { ...trial.metricResults[0]!,
+    baselineDayCount: 1, interventionDayCount: 2, points: [
+      { phase: "intervention", date: "2026-07-10", unit: "bpm", value: 59 },
+      { phase: "baseline", date: "2026-06-29", unit: "bpm", value: 62 },
+      { phase: "intervention", date: "2026-07-07", unit: "bpm", value: 61 },
+    ] };
+  const experiments = readHealthWinExperiments([{ ...trial, schemaVersion: "murph.experiment-outcome.v2", metricResults: [metric] }], [], [], today);
+  const [card] = generateHealthWins({ member: { today, age: null, sex: null, wearableProvider: null }, experiments });
+  if (card.chart.type !== "two_bars") throw Error("Expected an experiment chart");
+  const [before, during] = card.chart.series;
+  expect(before.mean).toBe(62);
+  expect(before).not.toHaveProperty("values");
+  expect(during).toMatchObject({ mean: 60, values: [61, 59] });
 });
 
 it("counts only completed, linked logs in the manual intervention window and keeps the activity-backed run total", async () => {

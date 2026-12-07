@@ -3,6 +3,7 @@ import { readHostedNativeMemberAuth, type HostedNativeMemberAuth } from "../bett
 import { getPrisma } from "../prisma";
 import { assertHostedHistoricalLaunchConsentGranted } from "../legal/consent";
 import { readHostedAuthenticationCompletion } from "./authentication-completion";
+import { requiresHostedBillingCheckout } from "./lifecycle";
 import { ensureHostedMemberPhoneWelcome } from "./phone-welcome";
 import { updateHostedMemberPendingActivationTimeZoneIfActivationPending } from "./hosted-member-store";
 import { ensureHostedStarterUsageEnrollment, retryPendingHostedStarterUsageActivationRuntimeWake } from "./starter-usage-enrollment-service";
@@ -26,7 +27,9 @@ export async function requireHostedCompanionMemberAuthFromRequest(input: Compani
   const prisma = input.prisma ?? getPrisma();
   const auth = await readHostedNativeMemberAuth(input.request, prisma);
   await assertHostedHistoricalLaunchConsentGranted({ memberId: auth.member.id, prisma });
-  if (input.timeZone) await updateHostedMemberPendingActivationTimeZoneIfActivationPending({ memberId: auth.member.id, pendingActivationTimeZone: input.timeZone, prisma });
+  if (input.timeZone && requiresHostedBillingCheckout(auth.member.billingStatus)) {
+    await updateHostedMemberPendingActivationTimeZoneIfActivationPending({ memberId: auth.member.id, pendingActivationTimeZone: input.timeZone, prisma });
+  }
   // Existing active members do not need acquisition data or a new invite.
   if (await readActiveHostedMemberAccess({ memberId: auth.member.id, prisma })) {
     await requireHostedCompanionActivationRuntimeWake({ memberId: auth.member.id, prisma });

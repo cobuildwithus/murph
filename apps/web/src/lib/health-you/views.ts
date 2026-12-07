@@ -167,6 +167,7 @@ const units: Record<string, string> = {
   "mL/min/1.73m2": "mL/min/1.73 m²",
   "ug/dL": "µg/dL",
   "mcg/dL": "µg/dL",
+  "mcg/L": "µg/L",
   "umol/L": "µmol/L",
   "mL/min/1.73m^2": "mL/min/1.73 m²",
   "10^3/uL": "thousand/µL",

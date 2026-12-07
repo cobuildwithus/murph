@@ -86,6 +86,29 @@ it("leaves a stored card with no title unchanged", () => {
     .toEqual({ id: "fixture-card", specRevision: "saved", spec: { kind: "percentile", id: "fixture-opaque-card", chart: percentile.chart } });
 });
 
+it("reads frozen experiment bars, preserves posted dots and hides them with the numbers", () => {
+  const legacy = cards.find(card => card.kind === "experiment_result")!;
+  const frozen = { id: "fixture-selection", specRevision: "saved", spec: legacy };
+  expect(parseStoredCard(JSON.stringify(frozen))).toEqual(frozen);
+  const [before, during] = legacy.chart.series;
+  expect(before).not.toHaveProperty("values");
+  expect(during).not.toHaveProperty("values");
+  const candidates = prepareHealthCandidates("fixture-owner", [{ ...legacy, chart: { ...legacy.chart, series: [
+    { ...before, values: [72, 76] }, { ...during, values: [75, 80] },
+  ] } }]);
+  const selection = { candidateId: candidates[0].id, option: "original" } as const;
+  const offered = candidates[0].variants[0];
+  const existing = { id: selection.candidateId, specRevision: offered.specRevision, spec: offered.spec };
+  const [bars] = freezeHealthSelections(candidates, [{ ...selection, showsExperimentNightlyValues: false }]);
+  expect(bars.spec.chart).toEqual(legacy.chart);
+  expect(parseStoredCard(JSON.stringify(existing))).toEqual(existing);
+  expect(existing.spec.chart).toMatchObject({ series: [{ values: [72, 76] }, { values: [75, 80] }] });
+  for (const showsExperimentNightlyValues of [false, true]) {
+    const [hidden] = freezeHealthSelections(candidates, [{ ...selection, option: "hide_numbers", showsExperimentNightlyValues }]);
+    expect(parseStoredCard(JSON.stringify(hidden))?.spec.chart).toEqual({ type: "hidden" });
+  }
+});
+
 it("leaves an existing measure and the stored revision intact", () => {
   const frozen = { id: "fixture-selection", specRevision: "stored-selection-revision", spec: percentile };
   expect(parseStoredCard(JSON.stringify(frozen))).toEqual(frozen);

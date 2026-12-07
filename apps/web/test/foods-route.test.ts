@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getFoodById: vi.fn(),
+  getFoodByIds: vi.fn(),
   getFoodByUpc: vi.fn(),
   searchFoods: vi.fn(),
   toFoodNutritionSearchItem: vi.fn((item: Record<string, unknown>) => {
@@ -35,6 +36,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/src/lib/foods", () => ({
   getFoodById: mocks.getFoodById,
+    getFoodByIds: mocks.getFoodByIds,
   getFoodByUpc: mocks.getFoodByUpc,
   searchFoods: mocks.searchFoods,
   toFoodNutritionSearchItem: mocks.toFoodNutritionSearchItem,
@@ -845,7 +847,7 @@ describe("foods API route", () => {
       offMarket: false,
       label: { nutrientsPer100g: [{ name: "Protein", unit: "g", value: 10 }] },
     };
-    mocks.getFoodById.mockResolvedValue(exactItem);
+    mocks.getFoodByIds.mockResolvedValue(new Map([[exactItem.id, exactItem]]));
     mocks.searchFoods.mockResolvedValue([searchItem]);
 
     const response = await foodsRoute.POST(
@@ -863,8 +865,8 @@ describe("foods API route", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(mocks.getFoodById).toHaveBeenCalledWith({
-      id: "fdc:7090411",
+    expect(mocks.getFoodByIds).toHaveBeenCalledExactlyOnceWith({
+      ids: ["fdc:7090411"],
       includeOffMarket: false,
     });
     expect(mocks.searchFoods).toHaveBeenCalledWith({
@@ -951,10 +953,8 @@ describe("foods API route", () => {
       offMarket: false,
       label: {},
     };
-    mocks.getFoodById.mockImplementation(
-      async (input: { id: string }) =>
-        input.id === "fdc:7090411" ? exactItem : null,
-    );
+    mocks.getFoodByIds.mockResolvedValue(new Map([[exactItem.id, exactItem]]));
+    mocks.getFoodById.mockResolvedValue(null);
     mocks.getFoodByUpc.mockImplementation(
       async (input: { upc: string }) =>
         input.upc === "123456789012" ? upcItem : null,
@@ -980,8 +980,8 @@ describe("foods API route", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(mocks.getFoodById).toHaveBeenCalledWith({
-      id: "fdc:7090411",
+    expect(mocks.getFoodByIds).toHaveBeenCalledExactlyOnceWith({
+      ids: ["fdc:7090411", "fdc:000000000000"],
       includeOffMarket: false,
     });
     expect(mocks.getFoodByUpc).toHaveBeenCalledWith({
@@ -992,10 +992,7 @@ describe("foods API route", () => {
       upc: "000000000000",
       includeOffMarket: false,
     });
-    expect(mocks.getFoodById).toHaveBeenCalledWith({
-      id: "fdc:000000000000",
-      includeOffMarket: false,
-    });
+    expect(mocks.getFoodById).not.toHaveBeenCalled();
     expect(mocks.searchFoods).toHaveBeenCalledTimes(2);
     expect(mocks.searchFoods).toHaveBeenCalledWith({
       q: "000000000000",
@@ -1052,7 +1049,7 @@ describe("foods API route", () => {
       offMarket: false,
       label: {},
     };
-    mocks.getFoodById.mockResolvedValue(exactItem);
+    mocks.getFoodByIds.mockResolvedValue(new Map([[exactItem.id, exactItem]]));
     mocks.getFoodByUpc.mockResolvedValue(upcItem);
 
     const response = await foodsRoute.POST(
@@ -1098,7 +1095,7 @@ describe("foods API route", () => {
       offMarket: false,
       label: {},
     };
-    mocks.getFoodById.mockResolvedValue(exactItem);
+    mocks.getFoodByIds.mockResolvedValue(new Map([[exactItem.id, exactItem]]));
 
     const response = await foodsRoute.POST(
       new Request("https://web.example.test/api/foods", {
@@ -1114,8 +1111,8 @@ describe("foods API route", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(mocks.getFoodById).toHaveBeenCalledWith({
-      id: "fdc:123456789012",
+    expect(mocks.getFoodByIds).toHaveBeenCalledExactlyOnceWith({
+      ids: ["fdc:123456789012"],
       includeOffMarket: false,
     });
     expect(mocks.getFoodByUpc).not.toHaveBeenCalled();

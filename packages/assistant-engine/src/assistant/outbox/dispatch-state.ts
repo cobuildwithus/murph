@@ -16,7 +16,6 @@ import {
   hasAssistantOutboxDeliveryEvidence,
 } from '../response-media.js'
 import { withAssistantRuntimeWriteLock } from '../runtime-write-lock.js'
-import { ensureAssistantState } from '../store/persistence.js'
 import {
   sanitizeAssistantDeliveryErrorForPersistence,
   sanitizeAssistantOutboxIntentForPersistence,
@@ -37,6 +36,7 @@ import {
   resolveAssistantOutboxRetryExhaustionDisposition,
 } from './retry-policy.js'
 import {
+  ensureAssistantOutboxDirectories,
   persistAssistantOutboxIntentAtPath,
   readAssistantOutboxIntentAtPath,
 } from './store.js'
@@ -114,7 +114,7 @@ export async function persistAssistantOutboxIntentDeliveryPendingConfirmation(in
   vault: string
 }): Promise<AssistantOutboxIntent> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -190,7 +190,7 @@ export async function persistAssistantOutboxIntentRecapVideo(input: {
   vault: string
 }): Promise<AssistantOutboxIntent> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, { vault: input.vault })
     if (!current || !assistantOutboxIntentMatchesDispatchOwner(current, input.sending)) {
       throw new VaultCliError('ASSISTANT_RECAP_VIDEO_OWNERSHIP_CHANGED',
@@ -221,7 +221,7 @@ export async function persistAssistantOutboxIntentLinqAppCardTextFallback(input:
   vault: string
 }): Promise<AssistantOutboxIntent> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -293,7 +293,7 @@ export async function markAssistantOutboxIntentSent(input: {
   const completedAt = input.completedAt ?? input.delivery.sentAt
 
   const sentIntent = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -471,7 +471,7 @@ export async function updateAssistantOutboxAfterDispatchFailure(input: {
     : input.deliveryMayHaveSucceeded || isAssistantOutboxRetryableError(input.error)
 
   const failedIntent = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -1052,7 +1052,7 @@ export async function rescheduleAssistantOutboxConfirmationRetry(input: {
   vault: string
 }): Promise<AssistantOutboxIntent> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -1359,7 +1359,7 @@ export async function markAssistantOutboxIntentMirrorSendingPrepared(input: {
 }): Promise<AssistantOutboxPreparedMirrorDispatch> {
   let retryExhausted = false
   const result = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -1584,7 +1584,7 @@ export async function resetAssistantOutboxPreparedDispatch(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })
@@ -1763,7 +1763,7 @@ async function persistAssistantOutboxIntentMirrorFailure(input: {
   )!
 
   const updatedIntent = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const current = await readAssistantOutboxIntentAtPath(input.intentPath, {
       vault: input.vault,
     })

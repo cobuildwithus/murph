@@ -31,8 +31,8 @@ vi.mock("@/src/lib/legal/consent", () => ({
 }));
 
 import {
-  assertCurrentManualMealPhotoUploadAuthorityTx,
-} from "../src/lib/device-sync/meal-photo-capture";
+  assertCurrentCompanionUploadAuthorityTx,
+} from "../src/lib/device-sync/companion-upload-request";
 
 const MEMBER_ID = "member_1";
 const AUTH = { member: { id: MEMBER_ID } } as never;
@@ -45,7 +45,7 @@ describe("manual meal photo final authority", () => {
   });
 
   it("rechecks the current credential under its member lock before access and historical consent", async () => {
-    await expect(assertCurrentManualMealPhotoUploadAuthorityTx({
+    await expect(assertCurrentCompanionUploadAuthorityTx({
       auth: AUTH,
       prisma: PRISMA as never,
     })).resolves.toBeUndefined();
@@ -76,7 +76,7 @@ describe("manual meal photo final authority", () => {
   it("rejects a revoked credential before protected-state checks", async () => {
     mocks.assertHostedNativeMemberAuthCurrentTx.mockRejectedValueOnce({ code: "AUTH_REQUIRED", httpStatus: 401 });
 
-    await expect(assertCurrentManualMealPhotoUploadAuthorityTx({
+    await expect(assertCurrentCompanionUploadAuthorityTx({
       auth: AUTH,
       prisma: PRISMA as never,
     })).rejects.toMatchObject({

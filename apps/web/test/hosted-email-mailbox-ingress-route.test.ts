@@ -4,7 +4,7 @@ import { serializeHostedEmailThreadTarget } from "@murphai/runtime-state";
 const mocks = vi.hoisted(() => ({
   appendHostedMailboxEnvelopeTx: vi.fn(),
   getPrisma: vi.fn(),
-  readOptionalJsonObject: vi.fn(),
+  prepare: vi.fn(),
   requireHostedCloudflareCallbackRequest: vi.fn(),
   signalHostedMailboxAppendRuntime: vi.fn(),
 }));
@@ -14,23 +14,13 @@ vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
     mocks.requireHostedCloudflareCallbackRequest,
 }));
 
-vi.mock("@/src/lib/http", async () => {
-  const actual = await vi.importActual<typeof import("@/src/lib/http")>(
-    "@/src/lib/http",
-  );
-
-  return {
-    ...actual,
-    readOptionalJsonObject: mocks.readOptionalJsonObject,
-  };
-});
-
 vi.mock("@/src/lib/prisma", () => ({
   getPrisma: mocks.getPrisma,
 }));
 
 vi.mock("@/src/lib/hosted-mailbox/store", () => ({
-  appendHostedMailboxEnvelopeTx: mocks.appendHostedMailboxEnvelopeTx,
+  appendHostedMailboxEnvelopeWithPreparedCryptoTx: mocks.appendHostedMailboxEnvelopeTx,
+  runWithPreparedHostedMailboxItemAppendCrypto: mocks.prepare,
 }));
 
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
@@ -39,21 +29,21 @@ vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
 
 describe("hosted email mailbox ingress route", () => {
   it.each([{ eventId: "evt_synthetic", identityId: "" }, { eventId: " ", identityId: null }])("rejects blank mailbox identity material: %j", async fields => {
-    mocks.readOptionalJsonObject.mockResolvedValue({ ...fields, occurredAt: "2026-11-14T12:00:00.000Z", rawMessageKey: "raw_synthetic" });
+    const body = { ...fields, occurredAt: "2026-11-14T12:00:00.000Z", rawMessageKey: "raw_synthetic" };
     const { POST } = await import("../app/api/internal/hosted-mailbox/email-ingress/route");
-    const response = await POST(new Request("https://example.test", { method: "POST" }));
+    const response = await POST(new Request("https://example.test", { method: "POST", body: JSON.stringify(body) }));
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
   });
 
   it("rejects a group email whose resolved identity is blank before appending", async () => {
-    mocks.readOptionalJsonObject.mockResolvedValue({
+    const body = {
       eventId: "event_synthetic", occurredAt: "2026-11-14T00:00:00.000Z", identityId: null, rawMessageKey: " ",
       threadTarget: serializeHostedEmailThreadTarget({ targetKind: "group", groupId: "group_synthetic", references: [] }),
-    });
+    };
     const { POST } = await import("../app/api/internal/hosted-mailbox/email-ingress/route");
-    const response = await POST(new Request("https://example.test", { method: "POST" }));
+    const response = await POST(new Request("https://example.test", { method: "POST", body: JSON.stringify(body) }));
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
@@ -61,6 +51,7 @@ describe("hosted email mailbox ingress route", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prepare.mockImplementation(({ append }) => append("prepared-root"));
     mocks.requireHostedCloudflareCallbackRequest.mockResolvedValue("member_123");
     mocks.getPrisma.mockReturnValue({
       $transaction: vi.fn(async (callback: (tx: { label: string }) => Promise<unknown>) =>
@@ -94,7 +85,7 @@ describe("hosted email mailbox ingress route", () => {
   });
 
   it("appends hosted email conversation messages and signals the runtime", async () => {
-    mocks.readOptionalJsonObject.mockResolvedValue({
+    const body = {
       attachmentSummaries: [
         {
           contentType: "text/plain",
@@ -116,10 +107,10 @@ describe("hosted email mailbox ingress route", () => {
       threadKey: "<thread-root@example.test>",
       threadTarget: "hostedmail:opaque-thread-target",
       to: ["reply@example.test"],
-    });
+    };
 
     const { POST } = await import("../app/api/internal/hosted-mailbox/email-ingress/route");
-    const response = await POST(new Request("https://example.test", { method: "POST" }));
+    const response = await POST(new Request("https://example.test", { method: "POST", body: JSON.stringify(body) }));
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
@@ -161,6 +152,7 @@ describe("hosted email mailbox ingress route", () => {
         occurredAt: "2026-04-17T00:00:00.000Z",
         userId: "member_123",
       },
+      prepared: "prepared-root",
       tx: expect.objectContaining({
         label: "mailbox-route-tx",
       }),
@@ -168,6 +160,7 @@ describe("hosted email mailbox ingress route", () => {
     expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledWith({
       expectedUserId: "member_123",
       mailboxItemId: "mailbox_item_24",
+      knownCheckpoint: { lane: "conversation", laneSeq: "24", userId: "member_123", ensureWorkspace: true },
     });
   });
 
@@ -190,12 +183,6 @@ describe("hosted email mailbox ingress route", () => {
   });
 
   it("accepts long bounded hosted email reply envelopes", async () => {
-    const actualHttp = await vi.importActual<typeof import("@/src/lib/http")>(
-      "@/src/lib/http",
-    );
-    mocks.readOptionalJsonObject.mockImplementation(
-      actualHttp.readOptionalJsonObject,
-    );
     const threadTarget = serializeHostedEmailThreadTarget({
       cc: Array.from(
         { length: 8 },
@@ -241,9 +228,10 @@ describe("hosted email mailbox ingress route", () => {
     expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(16 * 1024);
     expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(64 * 1024);
     mocks.requireHostedCloudflareCallbackRequest.mockImplementation(
-      async (request: Request, options: { maxBodyBytes: number }) => {
+      async (request: Request, options: { maxBodyBytes: number; payloadText: string }) => {
         expect(options.maxBodyBytes).toBe(64 * 1024);
-        await expect(request.clone().text()).resolves.toBe(body);
+        expect(request.bodyUsed).toBe(true);
+        expect(options.payloadText).toBe(body);
         return "member_123";
       },
     );
@@ -265,6 +253,7 @@ describe("hosted email mailbox ingress route", () => {
         }),
         userId: "member_123",
       }),
+      prepared: "prepared-root",
       tx: expect.objectContaining({
         label: "mailbox-route-tx",
       }),
@@ -272,19 +261,19 @@ describe("hosted email mailbox ingress route", () => {
   });
 
   it("fails the request after canonical append when the Temporal signal fails", async () => {
-    mocks.readOptionalJsonObject.mockResolvedValue({
+    const body = {
       eventId: "evt_email",
       identityId: "assistant@example.test",
       occurredAt: "2026-04-17T00:00:00.000Z",
       rawMessageKey: "raw_123",
       selfAddress: "reply@example.test",
-    });
+    };
     mocks.signalHostedMailboxAppendRuntime.mockRejectedValueOnce(
       new Error("Temporal unavailable"),
     );
 
     const { POST } = await import("../app/api/internal/hosted-mailbox/email-ingress/route");
-    const response = await POST(new Request("https://example.test", { method: "POST" }));
+    const response = await POST(new Request("https://example.test", { method: "POST", body: JSON.stringify(body) }));
 
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({
@@ -298,6 +287,7 @@ describe("hosted email mailbox ingress route", () => {
         kind: "conversation.message",
         userId: "member_123",
       }),
+      prepared: "prepared-root",
       tx: expect.objectContaining({
         label: "mailbox-route-tx",
       }),
@@ -305,6 +295,7 @@ describe("hosted email mailbox ingress route", () => {
     expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledWith({
       expectedUserId: "member_123",
       mailboxItemId: "mailbox_item_24",
+      knownCheckpoint: { lane: "conversation", laneSeq: "24", userId: "member_123", ensureWorkspace: true },
     });
   });
 });

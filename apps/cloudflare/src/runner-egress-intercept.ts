@@ -634,7 +634,7 @@ async function maybeHandleHostedDataApiRequest(input: {
     providerKind: "murph_data_api",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createHostedDataApiUpstreamUrl(input.url, upstreamBaseUrl),
       headers,
@@ -1220,7 +1220,7 @@ async function maybeHandleOpenAiRequest(input: {
   });
   if (imageDenied) return imageDenied;
 
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1355,11 +1355,13 @@ async function maybeHandleElevenLabsRequest(input: {
     return disallowedProviderEgress();
   }
 
-  if (authorization.recapMediaScoped) {
-    if (providerRequest.kind !== 'music' || !(providerRequest.durationMs === 20_000 || providerRequest.durationMs >= 25_000 && providerRequest.durationMs <= 65_000 && providerRequest.durationMs % 5000 === 0)) return new Response('Recap music uses a twenty-second song or a score.', { status: 400 });
-    const consumed = await consumeRecapMediaRequest(input.env, authorization);
-    if (consumed instanceof Response) return consumed;
-    authorization.platformAiUsageAllowed = true;
+  const musicDenied = await checkHostedElevenLabsMusicAccess({
+    authorization,
+    env: input.env,
+    providerRequest,
+  });
+  if (musicDenied) {
+    return musicDenied;
   }
 
   const token = readRequiredInterceptSecret(
@@ -1369,7 +1371,7 @@ async function maybeHandleElevenLabsRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("xi-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1549,7 +1551,7 @@ async function maybeHandleGeminiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("x-goog-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     input.url,
     headers,
@@ -1727,7 +1729,7 @@ async function maybeHandleXaiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("authorization", `Bearer ${token}`);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1946,7 +1948,7 @@ async function maybeHandleMapboxRequest(input: {
     providerKind: "mapbox",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2013,7 +2015,7 @@ async function maybeHandleLinqRequest(input: {
     providerOperation,
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createProviderUpstreamUrl(input.url, pathMatch),
       headers,
@@ -2112,7 +2114,7 @@ async function handleTelegramTokenRewrite(
     providerKind: "telegram",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2626,18 +2628,19 @@ function createHostedRunnerOpenInternetPassthroughRequest(source: Request): Requ
   });
 }
 
-async function createHostedRunnerUpstreamRequest(
+function createHostedRunnerUpstreamRequest(
   source: Request,
   url: URL,
   headers: Headers,
   options: {
     body?: BodyInit | null;
   } = {},
-): Promise<Request> {
+): Request {
   return new Request(url, {
+    ...{ duplex: "half" as const },
     body: source.method === "GET" || source.method === "HEAD"
       ? null
-      : options.body ?? await source.arrayBuffer(),
+      : options.body ?? source.body,
     headers,
     method: source.method,
     signal: source.signal,
@@ -2986,10 +2989,11 @@ function normalizeProviderHostname(hostname: string): string {
 }
 const HOSTED_OPENAI_WEBSOCKET_IMAGE_ACCESS_TIMEOUT_MS = 5_000;
 
-async function checkHostedImageGenerationAccess(input: {
+async function checkHostedPaidMediaAccess(input: {
   authorization: HostedProviderEgressAuthorization;
   env: RunnerOutboundEnvironmentSource;
   maxTimeoutMs?: number;
+  mediaKind: "image" | "music";
 }): Promise<Response | null> {
   try {
     const fence = requireHostedDirectUsageWriteFence(input.authorization);
@@ -3000,7 +3004,9 @@ async function checkHostedImageGenerationAccess(input: {
     const result = await fetchHostedWebControlPlaneJson({
       body: {},
       boundUserId: fence.userId,
-      description: "Hosted image generation access",
+      description: input.mediaKind === "music"
+        ? "Hosted music generation access"
+        : "Hosted image generation access",
       fetchImpl: fetch,
       route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.imageGenerationAccess,
       timeoutMs,
@@ -3014,19 +3020,83 @@ async function checkHostedImageGenerationAccess(input: {
     if (result && typeof result === "object" && "allowed" in result && "reason" in result) {
       if (result.allowed === true && result.reason === "allowed") return null;
       if (result.allowed === false && result.reason === "subscription_required") {
-        return Response.json({ error: {
-          code: "MURPH_IMAGE_SUBSCRIPTION_REQUIRED",
-          message: "Image generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the image again.",
-        } }, { status: 403 });
+        return input.mediaKind === "music"
+          ? Response.json({ detail: {
+              code: "MURPH_MUSIC_SUBSCRIPTION_REQUIRED",
+              message: "Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again.",
+              status: "subscription_required",
+            } }, { status: 403 })
+          : Response.json({ error: {
+              code: "MURPH_IMAGE_SUBSCRIPTION_REQUIRED",
+              message: "Image generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the image again.",
+            } }, { status: 403 });
+      }
+      if (
+        input.mediaKind === "music"
+        && result.allowed === false
+        && result.reason === "usage_unavailable"
+      ) {
+        return platformAiUsageDenied();
       }
     }
   } catch {
-    // An unavailable or old Web deployment cannot grant paid image access.
+    // An unavailable or old Web deployment cannot grant paid media access.
   }
-  return Response.json({ error: {
-    code: "MURPH_IMAGE_ACCESS_UNAVAILABLE",
-    message: "Image generation access could not be confirmed. Try again later.",
-  } }, { status: 503 });
+  return input.mediaKind === "music"
+    ? Response.json({ detail: {
+        code: "MURPH_MUSIC_ACCESS_UNAVAILABLE",
+        message: "Song generation access could not be confirmed. Try again later.",
+        status: "access_unavailable",
+      } }, { status: 503 })
+    : Response.json({ error: {
+        code: "MURPH_IMAGE_ACCESS_UNAVAILABLE",
+        message: "Image generation access could not be confirmed. Try again later.",
+      } }, { status: 503 });
+}
+
+async function checkHostedImageGenerationAccess(input: {
+  authorization: HostedProviderEgressAuthorization;
+  env: RunnerOutboundEnvironmentSource;
+  maxTimeoutMs?: number;
+}): Promise<Response | null> {
+  return checkHostedPaidMediaAccess({ ...input, mediaKind: "image" });
+}
+
+async function checkHostedElevenLabsMusicAccess(input: {
+  authorization: HostedProviderEgressAuthorization;
+  env: RunnerOutboundEnvironmentSource;
+  providerRequest: NonNullable<ReturnType<typeof parseHostedElevenLabsRequestBody>>;
+}): Promise<Response | null> {
+  if (input.authorization.recapMediaScoped) {
+    if (
+      input.providerRequest.kind !== "music"
+      || !(
+        input.providerRequest.durationMs === 20_000
+        || (
+          input.providerRequest.durationMs >= 25_000
+          && input.providerRequest.durationMs <= 65_000
+          && input.providerRequest.durationMs % 5000 === 0
+        )
+      )
+    ) {
+      return new Response("Recap music uses a twenty-second song or a score.", { status: 400 });
+    }
+    const consumed = await consumeRecapMediaRequest(input.env, input.authorization);
+    if (consumed instanceof Response) return consumed;
+    input.authorization.platformAiUsageAllowed = true;
+    return null;
+  }
+  if (
+    input.providerRequest.kind === "music"
+    && input.authorization.platformAiUsageAllowed !== false
+  ) {
+    return checkHostedPaidMediaAccess({
+      authorization: input.authorization,
+      env: input.env,
+      mediaKind: "music",
+    });
+  }
+  return null;
 }
 
 /** One native in-memory counter; failed forwarded requests remain spent. */

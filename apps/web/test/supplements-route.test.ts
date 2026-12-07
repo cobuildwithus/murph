@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getSupplementById: vi.fn(),
+  getSupplementByIds: vi.fn(),
   getSupplementByUpc: vi.fn(),
   searchSupplements: vi.fn(),
 }));
@@ -11,6 +12,7 @@ vi.mock("@/src/lib/supplements", async (importOriginal) => {
   return {
     ...actual,
     getSupplementById: mocks.getSupplementById,
+    getSupplementByIds: mocks.getSupplementByIds,
     getSupplementByUpc: mocks.getSupplementByUpc,
     searchSupplements: mocks.searchSupplements,
   };
@@ -475,10 +477,7 @@ describe("supplements API route", () => {
       offMarket: false,
       label: {},
     };
-    mocks.getSupplementById.mockImplementation(
-      async (input: { id: string }) =>
-        input.id === "dsld:123" ? exactItem : null,
-    );
+    mocks.getSupplementByIds.mockResolvedValue(new Map([[exactItem.id, exactItem]]));
     mocks.getSupplementByUpc.mockImplementation(
       async (input: { upc: string }) =>
         input.upc === "123456789012" ? upcItem : null,
@@ -504,22 +503,15 @@ describe("supplements API route", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(mocks.getSupplementById).toHaveBeenCalledWith({
-      id: "dsld:123",
-      includeOffMarket: false,
+    expect(mocks.getSupplementByIds).toHaveBeenCalledExactlyOnceWith({
+      ids: ["dsld:123", "123456789012", "000000000000"], includeOffMarket: false,
     });
-    expect(mocks.getSupplementById).toHaveBeenCalledWith({
-      id: "123456789012",
-      includeOffMarket: false,
-    });
+
     expect(mocks.getSupplementByUpc).toHaveBeenCalledWith({
       upc: "123456789012",
       includeOffMarket: false,
     });
-    expect(mocks.getSupplementById).toHaveBeenCalledWith({
-      id: "000000000000",
-      includeOffMarket: false,
-    });
+
     expect(mocks.getSupplementByUpc).toHaveBeenCalledWith({
       upc: "000000000000",
       includeOffMarket: false,

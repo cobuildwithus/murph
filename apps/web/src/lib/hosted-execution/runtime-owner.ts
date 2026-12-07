@@ -238,9 +238,12 @@ export async function requireHostedRuntimeCallback(
   userId: string,
   identity: HostedRuntimeIdentity | null,
 ): Promise<void> {
-  if (identity && identity.userId !== userId) throw staleRuntimeError();
-  const owner = await readRuntimeEffectOwner(prisma, userId);
-  if (!identity || !owner
+  if (!identity || identity.userId !== userId) throw staleRuntimeError();
+  const [owner] = await prisma.$queryRaw<Pick<HostedRuntimeOwner, "attemptId" | "generation">[]>`
+    SELECT owner.attempt_id AS "attemptId", owner.generation
+    ${runtimeEffectOwnerFrom(userId)}
+  `;
+  if (!owner
     || owner.attemptId !== identity.attemptId
     || owner.generation.toString() !== identity.generation) throw staleRuntimeError();
 }
@@ -385,12 +388,17 @@ async function readRuntimeAdmissionTx(
 
 /** External effects cannot hold a database lock through provider I/O. Read their
  * authority in one statement snapshot; canonical publications still lock it. */
-async function readRuntimeEffectOwner(prisma: PrismaClient, userId: string) {
-  const rows = await prisma.$queryRaw<HostedRuntimeOwner[]>`
-    SELECT ${runtimeOwnerColumns}
+function runtimeEffectOwnerFrom(userId: string) {
+  return Prisma.sql`
     FROM hosted_runtime_owner AS owner
     JOIN hosted_member AS member ON member.id = owner.user_id
     WHERE owner.user_id = ${userId} AND owner.phase IN ('starting', 'active')
+  `;
+}
+
+async function readRuntimeEffectOwner(prisma: PrismaClient, userId: string) {
+  const rows = await prisma.$queryRaw<HostedRuntimeOwner[]>`
+    SELECT ${runtimeOwnerColumns} ${runtimeEffectOwnerFrom(userId)}
   `;
   return rows[0] ?? null;
 }

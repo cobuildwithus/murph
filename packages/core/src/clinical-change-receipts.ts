@@ -321,3 +321,29 @@ export async function readClinicalReviewChanges(vaultRoot: string, runRef: strin
     return { items, more: false };
   });
 }
+
+/**
+ * Every raw path a stored receipt names: Apple overlap witnesses and retrieval
+ * binding parents (with their manifests). Raw retirement keeps these files. An
+ * unreadable or unsupported shard throws, so callers fail closed.
+ */
+export function listClinicalReceiptRawReferences(vaultRoot: string): Promise<Set<string>> {
+  return withCanonicalWriteLock(vaultRoot, async () => {
+    const paths = new Set<string>();
+    const directory = await resolveVaultPathOnDisk(vaultRoot, VAULT_LAYOUT.clinicalChangeReceiptDirectory);
+    let entries;
+    try { entries = await opendir(directory.absolutePath); }
+    catch (error) { if (isErrnoException(error) && error.code === "ENOENT") return paths; throw error; }
+    for await (const { name } of entries) {
+      if (!/^[a-f0-9]{64}\.jsonl$/u.test(name)) continue;
+      for await (const { receipt } of readRun(vaultRoot, name.slice(0, -6))) {
+        for (const { direct, apple } of receipt.witnesses ?? []) {
+          paths.add(direct.manifestPath).add(direct.rawRef).add(apple.manifestPath).add(apple.rawRef);
+        }
+        if (receipt.binding) paths.add(receipt.binding.manifestPath);
+        for (const parent of receipt.binding?.parents ?? []) paths.add(parent.rawRef);
+      }
+    }
+    return paths;
+  });
+}

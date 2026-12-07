@@ -24,6 +24,8 @@ import {
 } from "@/src/lib/hosted-routing/thread-route-store";
 
 export interface PreparedHostedMemberDirectRoute {
+  /** On a Linq route, the member's contact lookup key that keys their texted conversation. */
+  contactLookupKey: string | null;
   directRoute: HostedExecutionDirectRoute;
   memberId: string;
   routingRecord: HostedMemberRoutingRecord | null;
@@ -45,6 +47,9 @@ export async function prepareCurrentHostedMemberDirectRoute(input: {
       prisma: input.prisma,
     });
     return {
+      contactLookupKey: messagingRoute.channel === "linq"
+        ? routing?.linqParticipantContact?.lookupKey ?? null
+        : null,
       directRoute: messagingRoute,
       memberId: input.memberId,
       routingRecord,
@@ -65,6 +70,7 @@ export async function prepareCurrentHostedMemberDirectRoute(input: {
     prisma: input.prisma,
   });
   return {
+    contactLookupKey: null,
     directRoute: emailRoute,
     memberId: input.memberId,
     routingRecord,
@@ -73,9 +79,9 @@ export async function prepareCurrentHostedMemberDirectRoute(input: {
 }
 
 export async function assertPreparedHostedMemberDirectRouteTx(input: {
-  message: string;
   prepared: PreparedHostedMemberDirectRoute;
   prisma: Parameters<typeof lockHostedMemberRoutingStateTx>[0]["prisma"];
+  routeRequired: { code: string; message: string };
 }): Promise<void> {
   if (input.prepared.directRoute.channel === "email") {
     await lockHostedMemberVerifiedEmailRecordTx({
@@ -112,12 +118,7 @@ export async function assertPreparedHostedMemberDirectRouteTx(input: {
     return;
   }
 
-  throw hostedOnboardingError({
-    code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
-    httpStatus: 409,
-    message: input.message,
-    retryable: false,
-  });
+  throw hostedOnboardingError({ ...input.routeRequired, httpStatus: 409, retryable: false });
 }
 
 export async function readCurrentHostedMemberDirectRoute(input: {

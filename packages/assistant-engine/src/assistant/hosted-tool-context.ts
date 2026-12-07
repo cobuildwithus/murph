@@ -495,6 +495,7 @@ export function createAssistantHostedToolContext(input: {
             })
             return request
           },
+          searchDirectory: (request, options) => clinicalRecordsConnectLinkTool.searchDirectory(request, options),
         }
       : null,
     familyPlanTool: executionContext?.familyPlanTool ?? null,

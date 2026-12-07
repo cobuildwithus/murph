@@ -2129,6 +2129,9 @@ describe("hostedRunnerIntercept", () => {
     vi.setSystemTime(new Date(PROVIDER_REQUEST_STARTED_AT));
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: true, reason: "allowed" });
+      }
       if (url.startsWith("https://api.elevenlabs.io/")) {
         return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
           headers: {
@@ -2170,7 +2173,15 @@ describe("hostedRunnerIntercept", () => {
     expect(await forwardedRequest.clone().json()).toEqual(body);
 
     await Promise.all(waitUntilPromises);
-    const usageCall = findFetchCall(fetchMock, "web.example.test");
+    const accessCall = fetchMock.mock.calls.find((call) =>
+      readFetchTargetUrl(call[0]).includes("/api/internal/hosted-execution/image-generation/access")
+    );
+    expect(Boolean(accessCall)).toBe(!score);
+    const usageCall = fetchMock.mock.calls.find((call) => {
+      const target = new URL(readFetchTargetUrl(call[0]));
+      return target.hostname === "web.example.test"
+        && !target.pathname.includes("/image-generation/access");
+    });
     expect(usageCall).toBeDefined();
     const usageBody = JSON.parse(String(usageCall?.[1]?.body)) as {
       usage: Record<string, unknown>;
@@ -2193,6 +2204,115 @@ describe("hostedRunnerIntercept", () => {
       usageExtractionVersion: "elevenlabs-music-v1",
     });
     expect(usageBody.usage.turnId).toMatch(/^turn_elevenlabs_music_[0-9a-f]{32}$/u);
+  });
+
+  it("denies non-recap ElevenLabs music for Starter accounts without calling ElevenLabs", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "subscription_required" });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_SUBSCRIPTION_REQUIRED",
+        status: "subscription_required",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("maps authoritative usage_unavailable to non-retryable 402 for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "usage_unavailable" }, { status: 200 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(402);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_PLATFORM_AI_USAGE_DENIED",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("fails closed with 503 when paid-media access confirmation fails for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return new Response("upstream error", { status: 500 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_ACCESS_UNAVAILABLE",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
   });
 
   it("rejects ElevenLabs music egress with the wrong output_format or model", async () => {
@@ -6342,6 +6462,64 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     expect(revokeActiveRuntimePlatformAiUsage).not.toHaveBeenCalled();
   });
 
+  it("completes sequential audio transcriptions without hitting pending usage settlement when waitUntil is absent", async () => {
+    let releaseFirstUsageRecord!: () => void;
+    let usageRecordCalls = 0;
+    const firstUsageRecordStarted = new Promise<void>((resolveStarted) => {
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        usageRecordCalls += 1;
+        if (usageRecordCalls === 1) {
+          resolveStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirstUsageRecord = resolve;
+          });
+        }
+        return Response.json({
+          platformAiUsageAllowedAfter: true,
+          recorded: true,
+          usageId: `usage_${usageRecordCalls}`,
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+    });
+    const aiRun = vi.fn()
+      .mockResolvedValueOnce({ text: "first attachment", transcription_info: { duration: 1.2, language: "en" } })
+      .mockResolvedValueOnce({ text: "second attachment", transcription_info: { duration: 2.4, language: "en" } });
+    const env = createTranscribeInterceptEnv({
+      AI: { run: aiRun },
+      trackUsageSettlement: true,
+    });
+    const productionCtx = { className: "RunnerContainer", containerId: "opaque-container-id" };
+
+    let firstSettled = false;
+    const firstPromise = hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-1", method: "POST" }),
+      env,
+      productionCtx,
+    ).then((response) => {
+      firstSettled = true;
+      return response;
+    });
+
+    await firstUsageRecordStarted;
+    await Promise.resolve();
+    expect(firstSettled).toBe(false);
+
+    releaseFirstUsageRecord();
+    const firstResponse = await firstPromise;
+    expect(firstResponse.status).toBe(200);
+    await expect(firstResponse.json()).resolves.toMatchObject({ text: "first attachment" });
+
+    const secondResponse = await hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-2", method: "POST" }),
+      env,
+      productionCtx,
+    );
+    expect(secondResponse.status).toBe(200);
+    await expect(secondResponse.json()).resolves.toMatchObject({ text: "second attachment" });
+    expect(aiRun).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     {
       label: "an explicit denial",
@@ -6583,6 +6761,9 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         message: "Hosted runner provider egress completed.",
       }),
     );
+    // Each usage write runs in the background, so let this one finish before
+    // the next request: otherwise the two writes can reach fetch in either order.
+    await Promise.all(waitUntilPromises);
 
     const malformedSegments = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
@@ -6790,6 +6971,7 @@ function createInterceptEnv(input: {
   }) => Promise<boolean>;
   providerContext?: (input: { userId: string }) => Promise<TestProviderContext>;
   settlementPending?: boolean;
+  trackUsageSettlement?: boolean;
   retiring?: boolean;
   XAI_API_KEY?: string;
 }): RunnerOutboundEnvironmentSource {
@@ -6814,11 +6996,20 @@ function createInterceptEnv(input: {
     OPENAI_API_KEY: input.OPENAI_API_KEY,
     OPENAI_AUTHORIZATION_ALERT_MONITOR:
       input.OPENAI_AUTHORIZATION_ALERT_MONITOR,
-    RUNNER_CONTAINER: {
+    RUNNER_CONTAINER: (() => {
+      let activeUsageSettlements = 0;
+      const beginRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements += 1;
+        return true;
+      };
+      const finishRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements = Math.max(0, activeUsageSettlements - 1);
+      };
+      return {
       get: () => ({
         consumeRecapMediaRequest: input.consumeRecapMediaRequest,
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
         readProviderAuthority: async () => {
           const state = interceptControl.get(env)!;
           const userId = "member_123";
@@ -6831,7 +7022,7 @@ function createInterceptEnv(input: {
             platformAiUsageAllowed: !state.revoked && (!("platformAiUsageAllowed" in validation) || validation.platformAiUsageAllowed !== false) };
           state.owner = owner;
           return { ...owner, attemptId: validation.attemptId, workspaceVersion: validation.workspaceVersion,
-            recapMediaScoped: input.recapMediaScoped, settlementPending: input.settlementPending ?? false, retiring: input.retiring ?? false };
+            recapMediaScoped: input.recapMediaScoped, settlementPending: (input.settlementPending ?? false) || activeUsageSettlements > 0, retiring: input.retiring ?? false };
         },
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
@@ -6845,15 +7036,16 @@ function createInterceptEnv(input: {
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
           ?? (async () => ({ active: false, reason: "no_active_runtime" })),
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
-        runtimeUsageSettlementAllowsProviders: async () => true,
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
+        runtimeUsageSettlementAllowsProviders: async () => activeUsageSettlements === 0,
         smokeHealth: async () => {
           throw new Error("Runner container smoke should not run in provider egress tests.");
         },
       }),
       idFromString: (id: string) => id,
-    },
+    };
+    })(),
     ...(input.readDeploySmokeLiveModelTurnFence
       ? {
           RUNNER_CONTAINER_SMOKE: {

@@ -25,6 +25,7 @@ export async function buildHostedDeviceSyncSettingsResponse(input: {
   // Only for finding what a member may disconnect: reducing authority stays
   // possible without product access. Every read of sources keeps the check.
   toDisconnect?: true;
+  catalog?: true;
 }): Promise<HostedDeviceSyncSettingsResponse> {
   if (!input.toDisconnect) {
     await assertActiveHostedMemberAccessAllowed({
@@ -43,6 +44,7 @@ export async function buildHostedDeviceSyncSettingsResponse(input: {
       provider: target.provider,
       sourceProviderSlug: target.sourceProviderSlug ?? null,
     })),
+    ...(input.catalog && { catalog: true }),
     memberId: input.member.id,
     publicBaseUrl:
       input.publicBaseUrl ?? resolveConfiguredHostedDeviceSyncPublicBaseUrl(env),

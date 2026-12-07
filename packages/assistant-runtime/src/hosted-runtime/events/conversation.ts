@@ -1,11 +1,19 @@
-import type { HostedExecutionConversationMessageWake } from "@murphai/hosted-execution";
+import { createHash } from "node:crypto";
+
+import type {
+  HostedCompanionFile,
+  HostedExecutionConversationMessageWake,
+} from "@murphai/hosted-execution";
 import {
   buildHostedExecutionSafeErrorDiagnostics,
+  companionFileName,
   deriveHostedExecutionErrorCode,
   isHostedEmailConversationMessageWake,
   isHostedLinqConversationMessageWake,
   isHostedTelegramConversationMessageWake,
+  readHostedExecutionDirectRouteTarget,
   readHostedLinqConversationMessageAccountLookupKey,
+  sniffCompanionFileType,
 } from "@murphai/hosted-execution";
 import {
   resolveHostedEmailSelfAddresses,
@@ -14,6 +22,7 @@ import {
   parseHostedEmailThreadTarget,
 } from "@murphai/runtime-state";
 import {
+  normalizeHostedCompanionConversationCapture,
   normalizeHostedVoiceConversationCapture,
   normalizeHostedEmailConversationCapture,
   normalizeHostedLinqConversationCapture,
@@ -613,6 +622,19 @@ async function normalizeHostedConversationMessageWake(input: {
       occurredAt: input.wake.occurredAt,
     });
   }
+  if (input.wake.message.channel === "companion") {
+    const { directRoute, file, text } = input.wake.message;
+    return normalizeHostedCompanionConversationCapture({
+      data: await readHostedCompanionFile(file, input.runtime.platform.effectsPort),
+      eventId: input.wake.eventId,
+      fileName: companionFileName(file.contentType),
+      mime: file.contentType,
+      occurredAt: input.wake.occurredAt,
+      source: directRoute.channel,
+      text,
+      threadId: readHostedExecutionDirectRouteTarget(directRoute),
+    });
+  }
   if (isHostedLinqConversationMessageWake(input.wake)) {
     return normalizeHostedLinqConversationCapture({
       accountId: readHostedLinqConversationMessageAccountLookupKey(input.wake.message),
@@ -684,6 +706,20 @@ async function normalizeHostedConversationMessageWake(input: {
   }
 
   throw new TypeError("Unsupported hosted conversation message wake kind.");
+}
+
+/** The staged upload, or null when it is gone or does not match what Web accepted. */
+async function readHostedCompanionFile(
+  file: HostedCompanionFile,
+  effectsPort: NormalizedHostedAssistantRuntimeConfig["platform"]["effectsPort"],
+): Promise<Uint8Array | null> {
+  const bytes = await effectsPort.readMealPhoto?.(file.stagingKey) ?? null;
+  return bytes
+    && bytes.byteLength === file.byteLength
+    && createHash("sha256").update(bytes).digest("hex") === file.sha256
+    && sniffCompanionFileType(bytes) === file.contentType
+    ? bytes
+    : null;
 }
 
 function shouldSkipHostedEmailRawInboxProjection(

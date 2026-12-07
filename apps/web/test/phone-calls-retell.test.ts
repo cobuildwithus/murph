@@ -8,7 +8,7 @@ import type {
 import {
   hostedPhoneCallBriefSchema,
 } from "@murphai/hosted-execution/phone-calls";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   encodeHostedPhoneCallBriefFixture,
@@ -72,6 +72,10 @@ const VALID_BRIEF: HostedPhoneCallBrief = {
 };
 
 describe("Retell phone-call runtime", () => {
+  beforeEach(() => {
+    vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://app.example.test");
+  });
+
   afterEach(() => {
     vi.unstubAllEnvs();
   });
@@ -112,7 +116,7 @@ describe("Retell phone-call runtime", () => {
     });
   });
 
-  it("creates calls with the current Retell override shape and server-owned transfer number", async () => {
+  it("sends Murph's webhook events and app-origin callbacks on every call, with a server-owned transfer number", async () => {
     vi.stubEnv("RETELL_API_KEY", "retell-api-key");
     vi.stubEnv("RETELL_FROM_NUMBER", "+12125559999");
     vi.stubEnv("RETELL_AGENT_ID", "agent_123");
@@ -154,6 +158,10 @@ describe("Retell phone-call runtime", () => {
     const body = JSON.parse(String(fetchCalls[0]!.init?.body));
     expect(body).toEqual({
       agent_override: {
+        agent: {
+          webhook_events: ["call_analyzed", "call_ended", "transfer_ended"],
+          webhook_url: "https://app.example.test/api/retell/webhook",
+        },
         retell_llm: {
           start_speaker: "agent",
           begin_message: "Hey",
@@ -168,6 +176,7 @@ describe("Retell phone-call runtime", () => {
       retell_llm_dynamic_variables: {
         call_audience: "third_party",
         call_brief: JSON.stringify(VALID_BRIEF),
+        murph_public_base_url: "https://app.example.test",
         murph_timezone: "America/New_York",
         transfer_number: "+12125550000",
       },
@@ -175,7 +184,7 @@ describe("Retell phone-call runtime", () => {
     });
   });
 
-  it("passes a configured Retell webhook public base as a per-call agent override", async () => {
+  it("prefers a configured Retell tunnel origin over the app origin for per-call callbacks", async () => {
     vi.stubEnv("RETELL_API_KEY", "retell-api-key");
     vi.stubEnv("RETELL_FROM_NUMBER", "+12125559999");
     vi.stubEnv("RETELL_AGENT_ID", "agent_123");
@@ -211,7 +220,7 @@ describe("Retell phone-call runtime", () => {
     expect(body).toEqual({
       agent_override: {
         agent: {
-          webhook_events: ["call_ended", "call_analyzed", "transfer_ended"],
+          webhook_events: ["call_analyzed", "call_ended", "transfer_ended"],
           webhook_url: "https://local-tunnel.example.test/api/retell/webhook",
         },
         retell_llm: {
@@ -387,6 +396,29 @@ describe("Retell phone-call runtime", () => {
       transferNumber: null,
     })).rejects.toThrow("RETELL_WEBHOOK_PUBLIC_BASE_URL must be a valid HTTPS origin.");
 
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("fails before creating a call when neither a tunnel nor the app has a public HTTPS origin", async () => {
+    vi.stubEnv("RETELL_API_KEY", "retell-api-key");
+    vi.stubEnv("RETELL_FROM_NUMBER", "+12125559999");
+    vi.stubEnv("RETELL_AGENT_ID", "agent_123");
+    vi.stubEnv("RETELL_AGENT_DATA_STORAGE_SETTING", "basic_attributes_only");
+    vi.stubEnv("RETELL_WEBHOOK_PUBLIC_BASE_URL", undefined);
+    vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "http://127.0.0.1:3000");
+    const fetchImpl = vi.fn<typeof fetch>();
+
+    const error = await createRetellPhoneCallRuntime({ fetchImpl }).start({
+      callAudience: "third_party",
+      brief: VALID_BRIEF,
+      id: "hpc_123",
+      memberId: "member_123",
+      transferNumber: null,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(TypeError);
+    expect(String(error)).toContain("Retell phone calls need a public HTTPS origin");
+    expect(hasPhoneCallRuntimeNoActiveEffect(error)).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 

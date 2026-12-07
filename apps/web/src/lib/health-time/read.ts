@@ -12,10 +12,12 @@ import { day, dbDate } from "../health-you/commitments/sealed";
 import { currentTimePublication, readTimePublication } from "../health-you/read";
 import { getPrisma } from "../prisma";
 import { balanceView, cardQuote, openQuoteBook, ownerQuotes, quoteCleared } from "./owner-view";
-import { isStrength, type OpenedRow } from "./earning-week";
+import { isStrength, storedPin, type OpenedRow } from "./earning-week";
 import { explicitRunPlan, resolvedGamePlan, type GameTaskSchedule } from "./game-facts";
 import { cleanTimeTask } from "./task-input";
 import { lookupTimeTask } from "./task-resolver";
+import { runEstimatePoints } from "./run-estimate";
+import { workoutCalendar } from "./workout-source";
 import { earningDay } from "./day";
 import { openTimeReceipts, weekStartSchema } from "./receipt";
 
@@ -71,13 +73,52 @@ export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal:
     const published = await currentPublication(memberId, signal, clock);
     if (!published?.eligible || published.asOf !== toLocalDayKey(clock, published.timeZone)) return null;
     const day = published.asOf;
-    const rows = await weekRows(memberId, mondayOf(day));
+    const rows = await weekRows(memberId, mondayOf(day), false);
     const current = openQuoteBook(await openTimeReceipts(memberId, rows, signal));
     if (!current || !quoteCleared(current.pin, published, day)) return null;
     const plan = await typedGamePlan(text, memberId, current.catalogVersion, signal, checkAuthority, game);
     if (!plan || (!game && isStrength(plan.kind) && !current.book.hasFixedSchedule("lift"))) return null;
     const amount = cardQuote({ ...plan, day }, current, published, clock)?.amount;
     return amount != null && amount > 0 ? amount : null;
+  });
+}
+
+async function recordingEstimateDay(memberId: string, clock: Date, zone: string, pins: OpenedRow[]) {
+  const zones = new Map<string, string>(), legacyWeeks = new Set<string>();
+  for (const row of pins) {
+    const pin = storedPin([row])?.pin;
+    if (pin?.zone) zones.set(pin.week, pin.zone);
+    if (pin?.version === "time-3") legacyWeeks.add(pin.week);
+  }
+  const timedDay = workoutCalendar(zone, zones)(clock.getTime());
+  if (!legacyWeeks.size) return timedDay;
+  // Legacy receipts use the recorder's stored profile-zone date.
+  const profile = await getPrisma().gameProfile.findUnique({ where: { memberId }, select: { timeZone: true } });
+  if (!profile) return null;
+  const savedDay = toLocalDayKey(clock, profile.timeZone);
+  if (legacyWeeks.has(mondayOf(savedDay))) return savedDay;
+  return legacyWeeks.has(mondayOf(timedDay)) ? null : timedDay;
+}
+
+export function readRunEstimate(auth: HostedNativeMemberAuth, signal: AbortSignal) {
+  return withTimeAuthority(auth, async () => {
+    const memberId = auth.member.id, clock = new Date();
+    const published = await currentPublication(memberId, signal, clock);
+    if (!published?.eligible || published.asOf !== toLocalDayKey(clock, published.timeZone)) return null;
+    const today = published.asOf;
+    const firstWeek = mondayOf(addDaysToIsoDate(today, -2)), lastWeek = mondayOf(addDaysToIsoDate(today, 2));
+    const rows = await weekRows(memberId, firstWeek, true, lastWeek);
+    const pins = await openTimeReceipts(memberId, rows.filter(row => row.kind === "week_pin"), signal);
+    if (!pins.length) return null;
+    const runDay = await recordingEstimateDay(memberId, clock, published.timeZone, pins);
+    if (!runDay) return null;
+    const week = mondayOf(runDay);
+    const pin = pins.find(row => row.weekStart === week);
+    if (!pin) return null;
+    const facts = rows.filter(row => row.kind !== "week_pin" && mondayOf(day(row.day)) === week);
+    const current = openQuoteBook([pin, ...await openTimeReceipts(memberId, facts, signal)]);
+    if (!current || !quoteCleared(current.pin, published, runDay)) return null;
+    return runEstimatePoints(current, runDay, clock.getTime(), published.zones.includes(runDay));
   });
 }
 
@@ -93,12 +134,16 @@ function quoteWeeks(today: string, range: TimeRange, published: Awaited<ReturnTy
 }
 
 async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
-  const rows = await getPrisma().healthTimeEntry.findMany({
-    where: { memberId, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
+  const entries = getPrisma().healthTimeEntry;
+  const dayRange = { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) };
+  const rows = await entries.findMany({
+    where: { memberId, kind: { not: "workout_alias" }, day: dayRange },
     orderBy: { sequence: "desc" },
   });
   const balance = balanceView(), clock = new Date();
-  if (!rows.length) return { ...balance.finish(), cards: [], ideas: {} };
+  if (!rows.length && !await entries.findFirst({ where: { memberId, day: dayRange, kind: "workout_alias" }, select: { sequence: true } })) {
+    return { ...balance.finish(), cards: [], ideas: {} };
+  }
   const published = await currentPublication(memberId, signal, clock);
   const today = range.today ?? (published ? toLocalDayKey(clock, published.timeZone) : await memberTimeDay(memberId, signal));
   const monday = mondayOf(today), weeks = quoteWeeks(today,range,published);
@@ -115,9 +160,9 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   return { ...balance.finish(), ...quotes };
 }
 
-function weekRows(memberId: string, weekStart: string) {
+function weekRows(memberId: string, weekStart: string, includeAliases = true, lastWeek = weekStart) {
   return getPrisma().healthTimeEntry.findMany({
-    where: { memberId, day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(weekStart, 6)) } },
+    where: { memberId, ...(!includeAliases && { kind: { not: "workout_alias" } }), day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(lastWeek, 6)) } },
     orderBy: { sequence: "asc" },
   });
 }

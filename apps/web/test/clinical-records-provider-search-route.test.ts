@@ -67,8 +67,9 @@ describe("Clinical Records provider search route", () => {
     expect(mocks.assertHostedOnboardingMutationOrigin).not.toHaveBeenCalled();
     expect(mocks.searchClinicalProviderDirectory).toHaveBeenCalledExactlyOnceWith({ query, includeDistance: true }, "member_clinical_1",
       ["epic-fhir", "cerner-fhir", "athena-fhir"]);
+    // The URL's query is never read: a body without one is an empty search.
     const urlOnly = new Request(request.url, { method: "POST", body: "{}" });
-    expect((await POST(urlOnly)).status).toBe(400);
+    expect(await (await POST(urlOnly)).json()).toEqual({ doctors: [], providers: [] });
     expect(mocks.searchClinicalProviderDirectory).toHaveBeenCalledOnce();
     expect(JSON.stringify([...warning.mock.calls, ...error.mock.calls])).not.toContain(query);
   });

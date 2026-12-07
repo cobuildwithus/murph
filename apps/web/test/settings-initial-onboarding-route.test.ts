@@ -7,9 +7,16 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   requireActiveHostedAppSessionFromRequest: vi.fn(),
   signalHostedMailboxAppendRuntime: vi.fn(),
+  after: vi.fn(),
+  prepareAppend: vi.fn(),
   transaction: vi.fn(),
 }));
 
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
+vi.mock("@/src/lib/hosted-mailbox/store", () => ({
+  runWithPreparedHostedMailboxItemAppendCrypto: mocks.prepareAppend,
+  appendHostedMailboxEnvelopeWithPreparedCryptoTx: vi.fn(),
+}));
 vi.mock("@/src/lib/hosted-onboarding/app-session", () => ({
   requireActiveHostedAppSessionFromRequest:
     mocks.requireActiveHostedAppSessionFromRequest,
@@ -49,6 +56,7 @@ describe("website initial onboarding completion route", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prepareAppend.mockImplementation(({ append }) => append({}));
     mocks.requireActiveHostedAppSessionFromRequest.mockResolvedValue({
       member: { id: "member_123" },
     });
@@ -121,9 +129,27 @@ describe("website initial onboarding completion route", () => {
         body: JSON.stringify({ action: "save", preferences }) },
     ));
     expect(response.status).toBe(200);
+    expect(mocks.prepareAppend).toHaveBeenCalledOnce();
+    expect(mocks.prepareAppend.mock.invocationCallOrder[0]).toBeLessThan(mocks.transaction.mock.invocationCallOrder[0]);
     expect(mocks.completeHostedInitialOnboardingTx).toHaveBeenCalledWith(
       expect.objectContaining({ request: { action: "save", preferences } }),
     );
+  });
+
+  it.each([true, false])("allows only a key-free replay if mailbox preparation fails (%s)", async completed => {
+    const unavailable = new Error("Synthetic preparation failure.");
+    mocks.prepareAppend.mockRejectedValueOnce(unavailable);
+    mocks.completeHostedInitialOnboardingTx.mockImplementationOnce(async input => {
+      if (!completed) await input.appendWake({});
+      return { completedNow: false, status: "completed", preferences: {}, dispatch: null };
+    });
+    const response = await route.POST(new Request("https://app.example.test/api/settings/initial-onboarding", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "save", preferences: { persona: "classic", tone: "casual", voice: "warm" } }),
+    }));
+    expect(response.status).toBe(completed ? 200 : 500);
+    expect(mocks.transaction).toHaveBeenCalledOnce();
+    expect(mocks.after).not.toHaveBeenCalled();
   });
 
 });

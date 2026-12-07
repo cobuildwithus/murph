@@ -5636,6 +5636,36 @@ describe("expireHostedUsageCreditCheckout", () => {
     expect(mocks.stripeCheckoutExpire).toHaveBeenCalledOnce();
   });
 
+  it("reports a delayed payment failure that released the purchase while the cancel read Stripe", async () => {
+    const fake = createFakePrisma();
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
+      buildStripeSession(request)
+    );
+    const checkout = await createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: NOW,
+      offerCode: "usage_10_usd",
+    });
+    const purchase = onlyPurchase(fake.purchases);
+    purchase.status = "payment_pending";
+    const failedAt = new Date(NOW.getTime() + 30_000);
+    // The bank debit's failure webhook lands while the cancel is reading Stripe.
+    mocks.stripeCheckoutRetrieve.mockImplementationOnce(async () => {
+      Object.assign(purchase, { grantSlotReleasedAt: failedAt, status: "payment_failed", terminalAt: failedAt });
+      return { ...buildStripeSessionFromPurchase(purchase), payment_status: "unpaid", status: "complete", url: null };
+    });
+
+    await expect(expireHostedUsageCreditCheckout({
+      now: new Date(NOW.getTime() + 60_000),
+      payerMemberId: MEMBER_ID,
+      purchaseId: checkout.purchaseId,
+    })).resolves.toMatchObject({ status: "payment_failed" });
+    expect(mocks.stripeCheckoutExpire).not.toHaveBeenCalled();
+    expect(purchase).toMatchObject({ grantSlotReleasedAt: failedAt, status: "payment_failed" });
+  });
+
   it("cancels a payer-owned sessionless direct attempt and releases the purchase fence", async () => {
     const fake = createFakePrisma();
     mocks.getPrisma.mockReturnValue(fake.prisma);
@@ -6094,55 +6124,132 @@ describe("usage-credit account-deletion convergence", () => {
     })).resolves.toBeUndefined();
   });
 
-  it("detaches an exact terminal unbound automatic-refill failure without changing beneficiary credit", async () => {
+  it("frees a refill failure's slot before detaching its deleted payer", async () => {
     const fake = createFakePrisma();
     mocks.getPrisma.mockReturnValue(fake.prisma);
-    const purchase = {
-      beneficiaryMemberId: "member_group_runtime",
-      groupSponsorshipAuthorizationId: "hgsa_abcdefghijklmnop",
-      groupSponsorshipChargeOrdinal: 1,
-      id: "hucp_terminal_automatic_failure",
-      lastReconciledAt: NOW,
-      paidAt: null,
-      payerMemberId: MEMBER_ID,
-      reconciliationVersion: 2n,
-      remainingCreditUsdMicros: 3_500_000n,
+    const fixture = installAutomaticGroupRefillFixture(fake, {
       status: "payment_failed",
-      stripeChargeIdEncrypted: null,
-      stripeChargeLookupKey: null,
-      stripeCheckoutSessionIdEncrypted: null,
-      stripeCheckoutSessionLookupKey: null,
-      stripeCheckoutUrlEncrypted: null,
-      stripeCustomerIdEncrypted: "encrypted:customer",
-      stripePaymentIntentIdEncrypted: null,
-      stripePaymentIntentLookupKey: null,
-      stripePriceIdEncrypted: "encrypted:price",
-      terminalAt: NOW,
-      updatedAt: NOW,
-    };
-    fake.purchases.set(String(purchase.id), purchase);
-    fake.member.suspendedAt = NOW;
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      reconciliationVersion: 2n,
+      stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    fake.member.suspendedAt = failedAt;
+    // The refill froze its period end, weeks beyond Stripe's 24-hour Session
+    // lifetime, so Stripe rejects the replay and the list settles absence.
+    const deletedAt = new Date(failedAt.getTime() + 1_000);
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(Object.assign(
+      new Error("expires_at must be less than 24 hours from now"),
+      {
+        rawType: "invalid_request_error",
+        statusCode: 400,
+        type: "StripeInvalidRequestError",
+      },
+    ));
+    mocks.stripeCheckoutList.mockResolvedValueOnce({
+      data: [],
+      has_more: false,
+      object: "list",
+      url: "/v1/checkout/sessions",
+    });
 
     await expect(closeHostedUsageCreditPurchasesForAccountDeletion({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 1_000),
+      now: deletedAt,
     })).resolves.toBeUndefined();
-    expectNoStripeProviderIo();
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_group_payer" }),
+    );
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: deletedAt,
+      status: "payment_failed",
+      terminalAt: failedAt,
+    });
     await expect(assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 2_000),
+      now: new Date(deletedAt.getTime() + 1_000),
       prisma: fake.prisma as never,
     })).resolves.toBeUndefined();
 
-    expect(purchase).toMatchObject({
+    expect(fixture.refill).toMatchObject({
       beneficiaryMemberId: "member_group_runtime",
+      grantSlotReleasedAt: deletedAt,
       payerMemberId: null,
-      reconciliationVersion: 3n,
-      remainingCreditUsdMicros: 3_500_000n,
+      reconciliationVersion: 4n,
+      remainingCreditUsdMicros: 0n,
       status: "payment_failed",
       stripeCustomerIdEncrypted: null,
       stripePriceIdEncrypted: null,
     });
+  });
+
+  it("keeps a refill failure's slot when Stripe rejects the replay within a day of its frozen expiry", async () => {
+    const fake = createFakePrisma();
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    const deletedAt = new Date(failedAt.getTime() + 1_000);
+    Object.assign(fixture.refill, {
+      // Inside Stripe's 24-hour Session lifetime, a Session for these exact
+      // parameters could still be open, so a rejection proves nothing.
+      checkoutExpiresAt: new Date(deletedAt.getTime() + 12 * 60 * 60_000),
+      lastReconciledAt: failedAt,
+      reconciliationVersion: 2n,
+      stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    fake.member.suspendedAt = failedAt;
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(Object.assign(
+      new Error("expires_at must be less than 24 hours from now"),
+      {
+        rawType: "invalid_request_error",
+        statusCode: 400,
+        type: "StripeInvalidRequestError",
+      },
+    ));
+
+    await expect(closeHostedUsageCreditPurchasesForAccountDeletion({
+      memberIds: [MEMBER_ID],
+      now: deletedAt,
+    })).rejects.toMatchObject({ code: "HOSTED_USAGE_CREDIT_STRIPE_UNAVAILABLE" });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: null,
+      payerMemberId: MEMBER_ID,
+      status: "payment_failed",
+    });
+  });
+
+  it("refuses to detach a refill failure that still holds its slot", async () => {
+    const fake = createFakePrisma();
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      terminalAt: failedAt,
+    });
+
+    await expect(assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
+      memberIds: [MEMBER_ID],
+      now: new Date(failedAt.getTime() + 1_000),
+      prisma: fake.prisma as never,
+    })).rejects.toMatchObject({
+      code: "ACCOUNT_DELETION_USAGE_CREDIT_UNRESOLVED",
+    });
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: null,
+      payerMemberId: MEMBER_ID,
+    });
+    expectNoStripeProviderIo();
   });
 
   it("cancels an exact bound direct payment before deleting its payer", async () => {

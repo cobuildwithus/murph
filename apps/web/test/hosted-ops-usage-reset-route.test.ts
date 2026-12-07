@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   requireActiveHostedAppSessionFromRequest: vi.fn(),
   resetHostedOpsMemberUsage: vi.fn(),
   resetHostedOpsMemberUsageForResetAll: vi.fn(),
-  signalHostedRuntimeRecheckRuntime: vi.fn(),
+  signalHostedAllowanceRuntimeRecheck: vi.fn(),
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/app-session", () => ({
@@ -40,8 +40,8 @@ vi.mock("@/src/lib/hosted-ops/member-usage", async () => {
 });
 
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
-  signalHostedRuntimeRecheckRuntime:
-    mocks.signalHostedRuntimeRecheckRuntime,
+  signalHostedAllowanceRuntimeRecheck:
+    mocks.signalHostedAllowanceRuntimeRecheck,
 }));
 
 import {
@@ -101,7 +101,7 @@ describe("hosted ops usage reset route", () => {
         timestamp: NOW.toISOString(),
       }),
     );
-    mocks.signalHostedRuntimeRecheckRuntime.mockResolvedValue({
+    mocks.signalHostedAllowanceRuntimeRecheck.mockResolvedValue({
       signalAccepted: true,
       workflowId: "hosted-user-runtime:hbm_target",
     });
@@ -128,14 +128,14 @@ describe("hosted ops usage reset route", () => {
       memberId: TARGET_MEMBER_ID,
       periodStart: new Date(PERIOD_START),
     });
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       userId: TARGET_MEMBER_ID,
     });
     expect(
       mocks.resetHostedOpsMemberUsage.mock.invocationCallOrder[0],
     ).toBeLessThan(
-      Number(mocks.signalHostedRuntimeRecheckRuntime.mock.invocationCallOrder[0]),
+      Number(mocks.signalHostedAllowanceRuntimeRecheck.mock.invocationCallOrder[0]),
     );
     expect(consoleInfoSpy).toHaveBeenCalledWith(
       "Hosted ops usage reset completed.",
@@ -155,7 +155,7 @@ describe("hosted ops usage reset route", () => {
 
   test("reports a committed reset as retryable when the runtime recheck fails", async () => {
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    mocks.signalHostedRuntimeRecheckRuntime.mockRejectedValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockRejectedValueOnce(
       new Error("Temporal unavailable"),
     );
 
@@ -168,7 +168,7 @@ describe("hosted ops usage reset route", () => {
         runtimeRecheckStatus: "pending",
       });
       expect(mocks.resetHostedOpsMemberUsage).toHaveBeenCalledTimes(1);
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
       expect(consoleErrorSpy).toHaveBeenCalledWith(
         "Hosted ops runtime recheck failed.",
         {
@@ -185,13 +185,13 @@ describe("hosted ops usage reset route", () => {
   });
 
   test("bounds a stalled post-commit wake and exposes wake-only recovery", async () => {
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementationOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementationOnce(
       () => new Promise(() => {}),
     );
 
     const responsePromise = route.POST(makeRequest());
     await vi.waitFor(() => {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
     });
     await vi.advanceTimersByTimeAsync(HOSTED_POST_COMMIT_TIMEOUT_MS);
     const response = await responsePromise;
@@ -202,12 +202,12 @@ describe("hosted ops usage reset route", () => {
       runtimeRecheckStatus: "pending",
     });
     expect(mocks.resetHostedOpsMemberUsage).toHaveBeenCalledTimes(1);
-    const observedAbortSignal = mocks.signalHostedRuntimeRecheckRuntime
+    const observedAbortSignal = mocks.signalHostedAllowanceRuntimeRecheck
       .mock.calls[0]?.[0]?.abortSignal;
     expect(observedAbortSignal).toBeInstanceOf(AbortSignal);
     expect(observedAbortSignal.aborted).toBe(true);
 
-    mocks.signalHostedRuntimeRecheckRuntime.mockResolvedValueOnce({
+    mocks.signalHostedAllowanceRuntimeRecheck.mockResolvedValueOnce({
       signalAccepted: true,
       workflowId: "hosted-user-runtime:hbm_target",
     });
@@ -215,7 +215,7 @@ describe("hosted ops usage reset route", () => {
 
     assert.equal(retry.status, 200);
     expect(mocks.resetHostedOpsMemberUsage).toHaveBeenCalledTimes(1);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
   });
 
   test("retries only the runtime wake after a committed reset", async () => {
@@ -227,20 +227,20 @@ describe("hosted ops usage reset route", () => {
       runtimeRecheckStatus: "accepted",
     });
     expect(mocks.resetHostedOpsMemberUsage).not.toHaveBeenCalled();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       userId: TARGET_MEMBER_ID,
     });
   });
 
   test("bounds a stalled wake-only retry without replaying the reset", async () => {
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementationOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementationOnce(
       () => new Promise(() => {}),
     );
 
     const responsePromise = route.POST(makeRuntimeRecheckRequest());
     await vi.waitFor(() => {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
     });
     await vi.advanceTimersByTimeAsync(HOSTED_POST_COMMIT_TIMEOUT_MS);
     const response = await responsePromise;
@@ -251,7 +251,7 @@ describe("hosted ops usage reset route", () => {
       runtimeRecheckStatus: "pending",
     });
     expect(mocks.resetHostedOpsMemberUsage).not.toHaveBeenCalled();
-    const observedAbortSignal = mocks.signalHostedRuntimeRecheckRuntime
+    const observedAbortSignal = mocks.signalHostedAllowanceRuntimeRecheck
       .mock.calls[0]?.[0]?.abortSignal;
     expect(observedAbortSignal).toBeInstanceOf(AbortSignal);
     expect(observedAbortSignal.aborted).toBe(true);
@@ -314,7 +314,7 @@ describe("hosted ops usage reset route", () => {
         runtimeRecheckRequired: true,
         timestamp: NOW.toISOString(),
       });
-    mocks.signalHostedRuntimeRecheckRuntime
+    mocks.signalHostedAllowanceRuntimeRecheck
       .mockResolvedValueOnce({
         signalAccepted: true,
         workflowId: "hosted-user-runtime:hbm_reset_001",
@@ -340,7 +340,7 @@ describe("hosted ops usage reset route", () => {
       });
       const resetCallOrder = mocks.resetHostedOpsMemberUsageForResetAll
         .mock.invocationCallOrder;
-      const wakeCallOrder = mocks.signalHostedRuntimeRecheckRuntime
+      const wakeCallOrder = mocks.signalHostedAllowanceRuntimeRecheck
         .mock.invocationCallOrder;
       expect(resetCallOrder[0]).toBeLessThan(Number(wakeCallOrder[0]));
       expect(wakeCallOrder[0]).toBeLessThan(Number(resetCallOrder[1]));
@@ -408,14 +408,14 @@ describe("hosted ops usage reset route", () => {
         } as const;
       },
     );
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementationOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementationOnce(
       () => new Promise(() => {}),
     );
 
     try {
       const responsePromise = route.POST(makeResetAllRequest());
       await vi.waitFor(() => {
-        expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
+        expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
       });
       await vi.advanceTimersByTimeAsync(HOSTED_POST_COMMIT_TIMEOUT_MS);
       const response = await responsePromise;
@@ -437,8 +437,8 @@ describe("hosted ops usage reset route", () => {
       expect(mocks.resetHostedOpsMemberUsageForResetAll).toHaveBeenCalledTimes(10);
       expect(maximumActiveResetTransactions).toBe(1);
       expect(activeResetTransactions).toBe(0);
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
-      const observedAbortSignal = mocks.signalHostedRuntimeRecheckRuntime
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
+      const observedAbortSignal = mocks.signalHostedAllowanceRuntimeRecheck
         .mock.calls[0]?.[0]?.abortSignal;
       expect(observedAbortSignal).toBeInstanceOf(AbortSignal);
       expect(observedAbortSignal.aborted).toBe(true);
@@ -481,7 +481,7 @@ describe("hosted ops usage reset route", () => {
         } as const;
       },
     );
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementation(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementation(
       async ({ userId }: { userId: string }) => {
         events.push(`wake:start:${userId}`);
         activeRuntimeWakes += 1;
@@ -516,7 +516,7 @@ describe("hosted ops usage reset route", () => {
       lastAcknowledgedCursor: "hbm_reset_010",
     });
     expect(mocks.resetHostedOpsMemberUsageForResetAll).toHaveBeenCalledTimes(10);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(10);
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(10);
     expect(maximumActiveResetTransactions).toBe(1);
     expect(maximumActiveRuntimeWakes).toBe(1);
     expect(activeResetTransactions).toBe(0);
@@ -577,7 +577,7 @@ describe("hosted ops usage reset route", () => {
         memberId: "hbm_reset_002",
         operationId: RESET_ALL_OPERATION_ID,
       });
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
   });
 
   test("settles a reset-everyone member when runtime access is terminally inactive", async () => {
@@ -585,7 +585,7 @@ describe("hosted ops usage reset route", () => {
       hasMore: false,
       memberIds: ["hbm_reset_001"],
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockRejectedValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockRejectedValueOnce(
       makeInactiveRuntimeError(false),
     );
 
@@ -626,7 +626,7 @@ describe("hosted ops usage reset route", () => {
         },
       ],
     });
-    mocks.signalHostedRuntimeRecheckRuntime
+    mocks.signalHostedAllowanceRuntimeRecheck
       .mockResolvedValueOnce({
         signalAccepted: true,
         workflowId: "hosted-user-runtime:hbm_reset_001",
@@ -653,7 +653,7 @@ describe("hosted ops usage reset route", () => {
       expect(mocks.readHostedOpsMemberUsageResetAllBatch).not.toHaveBeenCalled();
       expect(mocks.resetHostedOpsMemberUsageForResetAll).not.toHaveBeenCalled();
       expect(mocks.resetHostedOpsMemberUsage).not.toHaveBeenCalled();
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
       expect(consoleInfoSpy).toHaveBeenCalledWith(
         "Hosted ops reset-everyone wake batch completed.",
         {
@@ -677,14 +677,14 @@ describe("hosted ops usage reset route", () => {
       hasMore: false,
       receipts,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementationOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementationOnce(
       () => new Promise(() => {}),
     );
 
     try {
       const responsePromise = route.POST(makeWakeRecoveryRequest());
       await vi.waitFor(() => {
-        expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
+        expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
       });
       await vi.advanceTimersByTimeAsync(HOSTED_POST_COMMIT_TIMEOUT_MS);
       const response = await responsePromise;
@@ -698,8 +698,8 @@ describe("hosted ops usage reset route", () => {
       });
       expect(mocks.resetHostedOpsMemberUsageForResetAll).not.toHaveBeenCalled();
       expect(mocks.resetHostedOpsMemberUsage).not.toHaveBeenCalled();
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(1);
-      const observedAbortSignal = mocks.signalHostedRuntimeRecheckRuntime
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(1);
+      const observedAbortSignal = mocks.signalHostedAllowanceRuntimeRecheck
         .mock.calls[0]?.[0]?.abortSignal;
       expect(observedAbortSignal).toBeInstanceOf(AbortSignal);
       expect(observedAbortSignal.aborted).toBe(true);
@@ -720,7 +720,7 @@ describe("hosted ops usage reset route", () => {
       hasMore: false,
       receipts,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockImplementation(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockImplementation(
       async ({ userId }: { userId: string }) => {
         activeRuntimeWakes += 1;
         maximumActiveRuntimeWakes = Math.max(
@@ -763,7 +763,7 @@ describe("hosted ops usage reset route", () => {
         timestamp: NOW.toISOString(),
       }],
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockRejectedValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockRejectedValueOnce(
       makeInactiveRuntimeError(false),
     );
 
@@ -788,7 +788,7 @@ describe("hosted ops usage reset route", () => {
         timestamp: NOW.toISOString(),
       }],
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockRejectedValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockRejectedValueOnce(
       makeInactiveRuntimeError(true),
     );
 
@@ -851,7 +851,7 @@ describe("hosted ops usage reset route", () => {
       .not.toHaveBeenCalledWith(expect.objectContaining({
         memberId: "hbm_reset_003",
       }));
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
   });
 
   test("continues a reset-everyone walk strictly after the acknowledged cursor", async () => {

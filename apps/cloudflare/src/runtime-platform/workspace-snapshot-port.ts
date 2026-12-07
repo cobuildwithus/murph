@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
@@ -359,12 +358,10 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
         const presignStartedAt = Date.now();
         // Declared at admission so the Worker can verify publication through R2's
         // ETag instead of reading the stored object back.
-        const encryptedMd5 = await readFileMd5Hex(request.sourceFilePath);
-        assertHostedWorkspaceSnapshotOperationLive(request.signal);
         phase = "upload_presign";
         const presignedPut = await presignWorkspaceSnapshotPut({
           encryptedByteSize: request.encryptedByteSize,
-          encryptedMd5,
+          encryptedMd5: request.encryptedMd5,
           encryptedObjectSha256: request.encryptedObjectSha256,
           fetchImpl: input.fetchImpl,
           headers: await readSessionWriteFenceHeaders(
@@ -1255,13 +1252,6 @@ function parseHostedWorkspaceSnapshotPresignedPutPayload(
   };
 }
 
-async function readFileMd5Hex(filePath: string): Promise<string> {
-  const hash = createHash("md5");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Uint8Array);
-  }
-  return hash.digest("hex");
-}
 
 async function presignWorkspaceSnapshotPut(input: {
   encryptedByteSize: number;

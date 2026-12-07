@@ -5,7 +5,10 @@ vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
   hasHostedFamilySponsoredPlan: mocks.family,
   readHostedAiUsageGate: mocks.gate,
 }));
-import { readHostedImageGenerationAccess } from "@/src/lib/hosted-onboarding/image-generation-access";
+import {
+  readHostedImageGenerationAccess,
+  readHostedPaidCapabilityAccess,
+} from "@/src/lib/hosted-onboarding/image-generation-access";
 
 const prisma = {
   hostedGroupSponsorshipAuthorization: { findFirst: vi.fn() },
@@ -182,5 +185,76 @@ describe("image funding authority", () => {
   it("does not grant access when the canonical usage gate fails", async () => {
     mocks.gate.mockRejectedValue(new Error("unavailable"));
     await expect(read()).rejects.toThrow("unavailable");
+  });
+
+  it("allows a lapsed personal member spending remaining fulfilled paid usage credits", async () => {
+    mocks.gate.mockResolvedValue({
+      allowed: true,
+      allowanceSource: "direct_starter",
+      creditOnly: true,
+      usageCreditBalanceUsdMicros: 5_000_000n,
+    });
+    prisma.hostedUsageCreditPurchase.findFirst.mockResolvedValue({ id: "purchase_lapsed_paid" });
+    await expect(read()).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(prisma.hostedUsageCreditPurchase.findFirst).toHaveBeenCalledExactlyOnceWith({
+      select: { id: true },
+      where: {
+        beneficiaryMemberId: "member_synthetic",
+        status: "fulfilled",
+        paidAt: { not: null },
+        remainingCreditUsdMicros: { gt: 0n },
+      },
+    });
+  });
+
+  it("denies a lapsed personal member with only leftover Starter or ops credit", async () => {
+    mocks.gate.mockResolvedValue({
+      allowed: true,
+      allowanceSource: "direct_starter",
+      creditOnly: true,
+      usageCreditBalanceUsdMicros: 4_500_000n,
+    });
+    await expect(read()).resolves.toEqual({ allowed: false, reason: "subscription_required" });
+  });
+
+  it("checks paid group funding against the resolved game allowance beneficiary", async () => {
+    mocks.gate.mockResolvedValue({
+      allowed: true,
+      allowanceBeneficiaryMemberId: "member_primary_game_room",
+      allowanceSource: "thread_container",
+    });
+    prisma.hostedGroupSponsorshipAuthorization.findFirst.mockResolvedValue({ id: "sponsorship_primary" });
+    await expect(read()).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(prisma.hostedThreadContainer.findUnique).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ where: { memberId: "member_primary_game_room" } }),
+    );
+    expect(prisma.hostedGroupSponsorshipAuthorization.findFirst).toHaveBeenCalledExactlyOnceWith({
+      select: { id: true },
+      where: { beneficiaryMemberId: "member_primary_game_room", status: "active" },
+    });
+  });
+
+  it("distinguishes exhausted paid funding from exhausted Starter when allowExhaustedUsage is set", async () => {
+    mocks.gate.mockResolvedValueOnce({
+      allowed: false,
+      allowanceSource: "direct_paid_member_plan",
+      reason: "ai_usage_limit_exceeded",
+      remainingUsdMicros: 0n,
+    }).mockResolvedValueOnce({
+      allowed: false,
+      allowanceSource: "direct_starter",
+      reason: "ai_usage_limit_exceeded",
+      remainingUsdMicros: 0n,
+    });
+    await expect(readHostedPaidCapabilityAccess({
+      allowExhaustedUsage: true,
+      memberId: "member_synthetic",
+      prisma: prisma as never,
+    })).resolves.toMatchObject({ allowed: true, reason: "allowed" });
+    await expect(readHostedPaidCapabilityAccess({
+      allowExhaustedUsage: true,
+      memberId: "member_synthetic",
+      prisma: prisma as never,
+    })).resolves.toMatchObject({ allowed: false, reason: "subscription_required" });
   });
 });

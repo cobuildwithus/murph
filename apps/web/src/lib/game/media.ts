@@ -66,10 +66,10 @@ type Store =
   | { kind: "disk"; root: string }
   | { control: CloudflareHostedControlClient; kind: "hosted" };
 
-function readStore(): Store | null {
+function readStore(timeoutMs?: number): Store | null {
   const deployment = process.env.VERCEL_ENV?.trim().toLowerCase();
   if (deployment === "production" || deployment === "preview") {
-    const control = readHostedExecutionControlClientIfConfigured();
+    const control = readHostedExecutionControlClientIfConfigured(timeoutMs);
     return control ? { control, kind: "hosted" } : null;
   }
   const root = path.resolve(process.env.MURPH_GAME_MEDIA_DIR?.trim() || path.join(process.cwd(), ".tmp", "game-media"));
@@ -120,7 +120,7 @@ export async function statGameMedia(key: string): Promise<{ byteLength: number; 
     const { mediaId, owner } = hostedName(key);
     try {
       const stored = await store.control.statGameImage({ mediaId, userId: owner })
-        ?? await recoverLegacyGameMedia(store.control, key);
+        ?? await recoverLegacyGameMedia(() => store.control, key);
       return stored ? { byteLength: stored.byteLength, contentType } : null;
     } catch (error) {
       throw gameMediaUnavailable(error);
@@ -161,18 +161,28 @@ export async function readGameMedia(key: string): Promise<{ bytes: Uint8Array; c
 
 /** Null on local stacks; callers then serve local bytes. This function
  * never grants access: the route must authorize the viewer first. */
-export async function gameMediaDelivery(key: string, variant: "face" | "thumb" | "avatar" | "photo") {
-  const store = requireStore();
+export async function gameMediaDelivery(key: string, variant: "face" | "thumb" | "avatar" | "photo", timeoutMs?: number) {
+  const store = requireStore(timeoutMs);
   if (store.kind === "disk") return null;
-  return hostedDelivery(store.control, key, variant);
+  if (timeoutMs === undefined) return hostedDelivery(store.control, key, variant);
+  const deadline = performance.now() + timeoutMs;
+  // Legacy repair can require several calls. Each consumes the same budget.
+  return hostedDelivery(store.control, key, variant, () => {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw gameMediaUnavailable();
+    const client = readHostedExecutionControlClientIfConfigured(remaining);
+    if (!client) throw gameMediaUnavailable();
+    return client;
+  });
 }
 
-async function hostedDelivery(control: CloudflareHostedControlClient, key: string, variant: "face" | "thumb" | "avatar" | "photo") {
+async function hostedDelivery(control: CloudflareHostedControlClient, key: string, variant: "face" | "thumb" | "avatar" | "photo",
+  recoveryControl = () => control) {
   const { mediaId, owner } = hostedName(key);
   const request = { mediaId, userId: owner, variant };
   let delivery = await control.gameImageDelivery(request);
-  if (!delivery && await recoverLegacyGameMedia(control, key)) {
-    delivery = await control.gameImageDelivery(request);
+  if (!delivery && await recoverLegacyGameMedia(recoveryControl, key)) {
+    delivery = await recoveryControl().gameImageDelivery(request);
   }
   if (delivery) assertImageDeliveryURL(delivery.url);
   return delivery;
@@ -182,14 +192,14 @@ async function hostedDelivery(control: CloudflareHostedControlClient, key: strin
  * content-hash validation, conditional pointer write and account-deletion fence.
  * Keep the encrypted original; a failed repair can be retried on the next read.
  */
-async function recoverLegacyGameMedia(control: CloudflareHostedControlClient, key: string) {
+async function recoverLegacyGameMedia(control: () => CloudflareHostedControlClient, key: string) {
   const { mediaId, owner } = hostedName(key);
   try {
-    const envelope = await control.readGameMedia({ mediaId, userId: owner });
+    const envelope = await control().readGameMedia({ mediaId, userId: owner });
     if (envelope === null) return null;
     const bytes = await openGameMedia({ envelope, key, ownerMemberId: owner });
     try {
-      await control.putGameImage({ bytes, contentType: contentTypeOf(key), mediaId, userId: owner });
+      await control().putGameImage({ bytes, contentType: contentTypeOf(key), mediaId, userId: owner });
       return { byteLength: bytes.byteLength };
     } finally {
       bytes.fill(0);
@@ -199,8 +209,8 @@ async function recoverLegacyGameMedia(control: CloudflareHostedControlClient, ke
   }
 }
 
-function requireStore(): Store {
-  const store = readStore();
+function requireStore(timeoutMs?: number): Store {
+  const store = readStore(timeoutMs);
   if (!store) throw gameMediaUnavailable();
   return store;
 }

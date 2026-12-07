@@ -933,12 +933,17 @@ Hosted onboarding extras:
   `RETELL_AGENT_VERSION` (default `latest_published`, so each dashboard publish goes live;
   avoid pinning a number or tag) enable hosted Retell phone calls, signed `ask_murph`
   custom-function verification, and signed Retell lifecycle webhooks. Keep the
-  published Retell agent configured for basic-attributes-only storage and point
-  function/webhook URLs at the deployed `apps/web` routes.
-- `RETELL_WEBHOOK_PUBLIC_BASE_URL` optionally overrides the Retell lifecycle
-  webhook origin per created call. Leave it unset in production unless you are
-  deliberately overriding the published agent webhook; root `pnpm dev` sets it
-  from the managed local public tunnel when that tunnel is running.
+  published Retell agent configured for basic-attributes-only storage. Every
+  created call carries its own webhook URL, `HOSTED_RETELL_WEBHOOK_EVENT_TYPES` and
+  `murph_public_base_url`, all from this app's public HTTPS origin
+  (`HOSTED_ONBOARDING_PUBLIC_BASE_URL`), so the agent's dashboard webhook
+  settings do not decide what Murph receives.
+- `RETELL_WEBHOOK_PUBLIC_BASE_URL` replaces that origin with a local tunnel.
+  Root `pnpm dev` sets it from the managed local public tunnel when that tunnel
+  is running; leave it unset in production. Without a tunnel or an HTTPS app
+  origin, Retell call creation fails before a call is placed. An HTTPS origin
+  Retell cannot reach, such as the local HTTPS host, still places the call, and
+  its webhooks then fail.
 - `MURPH_TELEGRAM_USERNAME_OVERRIDE` optionally overrides user-facing Murph Telegram links. It is not a secret and is exposed to the browser bundle so local Vercel dev can point links at a development bot, for example `@murphdevelopment_bot`.
 - `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_MONTHLY` and `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_EDGE_MONTHLY` select the dedicated Customer Portal configurations used for exact immediate plan confirmations. Each configuration enables price updates, invoices prorations immediately, and allows only its exact destination Price because Stripe rejects multiple monthly Prices from the same Product in one configuration.
 - `HOSTED_ONBOARDING_STRIPE_FAMILY_PORTAL_CONFIGURATION_ID` optionally selects a dedicated Family Billing Portal configuration.
@@ -1619,13 +1624,28 @@ with a compatible build. No production activation or rollback is implied by a PR
 - The same `RESEND_API_KEY`, `HOSTED_LINQ_ALERT_EMAIL_FROM`, and
   `HOSTED_LINQ_ALERT_EMAILS` configuration enables Stripe failure alerts and
   positive-payment notifications. No time-zone setting is required. The
-  production Stripe webhook endpoint is configured by hand and must subscribe
-  to every type in `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
-  (`packages/hosted-execution/src/stripe-webhook-events.ts`), the same list the
+  production Stripe webhook endpoint must subscribe to every type in
+  `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
+  (`packages/hosted-execution/src/provider-webhook-events.ts`), the same list the
   local `stripe listen --events` listener forwards. A static test fails when
-  code handles a type the list omits. The minute Stripe cron compares the live
-  endpoint with the list once an hour and emails the operator about any missing
-  type, and it pulls a usage-credit purchase's missed payment or Checkout event
+  code handles a type the list omits. The five-minute alert cron compares the
+  live endpoint, the Linq subscription and the Telegram webhook with their
+  code-owned lists, with one operator incident per provider, so a second
+  provider's gap is never hidden behind an open first one. To fix a gap, run
+  `pnpm --dir apps/web provider-webhooks:sync` with production
+  `STRIPE_SECRET_KEY`, `LINQ_API_TOKEN`, `TELEGRAM_BOT_TOKEN`,
+  `TELEGRAM_WEBHOOK_SECRET` and `HOSTED_ONBOARDING_PUBLIC_BASE_URL` in the
+  environment. It only reads and prints each provider's diff; add `--apply` to
+  add the missing types to Murph's existing subscriptions (Stripe
+  `enabled_events`, the Linq subscription's events and version, Telegram
+  `allowed_updates`). It never removes a type a subscription names and never
+  creates an endpoint, because a new one has a new signing secret. A Telegram
+  webhook left on Telegram's default set gets exactly the listed types, so
+  default types Murph does not handle, such as edits, stop arriving. Telegram's `setWebhook` also
+  resends the secret, which Telegram cannot show, so apply first proves the
+  secret against the live webhook and leaves a webhook at another URL to a
+  person. The minute
+  Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
   from Stripe after a two-minute grace, emailing that the webhook was missed.
   In live mode the same cron also lists every handled type Stripe created
   between 60 and 5 minutes ago (the last three days once an hour, at UTC

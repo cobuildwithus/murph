@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomInt } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -11,6 +10,7 @@ import { afterEach, test, vi } from 'vitest'
 
 import { CLI_TIMING_MAX_REPORT_BYTES, cliTimingCommand, cliTimingValidationFailure, normalizeCliTiming, type CliTiming } from '@murphai/runtime-state/cli-timing'
 import { planVaultCliInvocation } from '../src/vault-cli-routing.ts'
+import { bindCliTimingReceiver } from './fixtures/cli-timing-receiver.ts'
 
 const roots: string[] = []
 const initialEndpoint = process.env.MURPH_CLI_TIMING_ENDPOINT
@@ -32,13 +32,10 @@ afterEach(async () => {
 // sender is exercised by every captured invocation; engine tests cover its peer.
 async function collect<T>(run: () => Promise<T>): Promise<{ result: T; timing: CliTiming; wire: string }> {
   const socket = createSocket('udp4')
-  const port = randomInt(49_152, 65_536)
   const previous = process.env.MURPH_CLI_TIMING_ENDPOINT
   const key = '0123456789abcdef0123456789abcdef'
   try {
-    const listening = once(socket, 'listening')
-    socket.bind(port, '127.0.0.1')
-    await listening
+    const port = await bindCliTimingReceiver(socket)
     process.env.MURPH_CLI_TIMING_ENDPOINT = `${port}:${key}`
     const message = once(socket, 'message', { signal: AbortSignal.timeout(5_000) })
     const result = await run()

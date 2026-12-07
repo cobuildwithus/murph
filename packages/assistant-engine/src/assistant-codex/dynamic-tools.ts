@@ -292,7 +292,9 @@ import {
 } from './dynamic-tools/member-memory.js'
 import {
   readClinicalRecordsConnectLinkDynamicToolRequest,
+  readClinicalRecordsDirectorySearchDynamicToolRequest,
   type ClinicalRecordsConnectLinkDynamicToolRequest,
+  type ClinicalRecordsDirectorySearchDynamicToolRequest,
 } from './dynamic-tools/clinical-records.js'
 import {
   executeConnectedAppsDynamicTool,
@@ -1584,6 +1586,7 @@ export type MurphDynamicToolRequest =
   | PhoneCallDynamicToolRequest
   | PhysicalNoteDynamicToolRequest
   | ClinicalRecordsConnectLinkDynamicToolRequest
+  | ClinicalRecordsDirectorySearchDynamicToolRequest
   | NonNullable<ReturnType<typeof readMaterializeVaultMediaToolRequest>>
   | {
       kind: 'send-vault-file'
@@ -1823,6 +1826,7 @@ export function readMurphDynamicToolRequest(
     readPhoneCallDynamicToolRequest,
     readPhysicalNoteDynamicToolRequest,
     readClinicalRecordsConnectLinkDynamicToolRequest,
+    readClinicalRecordsDirectorySearchDynamicToolRequest,
   ]) {
     const parsed = readRequest(request)
     if (parsed) {
@@ -2858,7 +2862,7 @@ async function executeSendPhysicalNoteDynamicTool(
           JSON.stringify({
             costUsdMicros: result.costUsdMicros,
             note:
-              'The complimentary note was already used and this conversation does not currently have enough Murph time for the configured print-and-mail cost.',
+              'This conversation does not currently have enough Murph time available for the configured print-and-mail cost.',
             status: result.status,
           }),
           'limit_reached',
@@ -2897,14 +2901,9 @@ async function executeSendPhysicalNoteDynamicTool(
         )
     }
   } catch (error) {
-    return toolTextResult(
-      false,
-      JSON.stringify({
-        note:
-          'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
-        status: 'pending',
-      }),
-      'handler_exception', error,
+    return buildPhysicalNoteSendExceptionResult(
+      error,
+      readHostedToolConversationScope(hostedToolContext),
     )
   }
 }
@@ -3035,35 +3034,11 @@ async function executeCreatePhoneCallDynamicTool(
       phoneCallStartFailureReason(result.status),
     )
   } catch (error) {
-    if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
-      return toolTextResult(
-        false,
-        'the group phone call could not be started for the selected participant',
-        'authority_rejected',
-      )
-    }
-    if (scheduledScope) {
-      if (isHostedAssistantNotificationRouteRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because the conversation route for reporting its result was unavailable. Nothing retries on its own. Tell the requester the call did not happen and ask them to reschedule it.',
-          'unavailable',
-        )
-      }
-      if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
-          'unavailable',
-        )
-      }
-      return toolTextResult(
-        false,
-        'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
-        'handler_exception', error,
-      )
-    }
-    return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+    return buildCreatePhoneCallExceptionResult(
+      error,
+      scheduledScope,
+      readHostedToolConversationScope(hostedToolContext),
+    )
   }
 }
 
@@ -3182,18 +3157,9 @@ function resolveClinicalRecordsConnectLinkAuthority(
 
 async function executeClinicalRecordsConnectLinkDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
-  request: Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' }>,
+  hostedToolContext: AssistantHostedToolContext,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
 ): Promise<MurphDynamicToolExecutionResult> {
-  const hostedToolContext = input.hostedToolContext ?? null
-  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
-  if (!hostedToolContext || !connectLinkTool) {
-    return toolTextResult(
-      false,
-      'Clinical Records connection links are unavailable without hosted transport',
-      'unavailable',
-    )
-  }
-
   const authority = resolveClinicalRecordsConnectLinkAuthority(hostedToolContext)
   if (authority === null) {
     return toolTextResult(
@@ -3214,6 +3180,19 @@ async function executeClinicalRecordsConnectLinkDynamicTool(
     }))
   } catch (error) {
     return toolTextResult(false, 'Clinical Records connection link could not be created', 'handler_exception', error)
+  }
+}
+
+async function executeClinicalRecordsDirectorySearchDynamicTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: Extract<MurphDynamicToolRequest, { kind: 'search-clinical-records-directory' }>,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
+): Promise<MurphDynamicToolExecutionResult> {
+  try {
+    const { matches } = await connectLinkTool.searchDirectory({ query: request.query }, { signal: input.abortSignal ?? null })
+    return toolTextResult(true, safeToolPayloadText({ matches }))
+  } catch (error) {
+    return toolTextResult(false, 'the medical records directory search failed', 'handler_exception', error)
   }
 }
 
@@ -3732,6 +3711,25 @@ function isCurrentConversationToolRequest(request: MurphDynamicToolRequest): req
   return ['leave-group', 'game', 'poll', 'plan-usage', 'usage-diagnostics', 'imessage-contact'].includes(request.kind)
 }
 
+type ClinicalRecordsToolRequest = Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' | 'search-clinical-records-directory' }>
+function isClinicalRecordsToolRequest(request: MurphDynamicToolRequest): request is ClinicalRecordsToolRequest {
+  return ['create-clinical-records-connect-link', 'search-clinical-records-directory'].includes(request.kind)
+}
+
+async function executeClinicalRecordsTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: ClinicalRecordsToolRequest,
+): Promise<MurphDynamicToolExecutionResult> {
+  const hostedToolContext = input.hostedToolContext ?? null
+  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
+  if (!hostedToolContext || !connectLinkTool) {
+    return toolTextResult(false, 'Clinical Records connection links are unavailable without hosted transport', 'unavailable')
+  }
+  return request.kind === 'search-clinical-records-directory'
+    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request, connectLinkTool)
+    : executeClinicalRecordsConnectLinkDynamicTool(input, hostedToolContext, connectLinkTool)
+}
+
 async function dispatchMurphDynamicToolRequest(
   input: ExecuteMurphDynamicToolRequestInput,
 ): Promise<MurphDynamicToolExecutionResult> {
@@ -3762,6 +3760,7 @@ async function dispatchMurphDynamicToolRequest(
   }
 
   if (isCurrentConversationToolRequest(input.request)) return executeCurrentConversationTool(input, input.request)
+  if (isClinicalRecordsToolRequest(input.request)) return executeClinicalRecordsTool(input, input.request)
   switch (input.request.kind) {
     case 'invalid-automation-arguments':
       return executeInvalidAutomationArgumentsDynamicTool(input.request)
@@ -3885,8 +3884,6 @@ async function dispatchMurphDynamicToolRequest(
       return await executeGetPhoneCallStatusDynamicTool(input, input.request)
     case 'stop-phone-call':
       return await executeStopPhoneCallDynamicTool(input, input.request)
-    case 'create-clinical-records-connect-link':
-      return await executeClinicalRecordsConnectLinkDynamicTool(input, input.request)
     case 'submit-product-feedback':
       return await executeSubmitProductFeedbackTool({
         feedback: input.request.feedback,
@@ -7611,6 +7608,12 @@ const HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED_CODE =
   'HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED'
 const HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED_CODE =
   'HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED'
+const HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED'
+const HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_USAGE_REQUIRED'
+const HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED'
 
 function isHostedGroupPhoneCallRequesterActivationRequiredError(
   error: unknown,
@@ -7620,6 +7623,125 @@ function isHostedGroupPhoneCallRequesterActivationRequiredError(
   }
   const code = (error as { code?: unknown }).code
   return code === HOSTED_GROUP_PHONE_CALL_REQUESTER_ACTIVATION_REQUIRED_CODE
+}
+
+function readHostedToolConversationScope(
+  hostedToolContext: AssistantHostedToolContext | null | undefined,
+): AssistantConversationScope {
+  return hostedToolContext?.currentUserActionScope?.()?.conversationScope ?? 'direct'
+}
+
+function readHostedErrorCode(error: unknown): unknown {
+  if (!error || typeof error !== 'object') {
+    return undefined
+  }
+  return (error as { code?: unknown }).code
+}
+
+function isHostedPhoneCallSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function isHostedPhoneCallUsageRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE
+}
+
+function isHostedPhysicalNoteSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function buildPhysicalNoteSendExceptionResult(
+  error: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
+): MurphDynamicToolExecutionResult {
+  if (isHostedPhysicalNoteSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      JSON.stringify({
+        note:
+          conversationScope === 'group'
+            ? 'Physical notes in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+            : 'Physical notes require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask to send the note again. Starter text chat still works within its remaining allowance.',
+        status: 'permission_denied',
+      }),
+      'authority_rejected',
+    )
+  }
+  return toolTextResult(
+    false,
+    JSON.stringify({
+      note:
+        'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
+      status: 'pending',
+    }),
+    'handler_exception', error,
+  )
+}
+
+function buildCreatePhoneCallExceptionResult(
+  error: unknown,
+  scheduledScope: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
+): MurphDynamicToolExecutionResult {
+  if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
+    return toolTextResult(
+      false,
+      'the group phone call could not be started for the selected participant',
+      'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      formatPhoneCallSubscriptionRequiredMessage(scheduledScope, conversationScope),
+      'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallUsageRequiredError(error)) {
+    return toolTextResult(
+      false,
+      scheduledScope
+        ? 'No phone call was started for this scheduled occurrence because this conversation does not currently have available Murph time. Nothing retries on its own. Tell the requester the call did not happen and ask them to try again once more Murph time is available.'
+        : 'No phone call was started because this conversation does not currently have available Murph time.',
+      'limit_reached',
+    )
+  }
+  if (scheduledScope) {
+    if (isHostedAssistantNotificationRouteRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because the conversation route for reporting its result was unavailable. Nothing retries on its own. Tell the requester the call did not happen and ask them to reschedule it.',
+        'unavailable',
+      )
+    }
+    if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
+        'unavailable',
+      )
+    }
+    return toolTextResult(
+      false,
+      'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
+      'handler_exception', error,
+    )
+  }
+  return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+}
+
+function formatPhoneCallSubscriptionRequiredMessage(
+  scheduledScope: unknown,
+  conversationScope: AssistantConversationScope,
+): string {
+  if (conversationScope === 'group') {
+    return scheduledScope
+      ? 'No phone call was started for this scheduled occurrence because phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Nothing retries on its own.'
+      : 'Phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+  }
+  return scheduledScope
+    ? 'No phone call was started for this scheduled occurrence because phone calls require a subscription. Nothing retries on its own. Tell the requester to start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription and reschedule the call.'
+    : 'Phone calls require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the call again. Starter text chat still works within its remaining allowance.'
 }
 
 function isHostedAssistantNotificationRouteRequiredError(
@@ -8933,6 +9055,7 @@ async function executeSongToolRequest(input: ExecuteMurphDynamicToolRequestInput
   return await executeGenerateSongDynamicTool({
     abortSignal: input.abortSignal ?? null,
     args: input.request.args,
+    conversationScope: readHostedToolConversationScope(input.hostedToolContext),
     currentResponseMedia: input.currentResponseMedia ?? [],
     recordPhaseTiming: input.voiceMemoPhaseTimingRecorder ?? null,
     voiceMemoRuntime: input.voiceMemoRuntime ?? null,

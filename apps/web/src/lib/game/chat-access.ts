@@ -178,3 +178,30 @@ export async function readGameChatFundingRooms(input: {
   `);
   return new Map(rows.map(row => [row.memberId, row.beneficiaryMemberId]));
 }
+
+/** The inverse of `readGameChatFundingRooms`: the other rooms this room funds.
+ * Another room is funded only through a pair game bound to this room, and its
+ * roster holds both of that game's players, so only those rooms are candidates.
+ * The forward read stays the authority. */
+export async function readGameChatFundedRooms(input: {
+  fundingMemberId: string;
+  now: Date;
+  prisma: Pick<Prisma.TransactionClient, "$queryRaw">;
+}): Promise<string[]> {
+  if (!isGameEnabled()) return [];
+  const candidates = await input.prisma.$queryRaw<Array<{ memberId: string }>>(Prisma.sql`
+    SELECT DISTINCT participant.container_member_id AS "memberId"
+    FROM game
+    JOIN game_player player ON player.game_id = game.id
+    JOIN hosted_thread_container_participant participant
+      ON participant.participant_member_id = player.member_id AND participant.removed_at IS NULL
+    WHERE game.chat_container_member_id = ${input.fundingMemberId} AND game.max_players = 2
+      AND participant.container_member_id <> ${input.fundingMemberId}
+    GROUP BY game.id, participant.container_member_id
+    HAVING count(*) = 2
+  `);
+  const funding = await readGameChatFundingRooms({
+    memberIds: candidates.map(row => row.memberId), now: input.now, prisma: input.prisma,
+  });
+  return [...funding].flatMap(([memberId, fundingMemberId]) => fundingMemberId === input.fundingMemberId ? [memberId] : []);
+}

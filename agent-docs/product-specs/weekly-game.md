@@ -1484,8 +1484,11 @@ its eligible groups the normal included group usage allowance without granting
 the players personal AI access. Duplicate rooms share the primary game allowance;
 they do not create more included credit. An expanded duplicate room proves eligibility
 from its own bound pair game, then derives its allowance beneficiary from the
-same primary-pair selector as an exact room. Suspension, withdrawn health-data
-consent and the global game switch still apply. Tasks can change, with the other player's yes, until either player's Day 1
+same primary-pair selector as an exact room. A borrowing room has no balance of
+its own, so a billing wake for the primary room (a credit grant or an operator
+usage reset) also rechecks each room borrowing it, once per wake. A room with
+its own access keeps its own balance and is not woken. Suspension, withdrawn
+health-data consent and the global game switch still apply. Tasks can change, with the other player's yes, until either player's Day 1
 begins, including on a live game that has not reached Day 1. The prize or dare
 can change the same way until the game is due: the new one counts for the whole
 game, and a stake-only change needs no future unstarted day, so it works on the

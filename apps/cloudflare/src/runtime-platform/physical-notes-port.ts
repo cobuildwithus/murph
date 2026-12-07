@@ -74,6 +74,13 @@ export function createHostedWebPhysicalNotePort(input: {
       } catch (error) {
         if (
           error instanceof HostedWebControlPlaneResponseError
+          && error.status === 403
+          && error.code === "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED"
+        ) {
+          throw error;
+        }
+        if (
+          error instanceof HostedWebControlPlaneResponseError
           && error.status >= 400
           && error.status < 500
           && error.status !== 408

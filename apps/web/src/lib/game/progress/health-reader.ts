@@ -1,5 +1,5 @@
 import "server-only";
-import { ProgressReadTiming } from "./read-timing";
+import { progressReads, ProgressReadTiming } from "./read-timing";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
 import type { HostedBrowserVaultReplicaRef } from "@murphai/hosted-execution";
 import { HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS } from "@murphai/hosted-execution/vault-share";
@@ -40,8 +40,10 @@ export function healthAuthority(auth: HostedNativeMemberAuth): BeforeProgressMut
 }
 
 async function readStepsAmounts(auth: HostedNativeMemberAuth, signal: AbortSignal) {
-  const snapshot = await readProgressHealthSeries(auth, signal, ["steps"]);
-  const profile = await getPrisma().gameProfile.findUnique({ where: { memberId: auth.member.id }, select: { createdAt: true, timeZone: true } });
+  const [snapshot, profile] = await Promise.all([
+    readProgressHealthSeries(auth, signal, ["steps"]),
+    getPrisma().gameProfile.findUnique({ where: { memberId: auth.member.id }, select: { createdAt: true, timeZone: true } }),
+  ]);
   if (!profile) throw gameNotFound();
   const { timeZone } = profile;
   const joinedOn = toLocalDayKey(profile.createdAt, timeZone), today = toLocalDayKey(new Date(), timeZone);
@@ -104,16 +106,19 @@ export async function setStepsMeasure(auth: HostedNativeMemberAuth, signal: Abor
 export async function readProgressHealth(auth: HostedNativeMemberAuth, signal: AbortSignal, units: ClientUnits, timing = new ProgressReadTiming()) {
   try {
     const db = getPrisma(), memberId = auth.member.id;
-    const profile = await timing.measure("profile", () => db.gameProfile.findUnique({ where: { memberId }, select: { createdAt: true, timeZone: true } }));
-    if (!profile) throw gameHttpError("PROFILE_REQUIRED", 409, "Add your first name and time zone first.");
-    const timeZone = profile.timeZone;
+    const [profile, snapshot] = await progressReads(
+      timing.measure("profile", async () => {
+        const row = await db.gameProfile.findUnique({ where: { memberId }, select: { createdAt: true, timeZone: true } });
+        if (!row) throw gameHttpError("PROFILE_REQUIRED", 409, "Add your first name and time zone first.");
+        return row;
+      }),
+      timing.measure("ownReplica", () => readProgressHealthSeries(auth, signal, metricIds, { counts: timing.counts })).catch(error => {
+        if (!isHostedOnboardingError(error) || error.code !== "NUMBERS_PROJECTION_UNAVAILABLE") throw error;
+        return "unavailable" as const;
+      }),
+    );
     const now = new Date();
-    const today = toLocalDayKey(now, timeZone), joinedOn = toLocalDayKey(profile.createdAt, timeZone);
-    // Older clients can still open the page while the numbers projection recovers.
-    const snapshot = await timing.measure("ownReplica", () => readProgressHealthSeries(auth, signal, metricIds, { counts: timing.counts })).catch(async error => {
-      if (!isHostedOnboardingError(error) || error.code !== "NUMBERS_PROJECTION_UNAVAILABLE") throw error;
-      return "unavailable" as const;
-    });
+    const today = toLocalDayKey(now, profile.timeZone), joinedOn = toLocalDayKey(profile.createdAt, profile.timeZone);
     if (snapshot === "unavailable") {
       await healthAuthority(auth)(db);
       return { joinedOn, today, state: "stale", savedAt: null, winCount: 0, metrics: [], sums: [], recs: [] };
@@ -160,8 +165,11 @@ export async function settleProgressHealthInBackground(auth: HostedNativeMemberA
   // The publication owner already validated the stored reference.
   const ref = workspace?.browserVaultReplicaRef as Pick<HostedBrowserVaultReplicaRef, "generatedAt"> | null;
   if (!ref) return;
-  const profile = await db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { createdAt: true, timeZone: true } });
-  const states = await readMeasureStates(memberId, metricIds), now = new Date();
+  const [profile, states] = await Promise.all([
+    db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { createdAt: true, timeZone: true } }),
+    readMeasureStates(memberId, metricIds),
+  ]);
+  const now = new Date();
   if (healthSettlementCurrent(states.get("restingHeartRate")!.healthSettlement, ref.generatedAt, profile.timeZone, now)) return;
   const snapshot = await readProgressHealthSeries(auth, new AbortController().signal, metricIds, { replicaState: workspace });
   if (!snapshot) return;

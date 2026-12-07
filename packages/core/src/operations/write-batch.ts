@@ -209,11 +209,18 @@ interface CreateWriteBatchInput {
 
 interface RunCanonicalWriteInput<TResult> extends CreateWriteBatchInput {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
   mutate: (context: { batch: WriteBatch; vaultRoot: string }) => Promise<TResult>;
 }
 
 interface CommitWriteBatchOptions {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
+}
+
+/** Runs after staging and validation, immediately before the first durable commit write. */
+function invokeBeforeCommit(options: CommitWriteBatchOptions): void {
+  options.onBeforeCommit?.();
 }
 
 interface StageTextWriteOptions {
@@ -1952,6 +1959,7 @@ export async function runCanonicalWrite<TResult>({
   hostedCanonicalWritePort,
   hostedCanonicalWriteReceiptDirectory,
   assertCanContinue,
+  onBeforeCommit,
   mutate,
 }: RunCanonicalWriteInput<TResult>): Promise<TResult> {
   assertCanContinue?.();
@@ -1988,7 +1996,7 @@ export async function runCanonicalWrite<TResult>({
     );
   }
 
-  await batch.commit({ assertCanContinue });
+  await batch.commit({ assertCanContinue, onBeforeCommit });
   return result;
 }
 
@@ -2358,6 +2366,7 @@ export class WriteBatch {
     let hostedCanonicalWriteReceipt: HostedCanonicalWriteReceipt | null = null;
 
     try {
+      invokeBeforeCommit(options);
       try {
         const localWriteStartedAt = this.startDiagnosticTiming();
         this.record.status = "committing";

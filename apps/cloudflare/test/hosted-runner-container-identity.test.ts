@@ -91,6 +91,7 @@ describe("hosted runner container identity", () => {
     const cryptoGate = createVoidGate();
     const started: string[] = [];
     const service = createRuntimeInvocationPreparation({
+      allowedRunnerSecretKeys: "EXAMPLE_LOOKUP_KEY",
       loadRunnerStores: async (userId) => {
         started.push("crypto");
         await cryptoGate.promise;
@@ -122,6 +123,18 @@ describe("hosted runner container identity", () => {
     expect(started).toHaveLength(2);
   });
 
+  it("prepares a fresh workspace without loading unused runtime keys", async () => {
+    const stateStore = createPreparationOwnerFixture();
+    const token = await stateStore.beginWriteFence({ runnerContainerName: TEST_USER_ID, userId: TEST_USER_ID });
+    const loadRunnerStores = vi.fn(async () => { throw new Error("Unexpected key access"); });
+    const service = createRuntimeInvocationPreparation({
+      invokedContainerNames: [], loadRunnerStores, stateStore,
+      runnerRuntimeEnvSource: { HOSTED_ASSISTANT_PROVIDER: "openai", OPENAI_API_KEY: "fixture-key" },
+    });
+    await service.prepareWithFence({ token, input: { orchestrationAttemptId: "fresh-start", userId: TEST_USER_ID } });
+    expect(loadRunnerStores).not.toHaveBeenCalled();
+  });
+
   it.each(["workspace failure", "crypto failure", "foreign crypto", "expired budget"] as const)(
     "rejects early preparation on %s without binding invocation facts",
     async (scenario) => {
@@ -134,6 +147,7 @@ describe("hosted runner container identity", () => {
       const budget = { deadlineAtMs: Date.now() + 1_000 };
       const invokedContainerNames: string[] = [];
       const service = createRuntimeInvocationPreparation({
+        allowedRunnerSecretKeys: "EXAMPLE_LOOKUP_KEY",
         loadRunnerStores: async () => {
           if (scenario === "crypto failure") throw new Error("Synthetic crypto unavailable.");
           return scenario === "foreign crypto" ? { ...stores, userId: "member_other" } : stores;
@@ -808,6 +822,7 @@ async function createTestRunnerStores(userId: string): Promise<RunnerUserStores>
 }
 
 function createRuntimeInvocationPreparation(input: {
+  allowedRunnerSecretKeys?: string;
   loadRunnerStores?: (userId: string) => Promise<RunnerUserStores>;
   runnerContainerNamespace?: HostedExecutionContainerNamespaceLike;
   beforeWorkspaceRead?: () => Promise<void>;
@@ -828,7 +843,7 @@ function createRuntimeInvocationPreparation(input: {
         throw new Error("Workspace belonged to a different user.");
       }
     },
-    env: createHostedExecutionEnvironment(),
+    env: { ...createHostedExecutionEnvironment(), allowedRunnerSecretKeys: input.allowedRunnerSecretKeys ?? null },
     readHostedWorkspaceFromWeb: async () => {
       await input.beforeWorkspaceRead?.();
       return ({

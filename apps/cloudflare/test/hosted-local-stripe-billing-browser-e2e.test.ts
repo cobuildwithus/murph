@@ -30,7 +30,7 @@ import {
 } from "#hosted-web-testing";
 import {
   HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
-} from "@murphai/hosted-execution/stripe-webhook-events";
+} from "@murphai/hosted-execution/provider-webhook-events";
 import {
   removeHostedStripeBillingLiveEnvironment,
   resolveHostedStripeBillingLiveConfig,

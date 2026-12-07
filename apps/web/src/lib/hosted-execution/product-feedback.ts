@@ -15,7 +15,6 @@ import {
   type HostedRuntimeProductFeedbackRecordResponse,
 } from "@murphai/hosted-execution/runtime-control";
 
-import { resolveChangelogCardItems } from "@/src/lib/changelog";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { readHostedOperationalAlertEmailConfig } from "@/src/lib/hosted-onboarding/operational-alert-email-config";
 import { sendHostedResendPlainTextEmail } from "@/src/lib/hosted-onboarding/resend-plain-text-email";
@@ -48,7 +47,7 @@ export async function recordHostedProductFeedback(input: {
   sendEmail?: typeof sendHostedResendPlainTextEmail;
   signal?: AbortSignal;
 }): Promise<HostedRuntimeProductFeedbackRecordResponse> {
-  const feedback = normalizeHostedProductFeedback(input.feedback);
+  const feedback = await normalizeHostedProductFeedback(input.feedback);
   const usageAudit = feedback.summary.startsWith(HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX);
   if (usageAudit && !isHostedUsageOptimizationAuditFeedback(feedback)) rejectHostedProductFeedback();
   const feedbackId = usageAudit
@@ -250,19 +249,22 @@ export async function recordHostedProductFeedback(input: {
   };
 }
 
-export function normalizeHostedProductFeedback(
+export async function normalizeHostedProductFeedback(
   feedback: HostedRuntimeProductFeedbackRecord,
-): HostedRuntimeProductFeedbackRecord {
+): Promise<HostedRuntimeProductFeedbackRecord> {
   const summary = sanitizeHostedProductFeedbackSummary(feedback.summary);
   if (
     (feedback.kind === "moderation_review" &&
       (summary !== HOSTED_ROLEPLAY_REVIEW_SUMMARY || feedback.relatedChangelogItemIds.length > 0)) ||
     summary.length === 0 ||
-    summary.length > HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH ||
-    (feedback.relatedChangelogItemIds.length > 0 &&
-      !resolveChangelogCardItems(feedback.relatedChangelogItemIds))
+    summary.length > HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH
   ) {
     rejectHostedProductFeedback();
+  }
+
+  if (feedback.relatedChangelogItemIds.length > 0) {
+    const { resolveChangelogCardItems } = await import("@/src/lib/changelog");
+    if (!resolveChangelogCardItems(feedback.relatedChangelogItemIds)) rejectHostedProductFeedback();
   }
 
   return {

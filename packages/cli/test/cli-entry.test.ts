@@ -112,6 +112,17 @@ afterEach(() => {
   delete (process as ProcessWithSqliteWarningFilterFlag)[SQLITE_WARNING_FILTER_INCLUDES_FLAG];
 });
 
+test("hosted CLI skips repository dotenv discovery", () => {
+  vi.stubEnv("MURPH_HOSTED_RUNTIME_PROCESS", "1");
+  const load = vi.spyOn(process, "loadEnvFile");
+  try {
+    loadCliEnvFiles("/repo/worktree");
+    assert.equal(load.mock.calls.length, 0);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test("loadCliEnvFiles attempts .env.local before .env and skips missing files", () => {
   const loadEnvFileCalls: string[] = [];
   const missingFileError = Object.assign(new Error("missing"), {

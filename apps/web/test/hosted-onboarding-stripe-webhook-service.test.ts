@@ -16,7 +16,7 @@ vi.mock("@/src/lib/hosted-onboarding/runtime", () => ({
     webhookSecret: mocks.config.webhookSecret,
   }),
 }));
-vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
+vi.mock("@/src/lib/hosted-onboarding/stripe-event-receipt", () => ({
   recordHostedStripeEvent: mocks.record,
 }));
 vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-workflow-start", () => ({

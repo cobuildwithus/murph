@@ -1,3 +1,4 @@
+import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import {
   type HostedExecutionBaseUrlNormalizationOptions,
   normalizeHostedExecutionBaseUrl,
@@ -115,4 +116,18 @@ function readHostedWebVercelProductionBaseUrl(
     : `https://${productionUrl}`;
 
   return normalizeHostedExecutionBaseUrl(normalizedInput, options);
+}
+
+export function requireHostedOnboardingPublicBaseUrl(): string {
+  const publicBaseUrl = readHostedPublicBaseUrl();
+
+  if (!publicBaseUrl) {
+    throw hostedOnboardingError({
+      code: "HOSTED_ONBOARDING_PUBLIC_BASE_URL_REQUIRED",
+      message: "HOSTED_ONBOARDING_PUBLIC_BASE_URL must be configured before invite links can be sent.",
+      httpStatus: 500,
+    });
+  }
+
+  return publicBaseUrl;
 }

@@ -168,6 +168,7 @@ export function createBrowserVaultInteractiveQueryClient(
   // Copy descriptors rather than spreading so lazy `searchRows` stays unmaterialized.
   const replica = Object.freeze(Object.defineProperties({}, {
     ...Object.getOwnPropertyDescriptors(metricsClient.replica),
+    ...(labsReplica.medicalSummary && { medicalSummary: { enumerable: true, value: deepFreezeBrowserVaultValue(labsReplica.medicalSummary) } }),
     labResultRows: {
       configurable: false,
       enumerable: true,

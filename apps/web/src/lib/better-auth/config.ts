@@ -1,6 +1,6 @@
 import "server-only";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
-import { requireHostedOnboardingPublicBaseUrl } from "../hosted-onboarding/runtime";
+import { requireHostedOnboardingPublicBaseUrl } from "../hosted-web/public-url";
 
 export function requireHostedBetterAuthConfig() {
   const secret = process.env.HOSTED_BETTER_AUTH_SECRET ?? "";

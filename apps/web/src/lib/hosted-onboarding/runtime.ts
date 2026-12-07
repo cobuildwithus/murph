@@ -54,19 +54,7 @@ export function getHostedOnboardingStripe(): Stripe | null {
   return stripe;
 }
 
-export function requireHostedOnboardingPublicBaseUrl(): string {
-  const publicBaseUrl = getHostedOnboardingEnvironment().publicBaseUrl;
-
-  if (!publicBaseUrl) {
-    throw hostedOnboardingError({
-      code: "HOSTED_ONBOARDING_PUBLIC_BASE_URL_REQUIRED",
-      message: "HOSTED_ONBOARDING_PUBLIC_BASE_URL must be configured before invite links can be sent.",
-      httpStatus: 500,
-    });
-  }
-
-  return publicBaseUrl;
-}
+export { requireHostedOnboardingPublicBaseUrl } from "../hosted-web/public-url";
 
 export function requireHostedStripeApi(): Stripe {
   const stripe = getHostedOnboardingStripe();

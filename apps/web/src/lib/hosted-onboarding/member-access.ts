@@ -15,7 +15,7 @@ import {
 } from "../legal/consent";
 import { getPrisma } from "../prisma";
 import { gameOnWhere, isGameEnabled } from "../game/access";
-import { GAME_CHAT_SETTLED_ACCESS_MS, readGameChatFundingRooms } from "../game/chat-access";
+import { GAME_CHAT_SETTLED_ACCESS_MS, readGameChatFundedRooms, readGameChatFundingRooms } from "../game/chat-access";
 import { renderUserFacingMessage } from "../hosted-messages/user-facing-messages";
 import {
   assertHostedMemberNotSuspended,
@@ -395,6 +395,7 @@ export async function readActiveHostedMemberAccess(input: {
 /** Strict personal or existing room sponsorship for spending subsidies. This
  * preserves room/game eligibility without treating lapsed product access as funding. */
 export async function readStrictHostedMemberAccess(input: {
+  includeGames?: boolean;
   memberId: string;
   now?: Date;
   prisma?: HostedOnboardingReadClient;
@@ -407,7 +408,9 @@ export async function readStrictHostedMemberAccess(input: {
       { threadContainer: { isNot: null }, AND: [activeHostedMemberAccessWithParticipantsWhere(input.now, false)] },
     ] },
   });
-  return member !== null || (await readGameChatAccessIds({ memberIds: [input.memberId], now: input.now, prisma })).has(input.memberId);
+  if (member !== null) return true;
+  if (input.includeGames === false) return false;
+  return (await readGameChatAccessIds({ memberIds: [input.memberId], now: input.now, prisma })).has(input.memberId);
 }
 
 /** Ordinary paid/participant-funded rooms retain their own balance. Only a
@@ -421,10 +424,31 @@ export async function readGameChatAllowanceBeneficiary(input: {
   const now = input.now ?? new Date();
   const ownAccess = await input.prisma.hostedMember.findUnique({
     select: { id: true },
-    where: { ...activeHostedMemberAccessWithParticipantsWhere(now, false), id: input.memberId, threadContainer: { isNot: null } },
+    where: { ...roomOwnAllowanceWhere(now), id: input.memberId },
   });
   if (ownAccess) return null;
   return (await readGameChatFundingRooms({ memberIds: [input.memberId], now, prisma: input.prisma })).get(input.memberId) ?? null;
+}
+
+/** The inverse of `readGameChatAllowanceBeneficiary`: the other rooms that
+ * currently borrow this member's balance. */
+export async function readGameChatAllowanceBorrowers(input: {
+  beneficiaryMemberId: string;
+  now?: Date;
+  prisma: Pick<Prisma.TransactionClient, "hostedMember" | "$queryRaw">;
+}): Promise<string[]> {
+  const now = input.now ?? new Date();
+  const funded = await readGameChatFundedRooms({ fundingMemberId: input.beneficiaryMemberId, now, prisma: input.prisma });
+  if (funded.length === 0) return [];
+  const ownAccess = new Set((await input.prisma.hostedMember.findMany({
+    select: { id: true },
+    where: { ...roomOwnAllowanceWhere(now), id: { in: funded } },
+  })).map(({ id }) => id));
+  return funded.filter(memberId => !ownAccess.has(memberId));
+}
+
+function roomOwnAllowanceWhere(now: Date): Prisma.HostedMemberWhereInput {
+  return { ...activeHostedMemberAccessWithParticipantsWhere(now, false), threadContainer: { isNot: null } };
 }
 
 /** Sponsored members already have access, so this read stays off the mailbox fetch path. */
@@ -883,9 +907,10 @@ export async function hasAnyActiveHostedThreadContainerParticipant(input: {
  * not a spending gate: model-capable work must also check AI usage.
  */
 export async function assertActiveHostedMemberAccessAllowed(input: {
+  allowActiveThreadContainerParticipant?: boolean;
   memberId: string;
   prisma?: HostedOnboardingReadClient;
-}): Promise<void> {
+}) {
   const prisma = input.prisma ?? getPrisma();
   const member = await prisma.hostedMember.findUnique({
     select: hostedMemberAccessSelect,
@@ -899,8 +924,18 @@ export async function assertActiveHostedMemberAccessAllowed(input: {
     const activationProof = needsHostedActivationProof(member)
       ? await hasHostedMemberActivationProof({ memberId: input.memberId, prisma })
       : false;
-    if (hasActiveHostedMemberAccess({ ...member, activationProof })) {
-      return;
+    if (
+      hasActiveHostedMemberAccess({ ...member, activationProof })
+      || (
+        input.allowActiveThreadContainerParticipant === true
+        && member.threadContainer !== null
+        && await hasAnyActiveHostedThreadContainerParticipant({
+          containerMemberId: input.memberId,
+          prisma,
+        })
+      )
+    ) {
+      return member;
     }
   }
 

@@ -1,6 +1,6 @@
 import { CLINICAL_RECEIPT_PROTOCOL } from "./retrieval-limits.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import { clinicalDocumentAttachmentsSchema } from "./attachments.ts";
+import { CLINICAL_DOCUMENT_MAX_ATTACHMENTS, clinicalDocumentAttachmentsSchema } from "./attachments.ts";
 export * from "./attachments.ts";
 export * from "./document-eligibility.ts";
 export * from "./document-text-window.ts";
@@ -666,6 +666,21 @@ export const clinicalRawManifestSchema = z.union([
   clinicalRawManifestV3Schema,
   clinicalRawManifestV2Schema,
 ]);
+
+/**
+ * Sits beside a snapshot's manifest once files it lists were retired as copies of
+ * evidence the vault keeps elsewhere. The manifest stays, so its digest still binds
+ * receipts and batch chains; listed paths are manifest-relative and may be absent.
+ */
+export const CLINICAL_RAW_RETIREMENT_FILENAME = "retired.json";
+export const clinicalRawRetirementSchema = z.object({
+  schemaVersion: z.literal("murph.clinical-raw-retirement.v1"),
+  manifestSha256: sha256HexSchema,
+  retiredAt: z.string().refine((value) => isStrictIsoDateTime(value), "Invalid ISO date-time string."),
+  files: z.array(clinicalRawRelativePathSchema).min(1)
+    .max(CLINICAL_RAW_MANIFEST_MAX_RESOURCE_FILES + CLINICAL_DOCUMENT_MAX_ATTACHMENTS),
+}).strict();
+export type ClinicalRawRetirement = z.infer<typeof clinicalRawRetirementSchema>;
 
 export const clinicalFhirExternalRefSchema = versionedExternalRefSchema.omit({ facet: true });
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -120,3 +120,59 @@ it("treats a nested manifest-named resource page as declared evidence", async ()
   }));
   expect((await validateVault({ vaultRoot })).valid).toBe(true);
 });
+
+async function retire(vaultRoot: string, record: Record<string, unknown>) {
+  await writeFile(path.join(vaultRoot, directory, "retired.json"), JSON.stringify(record));
+}
+
+async function manifestSha256(vaultRoot: string) {
+  return sha256(await readFile(path.join(vaultRoot, directory, "manifest.json"), "utf8"));
+}
+
+it("accepts a retirement record that lists the absent files of its manifest", async () => {
+  const { vaultRoot } = await snapshot();
+  await rm(path.join(vaultRoot, directory, pagePath));
+  await retire(vaultRoot, {
+    schemaVersion: "murph.clinical-raw-retirement.v1",
+    manifestSha256: await manifestSha256(vaultRoot),
+    retiredAt: "2026-12-08T00:00:00.000Z",
+    files: [pagePath],
+  });
+  const result = await validateVault({ vaultRoot });
+  expect(result.issues).toEqual([]);
+  expect(result.valid).toBe(true);
+});
+
+it.each(["manifest digest", "manifest itself", "unlisted path", "duplicate path", "schema", "present but changed", "absent but not listed"])(
+  "rejects a retirement record with a wrong %s",
+  async kind => {
+    const { vaultRoot, manifest } = await snapshot();
+    const record = {
+      schemaVersion: "murph.clinical-raw-retirement.v1",
+      manifestSha256: await manifestSha256(vaultRoot),
+      retiredAt: "2026-12-08T00:00:00.000Z",
+      files: [pagePath],
+    };
+    if (kind === "manifest digest") record.manifestSha256 = sha256("another manifest");
+    if (kind === "manifest itself") record.files = ["manifest.json"];
+    if (kind === "unlisted path") record.files = ["Observation/page-9.json"];
+    if (kind === "duplicate path") record.files = [pagePath, pagePath];
+    if (kind === "schema") record.schemaVersion = "murph.clinical-raw-retirement.v0";
+    if (kind === "present but changed") await writeFile(path.join(vaultRoot, directory, pagePath), "{}");
+    else if (kind === "absent but not listed") {
+      const secondPage = "Observation/page-2.json";
+      await writeFile(path.join(vaultRoot, directory, secondPage), page);
+      await writeFile(path.join(vaultRoot, directory, "manifest.json"), JSON.stringify({ ...manifest,
+        resourceFiles: [...manifest.resourceFiles, { ...manifest.resourceFiles[0], relativePath: secondPage }],
+      }));
+      record.manifestSha256 = await manifestSha256(vaultRoot);
+      await rm(path.join(vaultRoot, directory, secondPage));
+    } else await rm(path.join(vaultRoot, directory, pagePath));
+    await retire(vaultRoot, record);
+    const result = await validateVault({ vaultRoot });
+    expect(result.valid).toBe(false);
+    // A faulty record is itself reported; a sound record that does not cover a file leaves that file reported.
+    const recordFault = kind !== "present but changed" && kind !== "absent but not listed";
+    expect(result.issues.some(issue => issue.path === `${directory}/retired.json`)).toBe(recordFault);
+  },
+);

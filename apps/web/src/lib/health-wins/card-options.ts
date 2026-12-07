@@ -182,7 +182,12 @@ export function prepareRecordedCandidate(card: CardSpec, hiddenTitle: string): C
   return { id: card.id, variants };
 }
 
-export interface HealthCardSelection { candidateId: string; option: string; specRevision?: string }
+export interface HealthCardSelection {
+  candidateId: string;
+  option: string;
+  specRevision?: string;
+  showsExperimentNightlyValues?: boolean;
+}
 
 function chooseVariant(candidate: CachedHealthCandidate, option: string) {
   const variant = candidate.variants.find(item => item.option === option);
@@ -241,12 +246,19 @@ export function findCandidate(
 export function freezeHealthSelections(candidates: CachedHealthCandidate[], selections: readonly HealthCardSelection[]): FrozenHealthCard[] {
   if (selections.length > 12) throw invalidGameRequest("Choose up to twelve different cards.");
   const seen = new Set<string>();
-  return selections.flatMap(({ candidateId, option }) => {
+  return selections.flatMap<FrozenHealthCard>(({ candidateId, option, showsExperimentNightlyValues }) => {
     const { claimId, display } = findCandidate(candidates, candidateId);
     if (seen.has(claimId)) throw invalidGameRequest("Choose up to twelve different cards.");
     seen.add(claimId);
     const { spec, specRevision } = chooseVariant(display, option);
-    return spec === null ? [] : [{ id: candidateId, specRevision, spec }];
+    if (spec === null) return [];
+    if (spec.kind === "experiment_result" && spec.chart.type === "two_bars" && showsExperimentNightlyValues !== true) {
+      const [before, during] = spec.chart.series;
+      const chart: typeof spec.chart = { ...spec.chart, series: [{ ...before }, { ...during }] };
+      for (const bar of chart.series) delete bar.values;
+      return [{ id: candidateId, specRevision, spec: { ...spec, kind: spec.kind, chart } }];
+    }
+    return [{ id: candidateId, specRevision, spec }];
   });
 }
 

@@ -162,6 +162,8 @@ function cloneConversationMessagePayload(
   value: HostedExecutionConversationMessagePayload,
 ): HostedExecutionConversationMessagePayload {
   switch (value.channel) {
+    case "companion":
+      return { ...value, file: { ...value.file }, directRoute: { ...value.directRoute } };
     case "voice":
       return { ...value };
     case "linq":

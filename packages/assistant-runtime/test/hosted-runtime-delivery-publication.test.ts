@@ -592,8 +592,10 @@ describe.each(["telegram", "email"] as const)("%s publication", (channel) => {
   it("does not list the outbox or read cleanup wakes before the first reply send", async () => {
     const f = await fixture(channel);
     const listing = vi.spyOn(assistantEngine, "listAssistantOutboxIntents");
+    const turnListing = vi.spyOn(assistantEngine, "listAssistantOutboxIntentsForTurns");
     const assertNoReads = () => {
       expect(listing).not.toHaveBeenCalled();
+      expect(turnListing).not.toHaveBeenCalled();
       expect(mocks.resolveHostedAssistantOutboxNextWakeAt).not.toHaveBeenCalled();
       expect(mocks.resolveHostedProviderCleanupScheduledWakeAt).not.toHaveBeenCalled();
     };
@@ -604,9 +606,11 @@ describe.each(["telegram", "email"] as const)("%s publication", (channel) => {
     try {
       await f.phase("foreground", [f.intent.intentId]);
       expect(f.sends()).toBe(1);
-      expect(listing).toHaveBeenCalled();
+      expect(listing).not.toHaveBeenCalled();
+      expect(turnListing).toHaveBeenCalled();
     } finally {
       listing.mockRestore();
+      turnListing.mockRestore();
     }
   });
 

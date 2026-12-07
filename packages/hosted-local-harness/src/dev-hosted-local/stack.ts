@@ -2,7 +2,7 @@ import { writePrivateTextFileAtomically } from "./private-text-file.ts";
 import {
   HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
   HOSTED_STRIPE_WEBHOOK_PATH,
-} from "@murphai/hosted-execution/stripe-webhook-events";
+} from "@murphai/hosted-execution/provider-webhook-events";
 import { buildHostedLocalWebAuthEnvironment, removeHostedLocalWebAuthorityEnvironment } from "../authority-env.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";

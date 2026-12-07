@@ -66,6 +66,7 @@ vi.mock("@/src/lib/prisma", () => ({
   getPrisma: mocks.getPrisma,
 }));
 vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
+  hasHostedFamilySponsoredPlan: vi.fn().mockResolvedValue(false),
   readHostedAiUsageGate: mocks.readUsageGate,
 }));
 vi.mock("@/src/lib/hosted-execution/usage", () => ({
@@ -147,6 +148,7 @@ interface PhysicalNoteStore {
   allRows(): HostedPhysicalNote[];
   prisma: PrismaClient;
   queueFindFirstRowIds(...ids: string[]): void;
+  setPaidCreditPurchase(purchase: { id: string } | null): void;
   setCreatedAt(id: string, createdAt: Date): void;
   setFailureReason(
     id: string,
@@ -174,6 +176,7 @@ beforeEach(() => {
   mocks.lockMember.mockResolvedValue(undefined);
   mocks.readActiveAccess.mockResolvedValue(true);
   mocks.readUsageGate.mockResolvedValue({
+    allowanceSource: "direct_paid_member_plan",
     allowed: true,
     periodEnd: DEFAULT_PERIOD_END,
     periodStart: DEFAULT_PERIOD_START,
@@ -218,7 +221,7 @@ describe("createHostedPhysicalNote", () => {
         status: "accepted",
       }),
     ]);
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
     expect(mocks.recordUsage).not.toHaveBeenCalled();
     expect(provider.create).toHaveBeenCalledWith({
       artworkUrl: request.artwork.url,
@@ -227,6 +230,124 @@ describe("createHostedPhysicalNote", () => {
       recipient: request.recipient,
       signal: undefined,
     });
+  });
+
+  it("denies Personal Starter accounts before creating a complimentary note or calling Lob", async () => {
+    const store = createPhysicalNoteStore();
+    const provider = createPhysicalNoteRuntime([]);
+    mocks.readUsageGate.mockResolvedValue({
+      allowanceSource: "direct_starter",
+      allowed: true,
+      periodEnd: DEFAULT_PERIOD_END,
+      periodStart: DEFAULT_PERIOD_START,
+      remainingUsdMicros: 4_500_000n,
+    });
+
+    await expect(createHostedPhysicalNote({
+      ...buildRequest(1),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    })).rejects.toMatchObject({
+      code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+      httpStatus: 403,
+    });
+
+    expect(provider.create).not.toHaveBeenCalled();
+    expect(store.allRows()).toHaveLength(0);
+    expect(mocks.recordUsage).not.toHaveBeenCalled();
+  });
+
+  it("denies exhausted Personal Starter accounts with subscription_required instead of insufficient_usage", async () => {
+    const store = createPhysicalNoteStore();
+    const provider = createPhysicalNoteRuntime([]);
+    mocks.readUsageGate.mockResolvedValue({
+      allowanceSource: "direct_starter",
+      allowed: false,
+      periodEnd: DEFAULT_PERIOD_END,
+      periodStart: DEFAULT_PERIOD_START,
+      reason: "ai_usage_limit_exceeded",
+      remainingUsdMicros: 0n,
+    });
+
+    await expect(createHostedPhysicalNote({
+      ...buildRequest(1),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    })).rejects.toMatchObject({
+      code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+      httpStatus: 403,
+    });
+    expect(provider.create).not.toHaveBeenCalled();
+    expect(store.allRows()).toHaveLength(0);
+  });
+
+  it("preserves the complimentary first note for an active paid member at zero remaining usage, then gates the second note", async () => {
+    const store = createPhysicalNoteStore();
+    const provider = createPhysicalNoteRuntime([
+      { kind: "accepted", providerLetterId: "ltr_paid_zero_remaining" },
+    ]);
+    mocks.readUsageGate.mockResolvedValue({
+      allowanceSource: "direct_paid_member_plan",
+      allowed: false,
+      periodEnd: DEFAULT_PERIOD_END,
+      periodStart: DEFAULT_PERIOD_START,
+      reason: "ai_usage_limit_exceeded",
+      remainingUsdMicros: 0n,
+    });
+
+    const first = await createHostedPhysicalNote({
+      ...buildRequest(1),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    });
+    expect(first).toMatchObject({
+      complimentary: true,
+      costUsdMicros: COST_USD_MICROS.toString(),
+      status: "accepted",
+    });
+
+    const second = await createHostedPhysicalNote({
+      ...buildRequest(2),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    });
+    expect(second).toEqual({
+      complimentary: false,
+      costUsdMicros: COST_USD_MICROS.toString(),
+      physicalNoteId: null,
+      status: "insufficient_usage",
+    });
+    expect(provider.create).toHaveBeenCalledOnce();
+  });
+
+  it("allows a lapsed previously-paid member with remaining fulfilled paid usage credits to send when balance covers Lob cost", async () => {
+    const store = createPhysicalNoteStore();
+    store.setPaidCreditPurchase({ id: "purchase_lapsed_paid" });
+    const provider = createPhysicalNoteRuntime([
+      { kind: "accepted", providerLetterId: "ltr_lapsed_credit" },
+    ]);
+    mocks.readActiveAccess.mockResolvedValue(false);
+    mocks.readUsageGate.mockResolvedValue({
+      allowanceSource: "direct_starter",
+      allowed: true,
+      creditOnly: true,
+      periodEnd: DEFAULT_PERIOD_END,
+      periodStart: DEFAULT_PERIOD_START,
+      remainingUsdMicros: COST_USD_MICROS,
+    });
+
+    const response = await createHostedPhysicalNote({
+      ...buildRequest(1),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    });
+    expect(response).toMatchObject({
+      complimentary: true,
+      costUsdMicros: COST_USD_MICROS.toString(),
+      status: "accepted",
+    });
+    expect(mocks.assertActiveAccess).toHaveBeenCalledOnce();
+    expect(provider.create).toHaveBeenCalledOnce();
   });
 
   it("keeps the complimentary note behind usage for product-only access", async () => {
@@ -282,7 +403,7 @@ describe("createHostedPhysicalNote", () => {
       status: "accepted",
     });
     expect(paidReplay).toEqual(paidResponse);
-    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
     const paidRow = store.allRows().find(
       (row) => row.id === paidResponse.physicalNoteId,
     );
@@ -509,6 +630,7 @@ describe("createHostedPhysicalNote", () => {
     });
 
     expect(mocks.readActiveAccess).toHaveBeenCalledWith({
+      includeGames: false,
       memberId: MEMBER_ID,
       prisma: expect.anything(),
     });
@@ -606,7 +728,8 @@ describe("createHostedPhysicalNote", () => {
       status: "failed",
     });
     expect(provider.findLetterByNoteId).toHaveBeenCalledOnce();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
+    expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
   it("keeps unresolved legacy failures pending and blocks later sends", async () => {
@@ -1016,7 +1139,7 @@ describe("createHostedPhysicalNote", () => {
       });
     expect(store.allRows()).toHaveLength(2);
     expect(provider.create).not.toHaveBeenCalled();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
     expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
@@ -1069,7 +1192,7 @@ describe("createHostedPhysicalNote", () => {
       status: "accepted",
     });
     expect(provider.create).toHaveBeenCalledOnce();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
     expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
@@ -1270,6 +1393,7 @@ describe("createHostedPhysicalNote", () => {
       runtime: provider.runtime,
     });
     mocks.readUsageGate.mockResolvedValueOnce({
+      allowanceSource: "direct_paid_member_plan",
       allowed: true,
       periodEnd: DEFAULT_PERIOD_END,
       periodStart: DEFAULT_PERIOD_START,
@@ -2757,6 +2881,7 @@ function createPhysicalNoteStore(
   );
   const recoveryRows = new Map<string, HostedPhysicalNoteRecovery>();
   const queuedFindFirstRowIds: string[] = [];
+  let paidCreditPurchase: { id: string } | null = null;
 
   const hostedPhysicalNote = {
     async create(input: {
@@ -2922,6 +3047,11 @@ function createPhysicalNoteStore(
     },
     hostedPhysicalNote,
     hostedPhysicalNoteRecovery,
+    hostedUsageCreditPurchase: {
+      async findFirst(): Promise<{ id: string } | null> {
+        return paidCreditPurchase;
+      },
+    },
   };
   const prisma = asPhysicalNotePrismaClient(prismaLike);
 
@@ -2931,6 +3061,9 @@ function createPhysicalNoteStore(
     prisma,
     queueFindFirstRowIds(...ids) {
       queuedFindFirstRowIds.push(...ids);
+    },
+    setPaidCreditPurchase(purchase: { id: string } | null) {
+      paidCreditPurchase = purchase;
     },
     setCreatedAt(id, createdAt) {
       const row = rows.get(id);

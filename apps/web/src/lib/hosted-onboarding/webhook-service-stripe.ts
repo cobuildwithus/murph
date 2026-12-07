@@ -10,9 +10,8 @@ import {
 } from "./runtime";
 import {
   recordHostedStripeEvent,
-} from "./stripe-event-reconciliation";
+} from "./stripe-event-receipt";
 import { scheduleHostedStripePaymentFailureEventAlert } from "./stripe-alert-email";
-import { startHostedStripeWebhookReconciliationWorkflow } from "./stripe-webhook-workflow-start";
 import { readHostedUsageCreditSavedCardPurchaseId } from "./usage-credit-stripe-payment-proof";
 import type { HostedStripeWebhookResponse } from "./webhook-service-types";
 
@@ -63,6 +62,7 @@ export async function handleHostedStripeWebhook(input: {
     // The receipt and minute sweep own retries. The pointer workflow provides
     // execution time for billing operations that can outlive this request.
     after(async () => {
+      const { startHostedStripeWebhookReconciliationWorkflow } = await import("./stripe-webhook-workflow-start");
       await startHostedStripeWebhookReconciliationWorkflow({ eventId: event.id });
     });
   }

@@ -1,4 +1,4 @@
-import { assertGameMemberAuthCurrentTx, requireGameMemberAuth } from "@/src/lib/game/http/auth";
+import { assertGameMemberAuthCurrentForRead, assertGameMemberAuthCurrentTx, requireGameMemberAuth } from "@/src/lib/game/http/auth";
 import { gameCommandError, invalidGameRequest } from "@/src/lib/game/http/errors";
 import { withProgressJsonError } from "@/src/lib/game/progress/http";
 import { runGameCommand } from "@/src/lib/game/service";
@@ -12,7 +12,7 @@ export const GET = withProgressJsonError(async (request: Request) => {
   const auth = await requireGameMemberAuth(request), db = getPrisma();
   const profile = await db.gameProfile.findUnique({ where: { memberId: auth.member.id },
     select: { everyoneJoinedAt: true, everyonePhotoHidden: true } });
-  await assertGameMemberAuthCurrentTx(auth, db);
+  await assertGameMemberAuthCurrentForRead(auth, db);
   return jsonOk({ joined: profile?.everyoneJoinedAt != null, photo: !profile?.everyonePhotoHidden });
 });
 

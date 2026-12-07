@@ -49,7 +49,6 @@ import {
 import { maybeThrowInjectedAssistantFault } from './fault-injection.js'
 import { recordAssistantDiagnosticEvent } from './diagnostics.js'
 import { withAssistantRuntimeWriteLock } from './runtime-write-lock.js'
-import { ensureAssistantState } from './store/persistence.js'
 import { getAssistantSession, resolveAssistantStatePaths, saveAssistantSession } from './store.js'
 import { appendAssistantTurnReceiptEvent } from './turns.js'
 import {
@@ -81,6 +80,7 @@ import {
   listAssistantOutboxIntentsForAutoReplyRoute as listAssistantOutboxIntentsForAutoReplyRouteStore,
   listAssistantOutboxIntentsForPrivateCompletionRoute as listAssistantOutboxIntentsForPrivateCompletionRouteStore,
   listAssistantOutboxIntentsLocal as listAssistantOutboxIntentsLocalStore,
+  ensureAssistantOutboxDirectories,
   persistAssistantOutboxIntentAtPath,
   readAssistantOutboxIntent as readAssistantOutboxIntentLocal,
   readAssistantOutboxIntentAtPath,
@@ -341,7 +341,7 @@ export async function createAssistantOutboxIntent(
   const lockRequestedAt = performance.now()
   const result = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
     timing.turnTimingOutboxLockWaitMs = performance.now() - lockRequestedAt
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const createdAt = input.createdAt ?? new Date().toISOString()
     const media = stripAssistantResponseMediaPlacement(
       normalizeAssistantResponseMediaList(input.media ?? []),
@@ -666,7 +666,7 @@ export async function readAssistantOutboxIntentMirrorState(input: {
   vault: string
 }) {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -701,7 +701,7 @@ export async function saveAssistantOutboxIntentIfUnchanged(input: {
   intent: AssistantOutboxIntent
 }> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intent.intentId,
@@ -774,6 +774,8 @@ export async function listAssistantOutboxIntentsLocal(
   return listAssistantOutboxIntentsLocalStore(vault, onScan)
 }
 
+export { listAssistantOutboxIntentsForTurns } from './outbox/store.js'
+
 export async function listAssistantOutboxIntentsForAutoReplyRoute(
   input: AssistantOutboxAutoReplyRouteQuery,
 ): Promise<AssistantOutboxIntent[]> {
@@ -821,7 +823,7 @@ async function dispatchAssistantOutboxIntentInternal(input: DispatchAssistantOut
 }): Promise<DispatchAssistantOutboxIntentResult> {
   const now = input.now ?? new Date()
   const prepared = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
     const intent = await readAssistantOutboxIntentAtPath(intentPath, {
       vault: input.vault,
@@ -2391,7 +2393,7 @@ export async function beginAssistantOutboxIntentMirrorDispatch(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2422,7 +2424,7 @@ export async function beginAssistantOutboxIntentMirrorPreparedDispatch(input: {
   vault: string
 }): Promise<AssistantOutboxPreparedMirrorDispatch | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2457,7 +2459,7 @@ export async function markAssistantOutboxIntentMirrorRetryableById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2486,7 +2488,7 @@ export async function resetAssistantOutboxPreparedDispatchById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2517,7 +2519,7 @@ export async function markAssistantOutboxIntentMirrorTerminalById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2548,7 +2550,7 @@ export async function markAssistantOutboxIntentSentById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2588,7 +2590,7 @@ export async function markAssistantOutboxMessageVolumeReceiptRecorded(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intentId,
@@ -2636,7 +2638,7 @@ export async function rescheduleAssistantOutboxMessageVolumeReceipt(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intentId,

@@ -2467,7 +2467,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
                 }),
               }),
             }),
-            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn() },
+            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn() },
             effectsPort: {
               async assertExternalThreadRouteAuthority(authority) {
                 expect(authority).toEqual({ channel: "linq", containerMemberId: TEST_USER_ID, threadId: "linq_private_group_join_thread" });
@@ -2646,7 +2646,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
               workspacePort: createWorkspacePort({ checkpointRequests, events,
                 workspace: createWorkspaceState({ snapshotRef: restoredWorkspace.snapshotRef, version: "0" }) }),
             }),
-            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn() },
+            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn() },
           },
           async runAssistantPhase() {
             throw new Error("A saved records review must not start assistant execution.");
@@ -6403,6 +6403,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
           encryptedByteSize: encryptedBytes.byteLength,
           encryptedFilePath,
+          encryptedMd5: "0".repeat(32),
           encryptedObjectSha256: sha256HostedBundleHex(encryptedBytes),
           fileCount: snapshotFiles.size,
           plaintextArchiveSha256: sha256HostedBundleHex(manifestBytes),

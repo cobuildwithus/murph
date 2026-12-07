@@ -10,9 +10,16 @@ const mocks = vi.hoisted(() => ({
   readHostedMurphContactContextForMember: vi.fn(),
   requireActiveHostedMemberAuthFromBearerToken: vi.fn(),
   signalHostedMailboxAppendRuntime: vi.fn(),
+  after: vi.fn(),
+  prepareAppend: vi.fn(),
   transaction: vi.fn(),
 }));
 
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
+vi.mock("@/src/lib/hosted-mailbox/store", () => ({
+  runWithPreparedHostedMailboxItemAppendCrypto: mocks.prepareAppend,
+  appendHostedMailboxEnvelopeWithPreparedCryptoTx: vi.fn(),
+}));
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({
   requireActiveHostedMemberAuthFromBearerToken:
     mocks.requireActiveHostedMemberAuthFromBearerToken,
@@ -75,6 +82,7 @@ describe("companion initial onboarding routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prepareAppend.mockImplementation(({ append }) => append({}));
     mocks.getPrisma.mockReturnValue({ $transaction: mocks.transaction });
     mocks.transaction.mockImplementation(async (
       callback: (tx: unknown) => Promise<unknown>,
@@ -288,6 +296,7 @@ describe("companion initial onboarding routes", () => {
 
     expect(authResponse.status).toBe(500);
     expect(mocks.readHostedInitialOnboardingState).not.toHaveBeenCalled();
+    expect(mocks.readHostedMurphContactContextForMember).not.toHaveBeenCalled();
 
     mocks.requireActiveHostedMemberAuthFromBearerToken.mockResolvedValue({
       member: { id: "member_123" },
@@ -298,7 +307,7 @@ describe("companion initial onboarding routes", () => {
     const stateResponse = await route.GET(request);
 
     expect(stateResponse.status).toBe(500);
-    expect(mocks.readHostedMurphContactContextForMember).not.toHaveBeenCalled();
+    expect(mocks.readHostedMurphContactContextForMember).toHaveBeenCalledOnce();
     expect(errorLog).toHaveBeenCalledTimes(2);
   });
 
@@ -327,6 +336,22 @@ describe("companion initial onboarding routes", () => {
       prisma: { tx: true },
       request: { action: "skip" },
     });
+  });
+
+  it("schedules a mailbox wake only after the preference transaction commits", async () => {
+    mocks.completeHostedInitialOnboardingTx.mockResolvedValueOnce({
+      completedNow: true, dispatch: { mailboxItemId: "fixture-dispatch" },
+      preferences: { persona: null, tone: null, voice: null }, status: "completed",
+    });
+    const response = await route.POST(new Request("https://example.test/setup", {
+      method: "POST", body: JSON.stringify({ action: "skip" }), headers: { "content-type": "application/json" },
+    }));
+    expect(response.status).toBe(200);
+    expect(mocks.after).toHaveBeenCalledOnce();
+    expect(mocks.transaction.mock.invocationCallOrder[0]).toBeLessThan(mocks.after.mock.invocationCallOrder[0]);
+    expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
+    await mocks.after.mock.calls[0][0]();
+    expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledWith(expect.objectContaining({ mailboxItemId: "fixture-dispatch" }));
   });
 
   it("rejects a retired native selection before completion or mailbox dispatch", async () => {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { readMemoryDemographics } from "@murphai/core";
+import { readLegacyProfileName, readMemoryDemographics } from "@murphai/core";
 
 import {
   activityTextMatchesKind,
@@ -11,10 +11,8 @@ import {
   isShortOrTentativeSleepSession,
   isStrictIsoDate,
   isStrictIsoDateTime,
-  memoryDisplayNameSchema,
   normalizeActivityKindToken,
   normalizeIanaTimeZone,
-  parseFrontmatterDocument,
   resolveMemoryDisplayName,
   validateCurrentVaultMetadata,
   VAULT_LAYOUT,
@@ -686,15 +684,6 @@ function uniqueHostedVaultShareProjectionScopes(
   return unique;
 }
 
-function isMissingFileError(error: unknown): boolean {
-  return Boolean(
-    error &&
-      typeof error === "object" &&
-      "code" in error &&
-      (error as { code?: unknown }).code === "ENOENT"
-  );
-}
-
 /**
  * Scope outcomes collapse to one summary for the existing single-outcome logging seam:
  * any error is worth the warn log, otherwise any delivery counts as delivered. The
@@ -782,46 +771,14 @@ async function readProjectableMemoryProfileName(
 async function readProjectableLegacyProfileName(
   vaultRoot: string,
 ): Promise<ProjectableProfileNameResolution | null> {
-  let markdown: string;
-  try {
-    markdown = await readFile(path.join(vaultRoot, "bank/profile.md"), "utf8");
-  } catch (error) {
-    if (isMissingFileError(error)) {
-      return null;
-    }
-    throw error;
-  }
-
-  const frontmatter = parseFrontmatterDocument(markdown).attributes;
-  if (
-    frontmatter === null
-    || typeof frontmatter !== "object"
-    || Array.isArray(frontmatter)
-  ) {
-    return null;
-  }
-
-  const displayName = memoryDisplayNameSchema.safeParse(
-    (frontmatter as { displayName?: unknown }).displayName,
-  );
-  const updatedAt = (frontmatter as { updatedAt?: unknown }).updatedAt;
-  const updatedAtMs = typeof updatedAt === "string" ? Date.parse(updatedAt) : NaN;
-  if (
-    !displayName.success
-    || displayName.data.length > HOSTED_VAULT_SHARE_PROFILE_NAME_MAX_LENGTH
-    || !Number.isFinite(updatedAtMs)
-  ) {
-    return null;
-  }
-
-  const occurredAt = new Date(updatedAtMs).toISOString();
+  const profile = await readLegacyProfileName(vaultRoot);
+  if (!profile) return null;
   return {
-    displayName: displayName.data,
-    occurredAt,
+    ...profile,
     sourceRevision: hashOpaqueSourceRevision({
-      legacyProfileDisplayName: displayName.data,
+      legacyProfileDisplayName: profile.displayName,
       legacyProfilePath: "bank/profile.md",
-      legacyProfileUpdatedAt: occurredAt,
+      legacyProfileUpdatedAt: profile.occurredAt,
       projectionKind: "profile-name.v0",
       recordKey: HOSTED_VAULT_SHARE_PROFILE_NAME_RECORD_KEY,
     }),

@@ -146,8 +146,12 @@ landing; record the chosen posture here so the decision is reviewable.
   authority, material correction, new proof or outstanding enrichment uses
   ordinary immutable publication. A correction can publish the entire affected
   slice, including its verbatim pagination prefix. Historic evidence and receipts
-  remain available to audit, exports and Apple overlap verification. Storage can
-  grow with real changes and conservative fallbacks.
+  remain available to audit, exports and Apple overlap verification, except that
+  a one-time quiescent hosted pass may retire individual pre-repeat-elision
+  SMART raw files that nothing names and whose content a kept file on the same
+  connection holds (a search page with no resources needs no holder). Each retired batch keeps its manifest and gains a
+  `retired.json` listing the removed files. Storage can grow with real changes
+  and conservative fallbacks.
   Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
   replaces one terminal outcome so a redelivered run returns its original counts.
   During lookahead, encrypted snapshots carry a progress file and one file per

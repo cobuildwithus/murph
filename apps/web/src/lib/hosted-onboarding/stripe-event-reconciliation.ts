@@ -140,7 +140,7 @@ import {
   isHostedUsageCreditStripeRetryableError,
   reconcileHostedUsageCreditStripeEvent,
 } from "./usage-credit-stripe-reconciliation";
-import { signalHostedRuntimeRecheckRuntime } from "../hosted-orchestration/signal-runtime";
+import { signalHostedAllowanceRuntimeRecheck } from "../hosted-orchestration/signal-runtime";
 
 // Top-up reads use no SDK retries, hard per-request/KMS bounds, an aggregate
 // read-only preparation deadline, and a request-count ceiling. Keep the receipt
@@ -264,42 +264,7 @@ type HostedStripeEventProcessingResult = {
   welcomeEmailMemberId: string | null;
 };
 
-export async function recordHostedStripeEvent(input: {
-  event: Stripe.Event;
-  prisma: PrismaClient;
-}): Promise<{ duplicate: boolean; type: string }> {
-  const stripeCreatedAt = Number.isFinite(input.event.created)
-    ? new Date(input.event.created * 1000)
-    : new Date();
-
-  try {
-    await input.prisma.hostedStripeEvent.create({
-      data: {
-        attemptCount: 0,
-        eventId: input.event.id,
-        nextAttemptAt: new Date(),
-        receivedAt: new Date(),
-        status: HostedStripeEventStatus.pending,
-        stripeCreatedAt,
-        type: input.event.type,
-      },
-    });
-
-    return {
-      duplicate: false,
-      type: input.event.type,
-    };
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-      return {
-        duplicate: true,
-        type: input.event.type,
-      };
-    }
-
-    throw error;
-  }
-}
+export { recordHostedStripeEvent } from "./stripe-event-receipt";
 
 export async function dispatchDueHostedStripeEvents(input: {
   prisma: {
@@ -1975,7 +1940,7 @@ async function signalHostedBillingRuntimeRecheckIgnoringInactive(input: {
       deadlineMs: createHostedPostCommitDeadline(
         HOSTED_USAGE_CREDIT_RUNTIME_RECHECK_TIMEOUT_MS,
       ),
-      operation: (abortSignal) => signalHostedRuntimeRecheckRuntime({
+      operation: (abortSignal) => signalHostedAllowanceRuntimeRecheck({
         abortSignal,
         prisma: input.prisma,
         userId: input.userId,

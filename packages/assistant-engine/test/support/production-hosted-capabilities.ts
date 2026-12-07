@@ -52,7 +52,7 @@ export function createProductionHostedCapabilities() {
     actionApprovalPort: { read: unexpected, request: unexpected },
     assistantConfigurationTool: { request: unexpected },
     connectedApps: { request: unexpected },
-    clinicalRecordsConnectLinkTool: { createConnectLink: unexpected },
+    clinicalRecordsConnectLinkTool: { createConnectLink: unexpected, searchDirectory: unexpected },
     deviceTool: { request: unexpected },
     familyPlanTool: { request: unexpected },
     groupTool: { request: unexpected },

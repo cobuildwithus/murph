@@ -73,7 +73,7 @@ import {
   handleHostedOnboardingLinqWebhook,
   runHostedLinqMessageEditPreparedTransaction,
 } from "../src/lib/hosted-onboarding/webhook-service";
-import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
+import { hostedOnboardingError, isHostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 
 const secureBoxMocks = vi.hoisted(() => ({
   openHostedUserSecureBoxString: vi.fn(),
@@ -1807,11 +1807,41 @@ async function planHostedOnboardingLinqWebhook(
       prisma: input.prisma,
       threadId: context.summary.chatId,
     });
-  return planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
-    preparedThreadContainerCreation,
-    preparedThreadDeliveryRoute: preparedThreadContainerCreation,
-    ...input,
-  });
+  try {
+    return await planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
+      preparedThreadContainerCreation,
+      preparedThreadDeliveryRoute: preparedThreadContainerCreation,
+      ...input,
+    });
+  } catch (error) {
+    if (
+      isHostedOnboardingError(error)
+      && error.code === "HOSTED_THREAD_ROUTE_PREPARATION_REQUIRED"
+      && error.details?.preparationTarget === "inactive_linq_roster"
+      && input.inactiveRoster === undefined
+    ) {
+      const [inactiveRoster, retriedPreparation] = await Promise.all([
+        linqClient.getHostedLinqChatSummary({
+          chatId: context.summary.chatId,
+          timeoutMs: 1_500,
+        }).catch(() => null),
+        prepareThreadContainerCreationForTest({
+          accountLookupKey,
+          channel: "linq",
+          containerMemberId: "member_thread_container_123",
+          prisma: input.prisma,
+          threadId: context.summary.chatId,
+        }),
+      ]);
+      return planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
+        inactiveRoster,
+        preparedThreadContainerCreation: retriedPreparation,
+        preparedThreadDeliveryRoute: retriedPreparation,
+        ...input,
+      });
+    }
+    throw error;
+  }
 }
 
 function encodeThreadDeliveryRouteForTest(input: {

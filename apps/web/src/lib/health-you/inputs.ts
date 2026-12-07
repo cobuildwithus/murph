@@ -2,6 +2,7 @@ import "server-only";
 
 import { isStrengthSession, toLocalDayKey } from "@murphai/contracts";
 import {
+  isKnownLabUnit,
   normalizeMetricValue,
   normalizeUnit,
   resolveLabResultMetricDefinition,
@@ -552,35 +553,10 @@ function recordMetric(
   });
 }
 
-// Source-unit catalog entries may retain an arbitrary reporting unit. Only publish known physical units.
-const sourceLabUnits = new Set([
-  ...Object.values(fields)
-    .filter((f) => f.group === "blood")
-    .map((f) => normalizeUnit(f.unit)),
-  ...[
-    "mg/dL",
-    "nmol/L",
-    "ng/mL",
-    "mg/L",
-    "mcg/dL",
-    "µg/dL",
-    "pg/mL",
-    "mIU/L",
-    "µIU/mL",
-    "µmol/L",
-    "mmol/L",
-    "%",
-    "g/L",
-    "U/L",
-    "IU/L",
-    "10^9/L",
-    "10^3/uL",
-    "mL/min/1.73m2",
-  ].map(normalizeUnit),
-]);
+// Source-unit catalog entries may retain an arbitrary reporting unit. Only publish a unit the catalog can name.
 function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canonical: string | null) {
   if (row.normalizedValue === null || !Number.isFinite(row.normalizedValue) || !unit) return null;
-  if (!sourceLabUnits.has(unit) && normalizeUnit(canonical) !== unit) return null;
+  if (!isKnownLabUnit(unit) && normalizeUnit(canonical) !== unit) return null;
   // An unreadable range is no range: the lab's own flag still counts.
   const range = labReferenceBounds(row) ?? undefined;
   const { comparator } = row;
@@ -678,6 +654,51 @@ function appendLatestMarkers(
   }
 }
 
+/** Blood tests a urinalysis also reports, often under the same name on a report that covers both specimens. */
+const urinalysisNamesakes = new Set([
+  "albumin", "creatinine", "glucose", "hemoglobin", "red-blood-cell-count", "total-bilirubin", "total-protein",
+  "white-blood-cell-count",
+]);
+// A printed range only urine has: creatinine reaching past 10 mg/dL, glucose topping out under 50 mg/dL.
+const urineRanges: Record<string, (high: number) => boolean> = { creatinine: (high) => high > 10, glucose: (high) => high < 50 };
+/**
+ * A row of a blood test a urinalysis also reports stands for the blood test only as a reading Murph can read whose
+ * name doesn't say urine and whose printed range isn't one only urine has. A row it can't read (a dipstick word, a
+ * count per microscope field, a count its report's specimen rules out) stays off the test, so it never cancels the
+ * blood result filed beside it on the same report.
+ */
+function urinalysisRow(row: BrowserVaultLabResultRow, key: string, readable: boolean) {
+  if (!urinalysisNamesakes.has(key)) return false;
+  if (!readable || /\b(?:urine|urinary|urinalysis|ua|microalbumin)\b/iu.test(row.analyte)) return true;
+  const high = labReferenceBounds(row)?.high;
+  return high != null && (urineRanges[key]?.(high) ?? false);
+}
+
+type LabCandidate = { row: BrowserVaultLabResultRow; key: string; reading: ReturnType<typeof displayReading> };
+/**
+ * One day's reading a lab printed in two units, one of them the unit Murph reads it in: the copy converted from the
+ * other unit goes when it agrees to within 1% with a printed copy Murph can read (released, final, exact or past the
+ * same limit as it, in a unit it reads and from a specimen that counts), so its rounding never contradicts the
+ * printed copy.
+ */
+function convertedCopies(candidates: LabCandidate[]) {
+  const slot = ({ row, key }: LabCandidate) => [key, row.date, row.normalizedUnit, row.comparator ?? ""].join("|");
+  const converted = (row: BrowserVaultLabResultRow) =>
+    row.unit !== null && normalizeUnit(row.unit) !== normalizeUnit(row.normalizedUnit);
+  const printed = new Map<string, number[]>();
+  for (const candidate of candidates) {
+    if (!candidate.reading || converted(candidate.row)) continue;
+    const values = printed.get(slot(candidate)) ?? [];
+    values.push(candidate.reading.value);
+    printed.set(slot(candidate), values);
+  }
+  return new Set(candidates.filter((candidate) => {
+    const value = candidate.row.normalizedValue;
+    return value !== null && converted(candidate.row)
+      && (printed.get(slot(candidate)) ?? []).some((v) => Math.abs(v - value) <= Math.abs(v) / 100);
+  }));
+}
+
 type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
 /**
  * Murph's typical range for a result, only where its lab printed no range at all, readable or not. A result the lab
@@ -694,6 +715,29 @@ function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, u
   { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" });
 }
 
+type LabEntry = LabCandidate & { marker: string; unit: string | null; observation: Observation; modelKey: string };
+/** A result's draw for its marker, and what the Blood page shows of it when Murph can read it. */
+function addLabDraw(entry: LabEntry, byMarker: Map<string, LabDraw[]>, display: Map<LabDraw, MarkerInput>, member: Member) {
+  const { row, key, reading, marker, unit, observation, modelKey } = entry;
+  const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
+  const group = byMarker.get(key) ?? [];
+  group.push(draw);
+  byMarker.set(key, group);
+  if (!reading) return;
+  const typical = typicalFor(row, key, reading.value, unit, member);
+  display.set(draw, {
+    date: row.date,
+    key,
+    analyte: labs[marker]?.[0] ?? marker,
+    label: youLabel(marker) ?? youLabel(key)!,
+    ...reading,
+    ...(typical && { typical }),
+    ...(draw.collected && { collected: draw.collected }),
+    system: markerSystem(marker),
+    modelKey,
+  });
+}
+
 function readLabs(
   rows: BrowserVaultLabResultRow[],
   from: string,
@@ -705,6 +749,7 @@ function readLabs(
 ) {
   const byMarker = new Map<string, LabDraw[]>();
   const display = new Map<LabDraw, MarkerInput>();
+  const candidates: LabEntry[] = [];
   let hasRecentLabReport = false;
   for (const row of rows) {
     if (!day(row.date) || row.date > asOf) continue;
@@ -717,26 +762,16 @@ function readLabs(
     if (observation.status !== "pending") hasRecentLabReport = true;
     // Keep the existing scoring and marker horizon, independently of report recency.
     if (!def || row.date < from) continue;
-    labRows.push(observation);
     const modelKey = labFactorKey(marker, unit, row);
     const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
-    const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
-    const group = byMarker.get(def.key) ?? [];
-    group.push(draw);
-    byMarker.set(def.key, group);
-    if (!reading) continue;
-    const typical = typicalFor(row, def.key, reading.value, unit, member);
-    display.set(draw, {
-      date: row.date,
-      key: def.key,
-      analyte: labs[marker]?.[0] ?? marker,
-      label: youLabel(marker) ?? youLabel(def.key)!,
-      ...reading,
-      ...(typical && { typical }),
-      ...(draw.collected && { collected: draw.collected }),
-      system: markerSystem(marker),
-      modelKey,
-    });
+    if (!urinalysisRow(row, def.key, reading !== null))
+      candidates.push({ row, key: def.key, reading, marker, unit, observation, modelKey });
+  }
+  const copies = convertedCopies(candidates);
+  for (const entry of candidates) {
+    if (copies.has(entry)) continue;
+    labRows.push(entry.observation);
+    addLabDraw(entry, byMarker, display, member);
   }
   appendLatestMarkers(byMarker, display, markers);
   return hasRecentLabReport;

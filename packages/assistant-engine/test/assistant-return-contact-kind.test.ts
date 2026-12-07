@@ -106,7 +106,7 @@ describe('assistant return contact kind', () => {
     }))
     const hostedToolContext = createAssistantHostedToolContext({
       executionContext: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-clinical-records-link',
         userEnvKeys: [],
       },
@@ -140,7 +140,7 @@ describe('assistant return contact kind', () => {
       .mockResolvedValueOnce(connectLink)
     const hostedToolContext = createAssistantHostedToolContext({
       executionContext: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-clinical-records-retry',
         userEnvKeys: [],
       },

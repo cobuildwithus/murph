@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   assertClinicalProcessorAdmission: vi.fn(),
   hasClinicalProcessorApprovals: vi.fn(),
   lockHostedMemberRow: vi.fn(),
-  unwrapHostedDomainRootForWeb: vi.fn(),
+  readActiveHostedDomainRootEnvelopeOrThrow: vi.fn(),
   unwrapHostedDomainRootForWebByRootKeyId: vi.fn(),
   readHostedExecutionControlClientIfConfigured: vi.fn(),
   appendHostedMailboxEnvelopeWithPreparedCryptoTx: vi.fn(),
@@ -54,7 +54,7 @@ vi.mock("@/src/lib/hosted-onboarding/shared", () => ({
   lockHostedMemberRow: mocks.lockHostedMemberRow,
 }));
 vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => ({
-  unwrapHostedDomainRootForWeb: mocks.unwrapHostedDomainRootForWeb,
+  readActiveHostedDomainRootEnvelopeOrThrow: mocks.readActiveHostedDomainRootEnvelopeOrThrow,
   unwrapHostedDomainRootForWebByRootKeyId: mocks.unwrapHostedDomainRootForWebByRootKeyId,
 }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({
@@ -169,7 +169,7 @@ describe("Apple Health clinical records companion intake and runtime handoff", (
     mocks.assertClinicalProcessorAdmission.mockResolvedValue(undefined);
     mocks.hasClinicalProcessorApprovals.mockResolvedValue(true);
     mocks.lockHostedMemberRow.mockResolvedValue(undefined);
-    mocks.unwrapHostedDomainRootForWeb.mockResolvedValue({ envelope: { rootKeyId: "rk_1" }, rootKey: ROOT_KEY });
+    mocks.readActiveHostedDomainRootEnvelopeOrThrow.mockResolvedValue({ rootKeyId: "rk_1" });
     mocks.unwrapHostedDomainRootForWebByRootKeyId.mockResolvedValue({ rootKey: ROOT_KEY });
     mocks.readHostedExecutionControlClientIfConfigured.mockReturnValue(storageClient);
     mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx.mockResolvedValue(undefined);

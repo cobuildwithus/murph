@@ -17,6 +17,7 @@ import {
   toHostedBrowserDeviceSyncSidebarConnection,
   type HostedBrowserDeviceSyncConnection,
 } from "./public-connection";
+import { readStoredMetadata } from "./prisma-store/connection-records";
 import { PrismaHostedConnectionStore } from "./prisma-store/connections";
 import {
   PrismaHostedConnectionSourceStore,
@@ -69,13 +70,14 @@ export async function buildHostedDeviceSyncSidebarStatusResponse(input: {
 
 export async function buildHostedDeviceSyncSettingsSurfaceResponse(input: {
   connectTargets?: readonly HostedDeviceSyncSettingsConnectTarget[];
+  catalog?: boolean;
   memberId: string;
   publicBaseUrl: string | null;
 }): Promise<HostedDeviceSyncSettingsResponse> {
   return {
     generatedAt: new Date().toISOString(),
     ok: true,
-    sources: await buildHostedDeviceSyncSettingsSourcesForMember(input),
+    sources: input.catalog ? await buildHostedDeviceSyncSidebarSourcesForMember(input) : await buildHostedDeviceSyncSettingsSourcesForMember(input),
   };
 }
 
@@ -105,6 +107,8 @@ async function buildHostedDeviceSyncSettingsSourcesForMember(input: {
 }
 
 async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
+  catalog?: boolean;
+  connectTargets?: readonly HostedDeviceSyncSettingsConnectTarget[];
   memberId: string;
   publicBaseUrl: string | null;
 }) {
@@ -115,7 +119,7 @@ async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
       userId: input.memberId,
     },
     orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-    ...hostedSidebarDeviceSyncConnectionRecordArgs,
+    select: { ...hostedSidebarDeviceSyncConnectionRecordArgs.select, ...(input.catalog && { metadataJson: true }) },
   });
   const connectionSources = await new PrismaHostedConnectionSourceStore(prisma)
     .listConnectionSourcesForConnections(
@@ -123,9 +127,11 @@ async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
     );
 
   return buildSettingsSources({
-    browserConnections: connectionRecords.map((connection) =>
-      toHostedBrowserDeviceSyncSidebarConnection(connection, env.routingIndexKey)
-    ),
+    browserConnections: connectionRecords.map(connection => ({
+      ...toHostedBrowserDeviceSyncSidebarConnection(connection, env.routingIndexKey),
+      ...(input.catalog && { metadata: readStoredMetadata(connection.metadataJson) }),
+    })),
+    connectTargets: input.connectTargets,
     connectionSources,
     publicBaseUrl: input.publicBaseUrl,
     routingIndexKey: env.routingIndexKey,

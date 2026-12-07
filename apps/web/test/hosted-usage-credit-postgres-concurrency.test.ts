@@ -15,6 +15,8 @@ const usageCreditFinancialStripeMocks = vi.hoisted(() => ({
   stripe: {
     checkout: {
       sessions: {
+        create: vi.fn(),
+        list: vi.fn(),
         retrieve: vi.fn(),
         listLineItems: vi.fn(),
       },
@@ -5242,7 +5244,7 @@ describe.skipIf(!runPostgresConcurrencyProof)(
       }
     });
 
-    it("detaches a terminal unbound automatic-refill failure under the migrated constraint", async () => {
+    it("frees a refill failure's slot before payer deletion detaches it under the migrated constraint", async () => {
       const fixtureId = randomUUID();
       const beneficiaryMemberId = `member_refill_failure_beneficiary_${fixtureId}`;
       const payerMemberId = `member_refill_failure_payer_${fixtureId}`;
@@ -5251,7 +5253,23 @@ describe.skipIf(!runPostgresConcurrencyProof)(
       const periodStartedAt = new Date("2026-08-01T00:00:00.000Z");
       const periodEndsAt = new Date("2026-09-01T00:00:00.000Z");
       const failedAt = new Date("2026-08-10T12:00:00.000Z");
+      const deletedAt = new Date(failedAt.getTime() + 1_000);
       const observer = createPrismaClient({ databaseUrl, poolMax: 1 });
+      const readReservation = () => observer.$transaction(async (tx) => {
+        const lockedBeneficiary = await lockHostedUsageCreditBeneficiaryTx({
+          beneficiaryMemberId,
+          tx,
+        });
+        return readHostedUsageCreditGrantCapacityTx({
+          expectedPurchaseId: purchaseId,
+          lockedBeneficiary,
+          tx,
+        });
+      }, transactionOptions);
+      setHostedSecureBoxStringTestCodecForTests({
+        decrypt: (input) => input.value,
+        encrypt: (input) => input.value,
+      });
 
       try {
         await observer.hostedMember.createMany({
@@ -5293,10 +5311,13 @@ describe.skipIf(!runPostgresConcurrencyProof)(
             offerCode: "usage_5_usd",
             payerMemberId,
             status: HostedUsageCreditPurchaseStatus.payment_failed,
-            stripeCustomerIdEncrypted: `encrypted-customer:${fixtureId}`,
-            stripeCustomerLookupKey: `customer-lookup:${fixtureId}`,
+            stripeCustomerIdEncrypted: `cus_refill_${fixtureId}`,
+            stripeCustomerLookupKey: requireHostedUsageCreditLookupKey(
+              createHostedStripeCustomerLookupKey(`cus_refill_${fixtureId}`),
+              "customer",
+            ),
             stripeLiveMode: false,
-            stripePriceIdEncrypted: `encrypted-price:${fixtureId}`,
+            stripePriceIdEncrypted: `price_refill_${fixtureId}`,
             stripePriceLookupKey: `price-lookup:${fixtureId}`,
             terminalAt: failedAt,
           },
@@ -5305,16 +5326,64 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           data: { suspendedAt: failedAt },
           where: { id: payerMemberId },
         });
-
-        await observer.$transaction(async (tx) => {
-          await cancelHostedGroupSponsorshipsForPayerAccountDeletionTx({
-            now: new Date(failedAt.getTime() + 1_000),
+        await expect(readReservation()).resolves.toMatchObject({
+          expectedPurchaseOwnsReservation: true,
+        });
+        await observer.$transaction(
+          (tx) => cancelHostedGroupSponsorshipsForPayerAccountDeletionTx({
+            now: deletedAt,
             payerMemberIds: [payerMemberId],
             tx,
+          }),
+          transactionOptions,
+        );
+        // A failure that still holds its slot is never detached.
+        await expect(observer.$transaction(
+          (tx) => assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
+            memberIds: [payerMemberId],
+            now: deletedAt,
+            prisma: tx,
+          }),
+          transactionOptions,
+        )).rejects.toMatchObject({
+          code: "ACCOUNT_DELETION_USAGE_CREDIT_UNRESOLVED",
+        });
+
+        // The frozen period end lies weeks beyond Stripe's 24-hour Session
+        // lifetime: Stripe rejects the replay and the list proves absence.
+        usageCreditFinancialStripeMocks.stripe.checkout.sessions.create
+          .mockReset()
+          .mockRejectedValueOnce(Object.assign(
+            new Error("expires_at must be less than 24 hours from now"),
+            {
+              rawType: "invalid_request_error",
+              statusCode: 400,
+              type: "StripeInvalidRequestError",
+            },
+          ));
+        usageCreditFinancialStripeMocks.stripe.checkout.sessions.list
+          .mockReset()
+          .mockResolvedValueOnce({
+            data: [],
+            has_more: false,
+            object: "list",
+            url: "/v1/checkout/sessions",
           });
+        await closeHostedUsageCreditPurchasesForAccountDeletion({
+          memberIds: [payerMemberId],
+          now: deletedAt,
+          prisma: observer,
+        });
+        expect(
+          usageCreditFinancialStripeMocks.stripe.checkout.sessions.list,
+        ).toHaveBeenCalledWith(expect.objectContaining({
+          customer: `cus_refill_${fixtureId}`,
+        }));
+
+        await observer.$transaction(async (tx) => {
           await assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
             memberIds: [payerMemberId],
-            now: new Date(failedAt.getTime() + 1_000),
+            now: deletedAt,
             prisma: tx,
           });
           await tx.hostedMember.delete({ where: { id: payerMemberId } });
@@ -5323,6 +5392,7 @@ describe.skipIf(!runPostgresConcurrencyProof)(
         await expect(observer.hostedUsageCreditPurchase.findUniqueOrThrow({
           select: {
             beneficiaryMemberId: true,
+            grantSlotReleasedAt: true,
             payerMemberId: true,
             status: true,
             stripeChargeLookupKey: true,
@@ -5332,13 +5402,19 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           where: { id: purchaseId },
         })).resolves.toEqual({
           beneficiaryMemberId,
+          grantSlotReleasedAt: deletedAt,
           payerMemberId: null,
           status: HostedUsageCreditPurchaseStatus.payment_failed,
           stripeChargeLookupKey: null,
           stripeCheckoutSessionLookupKey: null,
           stripePaymentIntentLookupKey: null,
         });
+        await expect(readReservation()).resolves.toMatchObject({
+          expectedPurchaseOwnsReservation: false,
+          state: "available",
+        });
       } finally {
+        setHostedSecureBoxStringTestCodecForTests(null);
         await observer.hostedUsageCreditPurchase.deleteMany({
           where: { id: purchaseId },
         }).catch(() => undefined);
@@ -5349,6 +5425,160 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           where: { id: { in: [beneficiaryMemberId, payerMemberId] } },
         }).catch(() => undefined);
         await observer.$disconnect();
+      }
+    });
+
+    it("frees a delayed Checkout payment's slot when Stripe reports it failed", async () => {
+      const fixture = await createUsageCreditFixture({ crossOwner: true });
+      const failedAt = new Date("2026-07-16T12:40:00.000Z");
+      const sessionId = `cs_async_${randomUUID()}`;
+      const paymentIntentId = `pi_async_${randomUUID()}`;
+      const customerId = `cus_async_${randomUUID()}`;
+      const priceId = `price_async_${randomUUID()}`;
+      const successUrl = new URL("https://example.test/settings");
+      successUrl.searchParams.set("usageFamily", "return");
+      successUrl.searchParams.set("usageMember", fixture.beneficiaryMemberId);
+      const readCapacity = () => fixture.observer.$transaction(async (tx) => {
+        const lockedBeneficiary = await lockHostedUsageCreditBeneficiaryTx({
+          beneficiaryMemberId: fixture.beneficiaryMemberId,
+          tx,
+        });
+        return readHostedUsageCreditGrantCapacityTx({
+          expectedPurchaseId: fixture.purchaseId,
+          lockedBeneficiary,
+          tx,
+        });
+      }, transactionOptions);
+      setHostedSecureBoxStringTestCodecForTests({
+        decrypt: (input) => input.value,
+        encrypt: (input) => input.value,
+      });
+      try {
+        const purchase = await fixture.observer.hostedUsageCreditPurchase.update({
+          data: {
+            checkoutSuccessUrl: successUrl.href,
+            status: HostedUsageCreditPurchaseStatus.payment_pending,
+            stripeCheckoutSessionIdEncrypted: sessionId,
+            stripeCheckoutSessionLookupKey:
+              createHostedStripeCheckoutSessionLookupKey(sessionId),
+            stripeCustomerIdEncrypted: customerId,
+            stripeCustomerLookupKey: requireHostedUsageCreditLookupKey(
+              createHostedStripeCustomerLookupKey(customerId), "customer",
+            ),
+            stripePriceIdEncrypted: priceId,
+            stripePriceLookupKey: requireHostedUsageCreditLookupKey(
+              createHostedStripePriceLookupKey(priceId), "price",
+            ),
+          },
+          where: { id: fixture.purchaseId },
+        });
+        await seedActivePurchaseGrantFragments({ count: 31, fixture });
+        await expect(readCapacity()).resolves.toEqual({
+          expectedPurchaseOwnsReservation: true,
+          state: "at_capacity",
+        });
+
+        const metadata = {
+          policyVersion: purchase.checkoutRequestPolicyVersion,
+          purchaseId: purchase.id,
+          purpose: "hosted_usage_credit",
+        };
+        const session = defineStripeFixture<Stripe.Checkout.Session>({
+          adaptive_pricing: { enabled: false },
+          amount_subtotal: 500,
+          amount_total: 500,
+          cancel_url: purchase.checkoutCancelUrl,
+          client_reference_id: purchase.id,
+          currency: "usd",
+          customer: customerId,
+          expires_at: Math.floor(purchase.checkoutExpiresAt.getTime() / 1000),
+          id: sessionId,
+          livemode: false,
+          metadata,
+          mode: "payment",
+          object: "checkout.session",
+          payment_intent: paymentIntentId,
+          payment_status: "unpaid",
+          status: "complete",
+          success_url: purchase.checkoutSuccessUrl,
+        });
+        usageCreditFinancialStripeMocks.stripe.checkout.sessions.retrieve
+          .mockReset()
+          .mockResolvedValue(session);
+        usageCreditFinancialStripeMocks.stripe.checkout.sessions.listLineItems
+          .mockReset()
+          .mockResolvedValue({
+            data: [{ quantity: 1, price: { id: priceId } }],
+            has_more: false,
+            object: "list",
+            url: "/v1/checkout/sessions/line_items",
+          });
+        usageCreditFinancialStripeMocks.stripe.paymentIntents.retrieve
+          .mockReset()
+          .mockResolvedValue(defineStripeFixture<Stripe.PaymentIntent>({
+            amount: 500,
+            amount_received: 0,
+            currency: "usd",
+            customer: customerId,
+            id: paymentIntentId,
+            latest_charge: null,
+            livemode: false,
+            metadata,
+            object: "payment_intent",
+            status: "requires_payment_method",
+          }));
+        const event = defineStripeFixture<Stripe.Event>({
+          created: Math.floor(failedAt.getTime() / 1000),
+          data: { object: session },
+          id: `evt_async_${randomUUID()}`,
+          livemode: false,
+          object: "event",
+          type: "checkout.session.async_payment_failed",
+        });
+
+        await expect(reconcileHostedUsageCreditStripeEvent({
+          event,
+          prisma: fixture.secondClient,
+        })).resolves.toMatchObject({ granted: false, handled: true });
+        const failed =
+          await fixture.observer.hostedUsageCreditPurchase.findUniqueOrThrow({
+            select: {
+              grantSlotReleasedAt: true,
+              reconciliationVersion: true,
+              status: true,
+              terminalAt: true,
+            },
+            where: { id: purchase.id },
+          });
+        expect(failed).toEqual({
+          grantSlotReleasedAt: expect.any(Date),
+          reconciliationVersion: 1n,
+          status: HostedUsageCreditPurchaseStatus.payment_failed,
+          terminalAt: failedAt,
+        });
+        await expect(readCapacity()).resolves.toEqual({
+          expectedPurchaseOwnsReservation: false,
+          state: "available",
+        });
+
+        await reconcileHostedUsageCreditStripeEvent({
+          event,
+          prisma: fixture.secondClient,
+        });
+        await expect(
+          fixture.observer.hostedUsageCreditPurchase.findUniqueOrThrow({
+            select: {
+              grantSlotReleasedAt: true,
+              reconciliationVersion: true,
+              status: true,
+              terminalAt: true,
+            },
+            where: { id: purchase.id },
+          }),
+        ).resolves.toEqual(failed);
+      } finally {
+        setHostedSecureBoxStringTestCodecForTests(null);
+        await cleanupUsageCreditFixture(fixture);
       }
     });
 

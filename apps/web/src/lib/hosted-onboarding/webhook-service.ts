@@ -342,7 +342,7 @@ async function handleHostedOnboardingLinqWebhookInternal(input: {
     eventId = event.event_id;
     eventType = event.event_type;
     eventWebhookVersion = event.webhook_version ?? null;
-    await observeHostedLinqGroupRiskWebhook({ event, prisma: input.prisma, signal: input.signal });
+    await observeHostedLinqGroupRiskWebhook({ event, prisma: input.prisma, signal: input.signal, scheduleAfterResponse: input.scheduleAfterResponse });
     const earlyResponse = await handleHostedLinqEarlyWebhook(event, input.prisma);
     messagePartsInspection = inspectHostedLinqMessageReceivedParts(event);
     let affirmativeReaction = false;
@@ -609,6 +609,7 @@ async function handleHostedOnboardingLinqWebhookInternal(input: {
                   : {}),
                 instantStartAllowed,
                 preparedGameInvite: preparation.preparedGameInvite,
+                inactiveRoster: planningResolution.requestLocalGroupRoster?.observation ?? preparation.inactiveRoster,
                 pendingGroupParticipantMemberIds:
                   planningResolution.pendingGroupParticipantMemberIds ?? null,
                 pendingGroupRosterRejection:
@@ -677,7 +678,7 @@ async function handleHostedOnboardingLinqWebhookInternal(input: {
               });
             }
           },
-          prepare: async ({ attempt }) => {
+          prepare: async ({ attempt, retryTarget }) => {
             const preparation = await prepareHostedLinqThreadRoutingCrypto({
               requirePrivateRouting: attempt > 0,
               ...(attempt === 0 && directPreparationMemberId
@@ -703,6 +704,14 @@ async function handleHostedOnboardingLinqWebhookInternal(input: {
             });
             if (planningEvent.event_type === "message.received") {
               const gameContext = resolveHostedOnboardingLinqMessageContext(planningEvent);
+              if (retryTarget === "inactive_linq_roster") {
+                preparation.inactiveRoster = await getHostedLinqChatSummary({
+                  chatId: gameContext.summary.chatId, timeoutMs: 1_500, signal: input.signal,
+                }).catch((error: unknown) => {
+                  if (input.signal?.aborted) throw error;
+                  return null;
+                });
+              }
               if (!gameContext.summary.isFromMe && gameContext.messageEvent.data.chat?.is_group) preparation.preparedGameInvite =
                 await prepareGameChatInvite(gameContext.summary.text ?? "", gameContext.summary.chatId);
             }
@@ -2428,6 +2437,7 @@ type HostedDirectTelegramRoutingCryptoPreparation =
   | HostedDirectTelegramMemberRoutingCryptoPreparation;
 
 interface HostedThreadRoutingCryptoPreparation {
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
   preparedGroupLineMove?: PreparedHostedLinqGroupMoveIngress;
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
   directMailboxPreparationFailure?: unknown;
@@ -3028,6 +3038,10 @@ export async function runHostedLinqMessageEditPreparedTransaction(input: {
   );
 }
 
+function readHostedPreparationRetryTarget(error: { details?: Record<string, unknown> }): unknown {
+  return error.details?.preparationTarget;
+}
+
 async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
   plan: (input: {
     preparation: HostedThreadRoutingCryptoPreparation;
@@ -3035,9 +3049,11 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
   }) => Promise<TResult>;
   prepare: (input: {
     attempt: number;
+    retryTarget?: unknown;
   }) => Promise<HostedThreadRoutingCryptoPreparation>;
   prisma: PrismaClient;
 }): Promise<TResult> {
+  let retryTarget: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let preparation: HostedThreadRoutingCryptoPreparation = {};
     const preparationFailures: unknown[] = [];
@@ -3049,7 +3065,7 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
         (transaction) => input.plan({ preparation, transaction }),
         async () => {
           try {
-            preparation = await input.prepare({ attempt });
+            preparation = await input.prepare({ attempt, retryTarget });
             if (preparation.pendingGroupSetupPreparationFailure !== undefined) {
               pendingGroupSetupPreparationFailure =
                 preparation.pendingGroupSetupPreparationFailure;
@@ -3112,6 +3128,7 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
         && isHostedOnboardingError(error)
         && HOSTED_THREAD_ROUTING_PREPARATION_RETRY_CODES.has(error.code)
       ) {
+        retryTarget = readHostedPreparationRetryTarget(error);
         logHostedOnboardingDiagnostic(
           "hosted-onboarding.webhook.thread-routing-preparation-retry",
           {
