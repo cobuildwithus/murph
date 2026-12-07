@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { assistantVoiceOptions, resolveAssistantVoiceOptionElevenLabsVoiceId } from '@murphai/contracts'
 import { generateElevenLabsVoiceMemoAudio } from '@murphai/operator-config/elevenlabs-runtime'
+import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 
 import {
   createVoiceMemoToolRuntimeFromEnv,
@@ -589,5 +590,35 @@ describe('executeGenerateSongTool', () => {
       rpcSuccess: true,
       rpcText: 'generated song attached to the final response',
     })
+  })
+
+  it('surfaces ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED cleanly without claiming an upload failure', async () => {
+    const generateAndUpload = vi.fn<
+      LinqVoiceMemoRuntime['generateAndUpload']
+    >(async () => {
+      throw new VaultCliError(
+        'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED',
+        'Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again. Starter text chat still works within its remaining allowance.',
+        { retryable: false, status: 403 },
+      )
+    })
+    const runtime = createLinqRuntime(generateAndUpload, {
+      modelId: null,
+      voiceId: null,
+    })
+
+    const result = await executeGenerateSongTool({
+      args: {
+        durationSeconds: 15,
+        instrumental: false,
+        prompt: 'A bright morning walk theme.',
+      },
+      runtime,
+    })
+
+    expect(result.rpcSuccess).toBe(false)
+    expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+    expect(result.rpcText).toContain('https://www.withmurph.ai/settings#subscription')
+    expect(result.rpcText).not.toContain('upload failed')
   })
 })

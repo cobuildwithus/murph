@@ -955,6 +955,53 @@ describe('assistant physical notes', () => {
       }
     },
   )
+
+  it('reports HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED as permission_denied with upgrade guidance instead of pending', async () => {
+    const vaultRoot = await createPhysicalNoteVault()
+    const send = vi.fn(async () => {
+      throw Object.assign(new Error('Physical notes require a subscription.'), {
+        code: 'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED',
+        retryable: false,
+        status: 403,
+      })
+    })
+
+    const result = await executeMurphDynamicToolRequest({
+      authorizeAcceptedMessageTarget: authorizeApprovalInput,
+      deliveryContextOrdinal: 0,
+      env: {},
+      fetchImpl: fetch,
+      hostedToolContext: createHostedToolContext({
+        physicalNotes: { send },
+        privateImageUrlPublisher: {
+          publishPrivateImageUrl: async () => ({
+            expiresAt: '2027-08-01T00:00:00.000Z',
+            url: 'https://private-media.example.test/note',
+          }),
+        },
+      }),
+      nextUsageOrdinal: () => 1,
+      progressDelivery: null,
+      request: {
+        imageRef: IMAGE_REF,
+        imageSha256: IMAGE_SHA256,
+        kind: 'send-physical-note',
+        messageRef: APPROVAL_INPUT_ID,
+        recipient: RECIPIENT,
+      },
+      vaultRoot,
+    })
+
+    expect(result.rpcResult.success).toBe(false)
+    expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+    const payload = JSON.parse(result.rpcResult.contentItems[0]?.text ?? '{}') as {
+      note?: string
+      status?: string
+    }
+    expect(payload.status).toBe('permission_denied')
+    expect(payload.note).toContain('https://www.withmurph.ai/settings#subscription')
+    expect(payload.note).toContain('require a subscription')
+  })
 })
 
 async function createPhysicalNoteVault(): Promise<string> {

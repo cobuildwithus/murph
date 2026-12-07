@@ -205,6 +205,35 @@ test('detailed SDK wrapping preserves bounded HTTP diagnostics', async () => {
   expect(fetchImplementation).toHaveBeenCalledTimes(1)
 })
 
+test('music generation maps MURPH_MUSIC_SUBSCRIPTION_REQUIRED 403 to a non-retryable subscription error', async () => {
+  const fetchImplementation = vi.fn(async () => Response.json({
+    detail: {
+      code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+      message: 'Song generation requires a subscription.',
+      status: 'subscription_required',
+    },
+  }, { status: 403 }))
+  await expect(generateElevenLabsMusic({
+    apiKey: 'elevenlabs-key',
+    durationMs: 30_000,
+    fetchImplementation,
+    forceInstrumental: false,
+    modelId: 'music_v2_5',
+    outputFormat: 'mp3_48000_192',
+    prompt: 'Upbeat original walk song',
+  })).rejects.toMatchObject({
+    code: 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED',
+    context: {
+      failureStage: 'http',
+      providerErrorCode: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+      retryable: false,
+      status: 403,
+    },
+    message: expect.stringContaining('https://www.withmurph.ai/settings#subscription'),
+  })
+  expect(fetchImplementation).toHaveBeenCalledTimes(1)
+})
+
 test.each([
   ['empty', new Uint8Array()],
   ['ID3 metadata only', speechAudio.subarray(0, 45)],

@@ -320,16 +320,19 @@ async function sendTelegramVoiceMemoDelivery(input: {
       voiceMemoRuntimeDependencies,
     )
   } catch (error) {
-    const preparationFallbackText = fallbackText
-      ? composeVoiceMemoFallbackText(text, fallbackText)
-      : text
-    if (!preparationFallbackText) {
+    const fallback = resolveTelegramVoiceMemoPreparationFallback({
+      error,
+      fallbackText,
+      idempotencyKey: input.idempotencyKey ?? null,
+      text,
+    })
+    if (!fallback) {
       throw error
     }
     const deliveredFallback = await sendTelegramTextDelivery({
       dependencies: input.dependencies,
-      idempotencyKey: fallbackText ? null : input.idempotencyKey ?? null,
-      message: preparationFallbackText,
+      idempotencyKey: fallback.idempotencyKey,
+      message: fallback.message,
       replyToMessageId: input.replyToMessageId ?? null,
       target: input.candidate.target,
     })
@@ -469,6 +472,33 @@ async function sendTelegramTextDelivery(input: {
         },
         input.dependencies.signal ? { signal: input.dependencies.signal } : {},
       )
+}
+
+function resolveTelegramVoiceMemoPreparationFallback(input: {
+  error: unknown
+  fallbackText: string | null
+  idempotencyKey: string | null
+  text: string | null
+}): { idempotencyKey: string | null; message: string } | null {
+  if (
+    input.error instanceof VaultCliError &&
+    input.error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED'
+  ) {
+    return {
+      idempotencyKey: input.idempotencyKey,
+      message: input.error.message,
+    }
+  }
+  const message = input.fallbackText
+    ? composeVoiceMemoFallbackText(input.text, input.fallbackText)
+    : input.text
+  if (!message) {
+    return null
+  }
+  return {
+    idempotencyKey: input.fallbackText ? null : input.idempotencyKey,
+    message,
+  }
 }
 
 function summarizeTelegramVoiceMemoDelivery(input: {

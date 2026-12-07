@@ -20,7 +20,10 @@ import {
   resolveElevenLabsModelId,
   resolveElevenLabsVoiceId,
 } from '@murphai/operator-config/elevenlabs-runtime'
-import { describeVaultCliFailure } from '@murphai/operator-config/vault-cli-errors'
+import {
+  describeVaultCliFailure,
+  VaultCliError,
+} from '@murphai/operator-config/vault-cli-errors'
 
 import { normalizeNullableString } from '../assistant/shared.js'
 import { createManagedLinqVoiceMemoRuntimeFromEnv } from './managed-voice-memo-runtime.js'
@@ -335,6 +338,16 @@ async function executeGeneratedVoiceMemo(input: {
   } catch (error) {
     if (isAbortError(error)) {
       throw error
+    }
+    if (
+      error instanceof VaultCliError &&
+      error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED'
+    ) {
+      return {
+        failureDiagnostic: toolFailureDiagnostic('authority_rejected', error),
+        rpcSuccess: false,
+        rpcText: error.message,
+      }
     }
     return {
       failureDiagnostic: toolFailureDiagnostic('handler_exception', error),

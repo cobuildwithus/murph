@@ -2901,15 +2901,7 @@ async function executeSendPhysicalNoteDynamicTool(
         )
     }
   } catch (error) {
-    return toolTextResult(
-      false,
-      JSON.stringify({
-        note:
-          'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
-        status: 'pending',
-      }),
-      'handler_exception', error,
-    )
+    return buildPhysicalNoteSendExceptionResult(error)
   }
 }
 
@@ -3039,35 +3031,7 @@ async function executeCreatePhoneCallDynamicTool(
       phoneCallStartFailureReason(result.status),
     )
   } catch (error) {
-    if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
-      return toolTextResult(
-        false,
-        'the group phone call could not be started for the selected participant',
-        'authority_rejected',
-      )
-    }
-    if (scheduledScope) {
-      if (isHostedAssistantNotificationRouteRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because the conversation route for reporting its result was unavailable. Nothing retries on its own. Tell the requester the call did not happen and ask them to reschedule it.',
-          'unavailable',
-        )
-      }
-      if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
-          'unavailable',
-        )
-      }
-      return toolTextResult(
-        false,
-        'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
-        'handler_exception', error,
-      )
-    }
-    return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+    return buildCreatePhoneCallExceptionResult(error, scheduledScope)
   }
 }
 
@@ -7637,6 +7601,10 @@ const HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED_CODE =
   'HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED'
 const HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED_CODE =
   'HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED'
+const HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED'
+const HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED'
 
 function isHostedGroupPhoneCallRequesterActivationRequiredError(
   error: unknown,
@@ -7646,6 +7614,95 @@ function isHostedGroupPhoneCallRequesterActivationRequiredError(
   }
   const code = (error as { code?: unknown }).code
   return code === HOSTED_GROUP_PHONE_CALL_REQUESTER_ACTIVATION_REQUIRED_CODE
+}
+
+function isHostedPhoneCallSubscriptionRequiredError(
+  error: unknown,
+): boolean {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const code = (error as { code?: unknown }).code
+  return code === HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function isHostedPhysicalNoteSubscriptionRequiredError(
+  error: unknown,
+): boolean {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const code = (error as { code?: unknown }).code
+  return code === HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function buildPhysicalNoteSendExceptionResult(
+  error: unknown,
+): MurphDynamicToolExecutionResult {
+  if (isHostedPhysicalNoteSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      JSON.stringify({
+        note:
+          'Physical notes require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask to send the note again. Starter text chat still works within its remaining allowance.',
+        status: 'permission_denied',
+      }),
+      'authority_rejected',
+    )
+  }
+  return toolTextResult(
+    false,
+    JSON.stringify({
+      note:
+        'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
+      status: 'pending',
+    }),
+    'handler_exception', error,
+  )
+}
+
+function buildCreatePhoneCallExceptionResult(
+  error: unknown,
+  scheduledScope: unknown,
+): MurphDynamicToolExecutionResult {
+  if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
+    return toolTextResult(
+      false,
+      'the group phone call could not be started for the selected participant',
+      'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      scheduledScope
+        ? 'No phone call was started for this scheduled occurrence because phone calls require a subscription. Nothing retries on its own. Tell the requester to start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription and reschedule the call.'
+        : 'Phone calls require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the call again. Starter text chat still works within its remaining allowance.',
+      'authority_rejected',
+    )
+  }
+  if (scheduledScope) {
+    if (isHostedAssistantNotificationRouteRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because the conversation route for reporting its result was unavailable. Nothing retries on its own. Tell the requester the call did not happen and ask them to reschedule it.',
+        'unavailable',
+      )
+    }
+    if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
+        'unavailable',
+      )
+    }
+    return toolTextResult(
+      false,
+      'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
+      'handler_exception', error,
+    )
+  }
+  return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
 }
 
 function isHostedAssistantNotificationRouteRequiredError(

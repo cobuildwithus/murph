@@ -880,6 +880,71 @@ describe("assistant phone calls", () => {
     );
   });
 
+  it.each([false, true] as const)(
+    "reports HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED with upgrade guidance (scheduled=%s)",
+    async (scheduled) => {
+      const request = readMurphDynamicToolRequest(dynamicToolCall({
+        argumentsValue: BASE_BRIEF,
+        tool: MURPH_CREATE_PHONE_CALL_TOOL.name,
+      }));
+      if (!request || request.kind !== "create-phone-call") {
+        throw new Error("Expected create phone call request.");
+      }
+      const scheduledScope: AssistantHostedScheduledPhoneCallScope = {
+        automationId: "automation-scheduled-call",
+        occurrenceAt: "2026-08-05T18:00:00.000Z",
+        originSessionId: "session-scheduled-call-sub-required",
+        resultNotificationChannel: "linq",
+      };
+      const result = await executeMurphDynamicToolRequest({
+        env: {},
+        fetchImpl: fetch,
+        hostedToolContext: createHostedToolContext({
+          ...(scheduled
+            ? {
+                currentScheduledPhoneCallScope: () => scheduledScope,
+                currentUserActionScope: () => null,
+              }
+            : {
+                currentUserActionScope: () => ({
+                  acceptedInputIds: ["input_phone_sub_required"],
+                  conversationId: "conversation-phone-sub-required",
+                  conversationScope: "direct",
+                  inboundMailboxItemIds: ["mailbox_phone_sub_required"],
+                  originSessionId: "session-phone-sub-required",
+                  recipientKey: "recipient-phone-sub-required",
+                  resultNotificationChannel: "linq",
+                }),
+              }),
+          phoneCalls: {
+            start: vi.fn(async () => {
+              throw Object.assign(
+                new Error("Phone calls require a subscription."),
+                {
+                  code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+                  retryable: false,
+                  status: 403,
+                },
+              );
+            }),
+          },
+        }),
+        nextUsageOrdinal: () => 1,
+        progressDelivery: null,
+        request,
+      });
+
+      expect(result.rpcResult.success).toBe(false);
+      expect(result.failureDiagnostic?.failureReason).toBe("authority_rejected");
+      expect(result.rpcResult.contentItems[0]?.text).toContain(
+        "https://www.withmurph.ai/settings#subscription",
+      );
+      expect(result.rpcResult.contentItems[0]?.text).toContain(
+        "require a subscription",
+      );
+    },
+  );
+
   it("reports scheduled result-route loss as a definitive no-call failure", async () => {
     const scheduledScope: AssistantHostedScheduledPhoneCallScope = {
       automationId: "automation-scheduled-call",

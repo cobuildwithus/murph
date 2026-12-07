@@ -59,6 +59,7 @@ vi.mock("@/src/lib/prisma", () => ({
   getPrisma: mocks.getPrisma,
 }));
 vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
+  hasHostedFamilySponsoredPlan: vi.fn().mockResolvedValue(false),
   readHostedAiUsageGate: mocks.readUsageGate,
 }));
 vi.mock("@/src/lib/hosted-execution/usage", () => ({

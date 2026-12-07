@@ -66,6 +66,7 @@ vi.mock("@/src/lib/prisma", () => ({
   getPrisma: mocks.getPrisma,
 }));
 vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
+  hasHostedFamilySponsoredPlan: vi.fn().mockResolvedValue(false),
   readHostedAiUsageGate: mocks.readUsageGate,
 }));
 vi.mock("@/src/lib/hosted-execution/usage", () => ({
@@ -174,6 +175,7 @@ beforeEach(() => {
   mocks.lockMember.mockResolvedValue(undefined);
   mocks.readActiveAccess.mockResolvedValue(true);
   mocks.readUsageGate.mockResolvedValue({
+    allowanceSource: "direct_paid_member_plan",
     allowed: true,
     periodEnd: DEFAULT_PERIOD_END,
     periodStart: DEFAULT_PERIOD_START,
@@ -218,7 +220,7 @@ describe("createHostedPhysicalNote", () => {
         status: "accepted",
       }),
     ]);
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
     expect(mocks.recordUsage).not.toHaveBeenCalled();
     expect(provider.create).toHaveBeenCalledWith({
       artworkUrl: request.artwork.url,
@@ -227,6 +229,31 @@ describe("createHostedPhysicalNote", () => {
       recipient: request.recipient,
       signal: undefined,
     });
+  });
+
+  it("denies Personal Starter accounts before creating a complimentary note or calling Lob", async () => {
+    const store = createPhysicalNoteStore();
+    const provider = createPhysicalNoteRuntime([]);
+    mocks.readUsageGate.mockResolvedValue({
+      allowanceSource: "direct_starter",
+      allowed: true,
+      periodEnd: DEFAULT_PERIOD_END,
+      periodStart: DEFAULT_PERIOD_START,
+      remainingUsdMicros: 4_500_000n,
+    });
+
+    await expect(createHostedPhysicalNote({
+      ...buildRequest(1),
+      prisma: store.prisma,
+      runtime: provider.runtime,
+    })).rejects.toMatchObject({
+      code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+      httpStatus: 403,
+    });
+
+    expect(provider.create).not.toHaveBeenCalled();
+    expect(store.allRows()).toHaveLength(0);
+    expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
   it("keeps the complimentary note behind usage for product-only access", async () => {
@@ -282,7 +309,7 @@ describe("createHostedPhysicalNote", () => {
       status: "accepted",
     });
     expect(paidReplay).toEqual(paidResponse);
-    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
     const paidRow = store.allRows().find(
       (row) => row.id === paidResponse.physicalNoteId,
     );
@@ -606,7 +633,8 @@ describe("createHostedPhysicalNote", () => {
       status: "failed",
     });
     expect(provider.findLetterByNoteId).toHaveBeenCalledOnce();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
+    expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
   it("keeps unresolved legacy failures pending and blocks later sends", async () => {
@@ -1016,7 +1044,7 @@ describe("createHostedPhysicalNote", () => {
       });
     expect(store.allRows()).toHaveLength(2);
     expect(provider.create).not.toHaveBeenCalled();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledOnce();
     expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
@@ -1069,7 +1097,7 @@ describe("createHostedPhysicalNote", () => {
       status: "accepted",
     });
     expect(provider.create).toHaveBeenCalledOnce();
-    expect(mocks.readUsageGate).not.toHaveBeenCalled();
+    expect(mocks.readUsageGate).toHaveBeenCalledTimes(2);
     expect(mocks.recordUsage).not.toHaveBeenCalled();
   });
 
@@ -1270,6 +1298,7 @@ describe("createHostedPhysicalNote", () => {
       runtime: provider.runtime,
     });
     mocks.readUsageGate.mockResolvedValueOnce({
+      allowanceSource: "direct_paid_member_plan",
       allowed: true,
       periodEnd: DEFAULT_PERIOD_END,
       periodStart: DEFAULT_PERIOD_START,

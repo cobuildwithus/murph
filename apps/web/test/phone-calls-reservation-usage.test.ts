@@ -1,16 +1,21 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
-const edge = vi.hoisted(() => ({ prisma: vi.fn(), usage: vi.fn() }));
+const edge = vi.hoisted(() => ({ family: vi.fn(), prisma: vi.fn(), usage: vi.fn() }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: edge.prisma }));
 vi.mock("@/src/lib/hosted-execution/usage-allowance", async original => ({
-  ...await original<typeof import("@/src/lib/hosted-execution/usage-allowance")>(), readHostedAiUsageGate: edge.usage,
+  ...await original<typeof import("@/src/lib/hosted-execution/usage-allowance")>(),
+  hasHostedFamilySponsoredPlan: edge.family,
+  readHostedAiUsageGate: edge.usage,
 }));
 import { createHostedPhoneCall } from "@/src/lib/phone-calls/service";
 
 const db = {
   $queryRaw: vi.fn(), $transaction: vi.fn(),
+  hostedGroupSponsorshipAuthorization: { findFirst: vi.fn() },
   hostedMember: { findUnique: vi.fn() },
   hostedPhoneCall: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn() },
+  hostedThreadContainer: { findUnique: vi.fn() },
+  hostedUsageCreditPurchase: { findFirst: vi.fn() },
 };
 const start = vi.fn();
 const input: Parameters<typeof createHostedPhoneCall>[0] = {
@@ -30,12 +35,18 @@ const input: Parameters<typeof createHostedPhoneCall>[0] = {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  edge.family.mockResolvedValue(false);
   edge.prisma.mockReturnValue(db);
   db.$queryRaw.mockResolvedValue([]);
   db.$transaction.mockImplementation(async (run: (tx: typeof db) => Promise<unknown>) => run(db));
+  db.hostedGroupSponsorshipAuthorization.findFirst.mockResolvedValue(null);
   db.hostedMember.findUnique.mockResolvedValue({ billingStatus: "canceled", suspendedAt: null, threadContainer: null, accountGroupMemberships: [] });
   db.hostedPhoneCall.findUnique.mockResolvedValue(null);
   db.hostedPhoneCall.findFirst.mockResolvedValue(null);
+  db.hostedThreadContainer.findUnique.mockResolvedValue({
+    owner: { id: "owner_starter", billingStatus: "active", suspendedAt: null, billingRef: null },
+  });
+  db.hostedUsageCreditPurchase.findFirst.mockResolvedValue(null);
 });
 
 it.each(["hosted_access_inactive", "ai_usage_limit_exceeded"])("denies %s at the real reservation before persistence and provider start", async reason => {
@@ -45,9 +56,20 @@ it.each(["hosted_access_inactive", "ai_usage_limit_exceeded"])("denies %s at the
   expect(db.hostedPhoneCall.create).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
 });
 
-it("allows reservation with usage capacity without requiring paid billing", async () => {
+it.each([
+  ["direct Starter", "direct_starter"],
+  ["unpaid group container", "thread_container"],
+] as const)("denies %s phone calls before persistence and provider start", async (_label, allowanceSource) => {
   db.hostedMember.findUnique.mockResolvedValue({ billingStatus: "active", suspendedAt: null, threadContainer: null, accountGroupMemberships: [] });
-  edge.usage.mockResolvedValue({ allowed: true });
+  edge.usage.mockResolvedValue({ allowed: true, allowanceSource });
+  await expect(createHostedPhoneCall(input)).rejects.toMatchObject({ code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED", httpStatus: 403 });
+  expect(db.hostedPhoneCall.create).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it.each(["direct_paid_member_plan", "family_sponsored_plan"] as const)("allows reservation for %s with usage capacity", async allowanceSource => {
+  db.hostedMember.findUnique.mockResolvedValue({ billingStatus: "active", suspendedAt: null, threadContainer: null, accountGroupMemberships: [] });
+  edge.usage.mockResolvedValue({ allowed: true, allowanceSource });
   db.hostedPhoneCall.create.mockRejectedValue(new Error("synthetic reservation reached"));
   await expect(createHostedPhoneCall(input)).rejects.toThrow("synthetic reservation reached");
   expect(db.hostedPhoneCall.create).toHaveBeenCalledOnce();

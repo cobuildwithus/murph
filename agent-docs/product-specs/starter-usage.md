@@ -94,29 +94,35 @@ change. iMessage email handles retain their separate existing identity path;
 SMS/RCS cannot claim email-handle authority.
 
 Personal Starter accounts must start a subscription through the normal Pulse
-or eligible Group signup flow before hosted image generation or editing.
-A saved card alone grants no image access. Ordinary text chat remains available
-within the existing Starter allowance. Active paid plans and Family sponsorship
-retain their existing image access. Group image generation and editing require
-available usage plus one paid funding source: the group owner's own paid plan or
-active Family sponsorship (a group runs on its owner's account, so everyone in
-it can make images), an active group sponsorship authorization, or a fulfilled,
-paid usage-credit purchase for that group with credit remaining. A suspended
-owner, or one on Starter, a trial or lapsed billing, does not qualify. House
-allowance and ops-granted credit alone do not qualify. The image access check
-reads the owner, then at most one sponsorship and one purchase, sequentially,
-without changing ordinary text-chat usage admission.
+or eligible Group signup flow before hosted image generation or editing,
+ElevenLabs music generation, outbound phone calls, or physical notes (including
+the complimentary first note). A saved card alone grants no paid-capability
+access. Ordinary text chat, ElevenLabs TTS voice memos, and hosted computer-use
+remain available within the existing Starter allowance. Active paid plans and
+Family sponsorship retain full access. Group image generation/editing, music
+generation, outbound phone calls, and physical notes require available usage
+plus one paid funding source: the group owner's own paid plan or active Family
+sponsorship (a group runs on its owner's account, so everyone in it shares that
+paid funding), an active group sponsorship authorization, or a fulfilled, paid
+usage-credit purchase for that group with credit remaining. A suspended owner,
+or one on Starter, a trial or lapsed billing, does not qualify. House allowance
+and ops-granted credit alone do not qualify. The shared paid-capability access
+check reads the owner, then at most one sponsorship and one purchase,
+sequentially, without changing ordinary text-chat usage admission.
 
-Web derives image permission from the canonical usage gate: denied usage stays
-denied; allowed direct Starter requires a subscription; groups also require the
-paid funding described above. Other allowed sources retain image access.
-Subscription activation, cancellation, sponsorship,
-suspension, and exhaustion converge through those existing owners. There is no
-new Stripe read, card setup flow, account field, or cached entitlement.
+Web derives paid-capability permission from the canonical usage gate: denied
+usage stays denied; allowed direct Starter requires a subscription; groups also
+require the paid funding described above. Other allowed sources retain access.
+Subscription activation, cancellation, sponsorship, suspension, and exhaustion
+converge through those existing owners. There is no new Stripe read, card setup
+flow, account field, or cached entitlement.
 
 The Cloudflare provider interceptor enforces the signed, runtime-member-bound
-Web decision before Images API generation/editing and native `image_generation`
-tools in Responses HTTP requests. Opaque Responses WebSockets require image
+Web decision before Images API generation/editing, native `image_generation`
+tools in Responses HTTP requests, and non-recap ElevenLabs music composition
+requests (reusing the existing paid-access Web control endpoint so Worker and
+Web have no deploy-skew dependency). Recap-scoped music and ElevenLabs TTS
+voice memos are unaffected. Opaque Responses WebSockets require image
 access once at handshake; missing, failed, incompatible, or denied access returns
 HTTP 426 so native Codex uses HTTPS with the per-request image gate. Ordinary
 HTTP text adds no image callback. An admitted socket retains its eligibility
@@ -127,11 +133,18 @@ the 32 MiB body limit. Codex-native memory stays disabled; its unused egress
 accounting is removed. The caller cannot select a different payer. Local image
 generation is unchanged.
 
-A denied image completion directs the member to normal subscription Settings
-and invites them to request the image again after subscribing. It never starts
-checkout or retries automatically, asks for payment details in chat, promises
-no charge, or claims an image was created. Existing subscription checkout owns
-its normal pricing, confirmation, activation, and retries.
+Web enforces the same paid-capability gate inside the member-locked reservation
+transactions for new outbound phone calls (`HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED`,
+HTTP 403) and new physical notes (`HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED`,
+HTTP 403) before any row creation or provider call, while keeping replays of
+already-created records idempotent.
+
+A denied image, song, phone-call, or physical-note attempt directs the member
+to normal subscription Settings (`https://www.withmurph.ai/settings#subscription`)
+and invites them to try again after subscribing. It never starts checkout or
+retries automatically, asks for payment details in chat, promises no charge, or
+claims the action completed. Existing subscription checkout owns its normal
+pricing, confirmation, activation, and retries.
 
 The existing operational alert cron also evaluates Starter abuse signals:
 10 enrolled accounts created in 15 minutes, or 3 accounts created in the past

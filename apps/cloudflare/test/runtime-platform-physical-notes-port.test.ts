@@ -185,6 +185,30 @@ describe("createHostedWebPhysicalNotePort", () => {
     });
   });
 
+  it("rethrows subscription-required 403s so the assistant surfaces upgrade guidance", async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+      error: {
+        code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+        message: "Physical notes require a subscription.",
+        retryable: false,
+      },
+    }), {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      status: 403,
+    }));
+    const port = createHostedWebPhysicalNotePort({
+      boundUserId: "member_physical_note",
+      fetchImpl: fetchImpl as typeof fetch,
+      timeoutMs: 1_000,
+      transport: { mode: "proxy" },
+    });
+
+    await expect(port.send(REQUEST)).rejects.toMatchObject({
+      code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+      status: 403,
+    });
+  });
+
   it("preserves bounded physical-note failure reasons from Web", async () => {
     const fetchImpl = vi.fn(async () => Response.json({
       complimentary: true,

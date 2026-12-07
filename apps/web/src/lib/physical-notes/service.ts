@@ -38,7 +38,7 @@ import {
   requireHostedAssistantNotificationDestination,
 } from "../hosted-routing/assistant-notification-destination";
 import { getPrisma } from "../prisma";
-import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
+import { readHostedPaidCapabilityAccess } from "../hosted-onboarding/image-generation-access";
 import { recordHostedAiUsageRecords } from "../hosted-execution/usage";
 import { buildHostedLobPhysicalNoteUsageRecord } from "../hosted-execution/usage-lob";
 import { readPhysicalNoteConfig } from "./config";
@@ -182,6 +182,23 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
       }
       return { kind: "existing" as const, row: existing };
     }
+    const access = await readHostedPaidCapabilityAccess({
+      memberId: input.memberId,
+      prisma: tx,
+    });
+    if (!access.allowed) {
+      if (access.reason === "subscription_required") {
+        throw hostedOnboardingError({
+          code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+          httpStatus: 403,
+          message: "Physical notes require a subscription.",
+        });
+      }
+      return {
+        kind: "insufficient" as const,
+        costUsdMicros: config.costUsdMicros,
+      };
+    }
     const priorComplimentary = await tx.hostedPhysicalNote.findFirst({
       select: { id: true },
       where: {
@@ -193,14 +210,7 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
     // Product access alone never pays for mail: a lapsed member needs usage
     // even for the complimentary note.
     if (!complimentary || !runtimeAccess) {
-      const gate = await readHostedAiUsageGate({
-        memberId: input.memberId,
-        prisma: tx,
-      });
-      if (
-        !gate.allowed
-        || gate.remainingUsdMicros < config.costUsdMicros
-      ) {
+      if (access.gate.remainingUsdMicros < config.costUsdMicros) {
         return {
           kind: "insufficient" as const,
           costUsdMicros: config.costUsdMicros,

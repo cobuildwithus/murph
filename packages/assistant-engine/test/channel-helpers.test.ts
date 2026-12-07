@@ -901,6 +901,79 @@ describe('channel helper seams', () => {
     expect(telegramFetch).toHaveBeenCalledTimes(1)
   })
 
+  it('replaces optimistic song text with subscription guidance when Telegram song generation returns MURPH_MUSIC_SUBSCRIPTION_REQUIRED', async () => {
+    const sendTelegram = vi.fn().mockResolvedValue({
+      providerMessageId: 'telegram-subscription-notice',
+      target: 'telegram-chat',
+    })
+    const telegramFetch = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          detail: {
+            code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+            message: 'Song generation requires a subscription.',
+            status: 'subscription_required',
+          },
+        },
+        { status: 403 },
+      ),
+    )
+
+    const delivery = await ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+      {
+        actorId: null,
+        bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-chat'),
+        explicitTarget: null,
+        idempotencyKey: 'telegram-song-subscription-required',
+        identityId: null,
+        media: [
+          createVoiceMemoMedia({
+            filename: 'requested-song.mp3',
+            transcript: null,
+            transport: {
+              generation: {
+                durationMs: 18_000,
+                forceInstrumental: false,
+                kind: 'elevenlabs_music',
+                modelId: assistantVoiceMemoMusicModelId,
+                outputFormat: assistantVoiceMemoMusicOutputFormat,
+                prompt: 'A warm original song.',
+              },
+              kind: 'telegram_generation',
+            },
+          }),
+        ],
+        message: 'Here is your custom song!',
+        replyToMessageId: null,
+      },
+      {
+        sendTelegram,
+        telegramVoiceMemoRuntime: {
+          env: {
+            ELEVENLABS_API_KEY: 'elevenlabs-key',
+            TELEGRAM_API_BASE_URL: 'https://telegram.test',
+            TELEGRAM_BOT_TOKEN: 'bot-token',
+          },
+          fetchImplementation: telegramFetch,
+        },
+      },
+    )
+
+    expect(sendTelegram).toHaveBeenCalledOnce()
+    expect(sendTelegram).toHaveBeenCalledWith({
+      idempotencyKey: 'telegram-song-subscription-required',
+      message: expect.stringContaining('https://www.withmurph.ai/settings#subscription'),
+      replyToMessageId: null,
+      target: 'telegram-chat',
+    })
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).not.toContain('Here is your custom song!')
+    expect(delivery).toMatchObject({
+      providerMessageId: 'telegram-subscription-notice',
+      target: 'telegram-chat',
+      targetKind: 'thread',
+    })
+  })
+
   it('falls back to the voice transcript after Telegram accepts text but rejects audio', async () => {
     const sendTelegram = vi.fn()
       .mockResolvedValueOnce({
