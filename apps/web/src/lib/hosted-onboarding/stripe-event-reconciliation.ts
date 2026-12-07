@@ -934,6 +934,30 @@ async function restoreHostedStripeActivationResult(input: {
   };
 }
 
+/**
+ * The first failure alerts the operator. A poisoned receipt is never retried,
+ * so it gets its own final alert.
+ */
+function alertHostedStripeReconciliationFailure(input: {
+  attemptCount: number;
+  errorCode: string;
+  eventId: string;
+  eventType: string;
+  livemode: boolean;
+  poisoned: boolean;
+}): void {
+  if (input.attemptCount !== 1 && !input.poisoned) {
+    return;
+  }
+  scheduleHostedStripeReconciliationFailureAlert({
+    abandoned: input.poisoned,
+    errorCode: input.errorCode,
+    eventId: input.eventId,
+    eventType: input.eventType,
+    livemode: input.livemode,
+  });
+}
+
 async function processClaimedHostedStripeEvent(
   claimed: NonNullable<Awaited<ReturnType<typeof claimHostedStripeEvent>>>,
   prisma: PrismaClient,
@@ -1246,14 +1270,14 @@ async function processClaimedHostedStripeEvent(
       poisoned,
       stage: reconciliationStage,
     });
-    if (claimed.attemptCount === 1) {
-      scheduleHostedStripeReconciliationFailureAlert({
-        errorCode: reconciliationErrorCode,
-        eventId: claimed.eventId,
-        eventType: claimed.type,
-        livemode: stripeLiveMode,
-      });
-    }
+    alertHostedStripeReconciliationFailure({
+      attemptCount: claimed.attemptCount,
+      errorCode: reconciliationErrorCode,
+      eventId: claimed.eventId,
+      eventType: claimed.type,
+      livemode: stripeLiveMode,
+      poisoned,
+    });
     await prisma.hostedStripeEvent.updateMany({
       where: {
         attemptCount: claimed.attemptCount,

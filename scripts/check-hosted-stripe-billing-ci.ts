@@ -21,6 +21,8 @@ const REQUIRED_MATRIX_MARKERS = [
   "proveIndividualStartsFamilyThroughCheckout",
   "proveFamilyInviteActivation",
   "provePaidIndividualConvertsToFamilyInPlace",
+  "proveGroupSponsorshipRefillGrantsThroughSubscribedWebhook",
+  "proveMissedRefillWebhookRecoveredByStripeCron",
 ] as const;
 
 export function inspectHostedStripeBillingWorkflow(

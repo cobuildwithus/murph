@@ -1,4 +1,4 @@
-import { junctionPaceCapability, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { toLocalDayKey } from "@murphai/contracts";
 import type { Prisma } from "@prisma/client";
 import { healthRecordCapability } from "../health-wins/flag";
@@ -7,10 +7,10 @@ import { dbDate } from "../health-you/commitments/sealed";
 import { getPrisma } from "../prisma";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { openTimeReceipts } from "./receipt";
-import { factSchema, type Candidate, type OpenedRow, type TimedCandidate } from "./earning-week";
+import { factSchema, type Candidate, type OpenedRow } from "./earning-week";
 import { WorkoutReservations, type Reservation } from "./workout-reservations";
 import { revisedWorkoutIdentity, workoutIdentity } from "./ledger";
-import { sourceCandidate, type ProjectedWorkout } from "./workout-source";
+import { sourceCandidate, type DeviceWorkoutCandidate, type ProjectedWorkout } from "./workout-source";
 
 import type { MemberEvidence } from "../health-you/engine/model";
 import { workoutZoneEdges } from "../health-you/engine/workout-zones";
@@ -33,7 +33,7 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
     const name = workoutProviderFamily(slug);
     if (!name || toLocalDayKey(at,zone) >= week) return;
     providers.add(name);
-    if (junction && junctionPaceCapability[name]) pace.add(name);
+    if (junction) pace.add(name);
   }
   for (const connection of connections) {
     include(connection.provider,connection.connectedAt);
@@ -43,14 +43,17 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
       include(source.sourceProviderSlug,source.firstSeenAt,connection.provider === "junction");
     }
   }
-  if (healthRecordCapability()?.route) providers.add("app_recorder");
+  if (healthRecordCapability()?.route) {
+    providers.add("app_recorder");
+    pace.add("app_recorder");
+  }
   return { workouts: [...providers].sort(), pace: [...pace].sort() };
 }
 
 export function workoutCandidates(earningDay: (instant: number) => string, workouts: ProjectedWorkout[],
   dates: Set<string>, zones: Set<string>, clock: Date, observedAt: string, evidence?: MemberEvidence) {
-  const ready = new Map<string,TimedCandidate | null>();
-  function include(candidate: TimedCandidate) {
+  const ready = new Map<string,DeviceWorkoutCandidate | null>();
+  function include(candidate: DeviceWorkoutCandidate) {
     const previous = ready.get(candidate.sourceId);
     if (previous === undefined) ready.set(candidate.sourceId,candidate);
     else if (previous?.revision !== candidate.revision) ready.set(candidate.sourceId,null);
