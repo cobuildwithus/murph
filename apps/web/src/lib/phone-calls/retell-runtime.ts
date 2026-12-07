@@ -361,8 +361,8 @@ function buildRetellAgentOverride(publicBaseOrigin: string): RetellAgentOverride
 /**
  * The HTTPS origin Retell calls back for this call's webhooks and `ask_murph`:
  * a tunnel from `RETELL_WEBHOOK_PUBLIC_BASE_URL`, otherwise this app's own
- * public origin. Retell cannot reach a plain-HTTP local origin, so a call
- * without either fails before it is placed.
+ * public origin. Retell cannot reach a plain-HTTP origin, so a call with
+ * neither a tunnel nor an HTTPS origin fails before it is placed.
  */
 function readRetellPublicBaseOrigin(): string {
   const tunnel = process.env.RETELL_WEBHOOK_PUBLIC_BASE_URL?.trim();

@@ -5,22 +5,28 @@ import { getPrisma } from "../prisma";
 import { runHostedOperationalEmailIncident, type HostedOperationalAlertMonitorSpec,
   type HostedOperationalAlertPrismaClient, type HostedOperationalAlertSend } from "./incident-email-monitor";
 import {
+  checkProviderWebhookSubscription,
   describeProviderWebhookProblem,
+  PROVIDER_WEBHOOK_ADAPTERS,
   PROVIDER_WEBHOOK_SYNC_COMMAND,
-  readProviderWebhookSubscriptionHealth,
   type ProviderWebhookAdapter,
   type ProviderWebhookEnv,
-  type ProviderWebhookSubscriptionHealth,
+  type ProviderWebhookProblem,
 } from "./provider-webhook-subscriptions";
 
+type ProviderWebhookSubscriptionHealth = { anomalous: boolean; problems: ProviderWebhookProblem[] };
+
+/** One incident per provider, so a second provider's gap is not hidden behind an open first one. */
 function buildSpec(input: {
-  adapters?: readonly ProviderWebhookAdapter[];
+  adapter: ProviderWebhookAdapter;
   env: ProviderWebhookEnv;
   signal?: AbortSignal;
 }): HostedOperationalAlertMonitorSpec<ProviderWebhookSubscriptionHealth, HostedOperationalAlertPrismaClient> {
+  const { provider } = input.adapter;
+  const slug = provider.toLowerCase();
   return {
-    id: "hosted-provider-webhook-subscription-monitor:v1", kind: "provider_webhook_subscription_monitor",
-    idempotencyScope: "murph/provider-webhook-subscriptions", subject: "Provider webhooks incomplete",
+    id: `hosted-provider-webhook-subscription-monitor:${slug}:v1`, kind: "provider_webhook_subscription_monitor",
+    idempotencyScope: `murph/provider-webhook-subscriptions/${slug}`, subject: `${provider} webhooks need attention`,
     // A subscription gap stays until someone fixes it; one reminder a day is enough.
     reminderIntervalMs: 24 * 60 * 60_000,
     status: { healthy: "provider_webhooks_healthy", alerting: "provider_webhooks_alerting",
@@ -32,15 +38,18 @@ function buildSpec(input: {
       stateInvalidCode: "PROVIDER_WEBHOOKS_STATE_INVALID", stateInvalidMessage: "Provider webhook alert state is invalid.",
       unknownSendErrorCode: "PROVIDER_WEBHOOKS_SEND_FAILED",
     },
-    readHealth: ({ now }) => readProviderWebhookSubscriptionHealth({ ...input, now }),
+    readHealth: async () => {
+      const problems = await checkProviderWebhookSubscription(input.adapter, input) ?? [];
+      return { anomalous: problems.length > 0, problems };
+    },
     buildDetails: ({ health, incidentId, now, phase, message }) => ({
       schema: "murph.provider-webhook-subscription-alert.v1", health,
       incidentId, phase, lastEvaluatedAt: now.toISOString(), message: message ?? null,
     }),
     buildMessage: ({ health, now, notificationKind }) => [
-      `${notificationKind === "reminder" ? "Reminder: " : ""}Provider webhook subscriptions no longer match Murph's code-owned lists, so Murph misses webhooks it acts on.`,
+      `${notificationKind === "reminder" ? "Reminder: " : ""}Murph may be missing ${provider} webhooks it acts on.`,
       ...health.problems.map(describeProviderWebhookProblem),
-      `Run \`${PROVIDER_WEBHOOK_SYNC_COMMAND}\` with production credentials to see the diff, then add --apply to register the lists.`,
+      `Run \`${PROVIDER_WEBHOOK_SYNC_COMMAND}\` with production credentials to see the diff, then add --apply to add the missing types.`,
       `Checked ${now.toISOString()}.`,
     ].join("\n"),
   };
@@ -59,10 +68,13 @@ export async function runHostedProviderWebhookSubscriptionAlertMonitor(input: {
   if (!alertConfig) return { configured: false, outcome: "disabled" as const };
   const now = input.now ?? new Date();
   const prisma = input.prisma ?? getPrisma();
-  const spec = buildSpec({ adapters: input.adapters, env, signal: input.signal });
-  const health = await spec.readHealth({ now, prisma });
-  return { configured: true, ...await runHostedOperationalEmailIncident({
-    alertConfig, initialHealth: health, initialNow: now, now: input.now,
-    prisma, sendAlert: input.sendAlert, signal: input.signal, spec,
-  }) };
+  const providers = await Promise.all((input.adapters ?? PROVIDER_WEBHOOK_ADAPTERS).map(async (adapter) => {
+    const spec = buildSpec({ adapter, env, signal: input.signal });
+    const health = await spec.readHealth({ now, prisma });
+    return [adapter.provider, await runHostedOperationalEmailIncident({
+      alertConfig, initialHealth: health, initialNow: now, now: input.now,
+      prisma, sendAlert: input.sendAlert, signal: input.signal, spec,
+    })] as const;
+  }));
+  return { configured: true, providers: Object.fromEntries(providers) };
 }

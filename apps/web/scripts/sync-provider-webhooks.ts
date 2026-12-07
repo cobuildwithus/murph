@@ -3,19 +3,20 @@ import {
   checkProviderWebhookSubscription,
   describeProviderWebhookProblem,
   PROVIDER_WEBHOOK_ADAPTERS,
+  type ProviderWebhookAdapter,
   type ProviderWebhookEnv,
   type ProviderWebhookProblem,
-  type ProviderWebhookSyncAdapter,
 } from "../src/lib/hosted-operational-alert/provider-webhook-subscriptions";
 
 /**
  * Owner-run with production credentials in the environment. Prints how each
  * provider's live webhook subscription differs from Murph's code-owned list;
- * with `--apply`, registers the list where it differs and checks again.
+ * with `--apply`, adds the missing types to the existing subscription and
+ * checks again. It never removes a type or creates an endpoint.
  * Returns whether every configured provider ends in sync.
  */
 export async function syncProviderWebhooks(input: {
-  adapters?: readonly ProviderWebhookSyncAdapter[];
+  adapters?: readonly ProviderWebhookAdapter[];
   apply: boolean;
   env?: ProviderWebhookEnv;
   log?: (line: string) => void;
@@ -24,7 +25,7 @@ export async function syncProviderWebhooks(input: {
   const log = input.log ?? console.log;
   let inSync = true;
   for (const adapter of input.adapters ?? PROVIDER_WEBHOOK_ADAPTERS) {
-    const check = () => checkProviderWebhookSubscription(adapter, { env, now: new Date() });
+    const check = () => checkProviderWebhookSubscription(adapter, { env });
     let problems = await check();
     if (problems === null) {
       log(`${adapter.provider}: skipped; no credential for it in this environment.`);

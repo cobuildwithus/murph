@@ -22,16 +22,18 @@ const ALERT_ENV = {
   HOSTED_RUNTIME_LATENCY_ALERT_TIME_ZONE: "UTC",
   RESEND_API_KEY: "re_test",
 };
-const MONITOR_STATE_ID = "hosted-provider-webhook-subscription-monitor:v1";
+const STATE_IDS = ["linq", "stripe", "telegram"].map((slug) => `hosted-provider-webhook-subscription-monitor:${slug}:v1`);
 
 describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL", () => {
   let prisma: PrismaClient;
+  let linqProblems: ProviderWebhookProblem[] = [];
   let stripeProblems: ProviderWebhookProblem[] = [];
+  let telegramCheck: ProviderWebhookAdapter["check"] = async () => [];
+  const sync = async () => "unused";
   const adapters: ProviderWebhookAdapter[] = [
-    // A provider without a credential on this deployment reports nothing.
-    { provider: "Linq", check: async () => [] },
-    { provider: "Stripe", check: async () => stripeProblems },
-    { provider: "Telegram", check: async () => { throw new Error("Synthetic Telegram outage."); } },
+    { provider: "Linq", check: async () => linqProblems, sync },
+    { provider: "Stripe", check: async () => stripeProblems, sync },
+    { provider: "Telegram", check: (input) => telegramCheck(input), sync },
   ];
 
   beforeAll(async () => {
@@ -39,51 +41,62 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
   });
 
   afterAll(async () => {
-    await prisma.hostedLinqAlert.deleteMany({ where: { id: MONITOR_STATE_ID } });
+    await prisma.hostedLinqAlert.deleteMany({ where: { id: { in: STATE_IDS } } });
     await prisma.$disconnect();
   });
 
   beforeEach(async () => {
-    await prisma.hostedLinqAlert.deleteMany({ where: { id: MONITOR_STATE_ID } });
+    await prisma.hostedLinqAlert.deleteMany({ where: { id: { in: STATE_IDS } } });
   });
 
-  it("emails once per gap, reminds a day later, and reports healthy once the subscriptions match", async () => {
+  it("keeps one incident per provider, so a new gap emails while another is open, then reminds and recovers", async () => {
+    linqProblems = [];
     stripeProblems = [{
       kind: "missing_types",
       provider: "Stripe",
       types: ["payment_intent.canceled", "payment_intent.payment_failed", "payment_intent.processing", "payment_intent.succeeded"],
     }];
-    adapters[2] = { provider: "Telegram", check: async () => { throw new Error("Synthetic Telegram outage."); } };
+    telegramCheck = async () => { throw new Error("Synthetic Telegram outage."); };
     const sendAlert = vi.fn<HostedOperationalAlertSend>(async () => ({ providerMessageId: "synthetic-message" }));
     const run = (now: Date) => runHostedProviderWebhookSubscriptionAlertMonitor({ adapters, env: ALERT_ENV, now, prisma, sendAlert });
+    const sent = () => sendAlert.mock.calls.map(([message]) => message);
 
-    await expect(run(NOW)).resolves.toMatchObject({ configured: true, outcome: "alert_sent" });
-    expect(sendAlert).toHaveBeenCalledOnce();
-    const first = sendAlert.mock.calls[0]?.[0];
-    expect(first?.subject).toContain("Provider webhooks incomplete");
-    expect(first?.text.split("\n")).toEqual([
-      "Provider webhook subscriptions no longer match Murph's code-owned lists, so Murph misses webhooks it acts on.",
+    await expect(run(NOW)).resolves.toMatchObject({ configured: true, providers: {
+      Linq: { outcome: "healthy" }, Stripe: { outcome: "alert_sent" }, Telegram: { outcome: "alert_sent" },
+    } });
+    const stripeAlert = sent().find((message) => message.subject.includes("Stripe webhooks need attention"));
+    expect(stripeAlert?.text.split("\n")).toEqual([
+      "Murph may be missing Stripe webhooks it acts on.",
       "Stripe: the webhook lacks 4 types Murph acts on: payment_intent.canceled, payment_intent.payment_failed, payment_intent.processing, payment_intent.succeeded.",
-      "Telegram: could not read the webhook subscription.",
-      "Run `pnpm --dir apps/web provider-webhooks:sync` with production credentials to see the diff, then add --apply to register the lists.",
+      "Run `pnpm --dir apps/web provider-webhooks:sync` with production credentials to see the diff, then add --apply to add the missing types.",
       `Checked ${NOW.toISOString()}.`,
     ]);
-
-    await expect(run(after(5))).resolves.toMatchObject({ outcome: "incident_active" });
-    expect(sendAlert).toHaveBeenCalledOnce();
-
-    await expect(run(after(25 * 60))).resolves.toMatchObject({ outcome: "alert_sent" });
+    expect(sent().find((message) => message.subject.includes("Telegram"))?.text)
+      .toContain("Telegram: could not read the webhook subscription.");
     expect(sendAlert).toHaveBeenCalledTimes(2);
-    expect(sendAlert.mock.calls[1]?.[0].text).toMatch(/^Reminder: Provider webhook subscriptions/u);
+
+    // Stripe's incident is still open; Linq's new gap is its own incident and emails at once.
+    linqProblems = [{ kind: "no_endpoint", provider: "Linq", target: "https://app.example.test/api/hosted-onboarding/linq/webhook" }];
+    await expect(run(after(5))).resolves.toMatchObject({ providers: {
+      Linq: { outcome: "alert_sent" }, Stripe: { outcome: "incident_active" }, Telegram: { outcome: "incident_active" },
+    } });
+    expect(sendAlert).toHaveBeenCalledTimes(3);
+    expect(sendAlert.mock.calls[2]?.[0].subject).toContain("Linq webhooks need attention");
+
+    linqProblems = [];
+    telegramCheck = async () => [];
+    await expect(run(after(25 * 60))).resolves.toMatchObject({ providers: {
+      Linq: { outcome: "healthy" }, Stripe: { outcome: "alert_sent" }, Telegram: { outcome: "healthy" },
+    } });
+    expect(sendAlert).toHaveBeenCalledTimes(4);
+    expect(sendAlert.mock.calls[3]?.[0].text).toMatch(/^Reminder: Murph may be missing Stripe webhooks/u);
 
     stripeProblems = [];
-    adapters[2] = { provider: "Telegram", check: async () => [] };
-    await expect(run(after(25 * 60 + 5))).resolves.toMatchObject({
-      health: { anomalous: false, problems: [] },
-      outcome: "healthy",
-    });
-    const state = await prisma.hostedLinqAlert.findUniqueOrThrow({ where: { id: MONITOR_STATE_ID } });
-    expect(state.status).toBe("provider_webhooks_healthy");
-    expect(sendAlert).toHaveBeenCalledTimes(2);
+    await expect(run(after(25 * 60 + 5))).resolves.toMatchObject({ providers: {
+      Stripe: { health: { anomalous: false, problems: [] }, outcome: "healthy" },
+    } });
+    const states = await prisma.hostedLinqAlert.findMany({ where: { id: { in: STATE_IDS } } });
+    expect(states.map((state) => state.status)).toEqual(Array(3).fill("provider_webhooks_healthy"));
+    expect(sendAlert).toHaveBeenCalledTimes(4);
   });
 });

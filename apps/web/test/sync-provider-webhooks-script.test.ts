@@ -5,20 +5,20 @@ vi.mock("../src/lib/hosted-onboarding/logging", () => ({ logHostedOnboardingDiag
 
 import type {
   ProviderWebhookProblem,
-  ProviderWebhookSyncAdapter,
+  ProviderWebhookAdapter,
 } from "../src/lib/hosted-operational-alert/provider-webhook-subscriptions";
 import { syncProviderWebhooks } from "../scripts/sync-provider-webhooks";
 
 const MISSING: ProviderWebhookProblem = { kind: "missing_types", provider: "Stripe", types: ["payment_intent.succeeded"] };
 
-function fakeAdapter(provider: ProviderWebhookSyncAdapter["provider"], checks: Array<ProviderWebhookProblem[] | null | Error>) {
+function fakeAdapter(provider: ProviderWebhookAdapter["provider"], checks: Array<ProviderWebhookProblem[] | null | Error>) {
   const check = vi.fn(async () => {
     const next = checks.length > 1 ? checks.shift() : checks[0];
     if (next instanceof Error) throw next;
     return next ?? null;
   });
   const sync = vi.fn(async () => "Set 1 endpoint(s) to the code-owned list.");
-  return { check, provider, sync } satisfies ProviderWebhookSyncAdapter;
+  return { check, provider, sync } satisfies ProviderWebhookAdapter;
 }
 
 describe("syncProviderWebhooks", () => {

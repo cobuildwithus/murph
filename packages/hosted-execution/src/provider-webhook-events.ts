@@ -107,9 +107,9 @@ export const HOSTED_LINQ_WEBHOOK_IGNORED_EVENT_TYPES = [
 export const HOSTED_TELEGRAM_WEBHOOK_PATH = "/api/hosted-onboarding/telegram/webhook";
 
 /**
- * Telegram `allowed_updates`. Telegram leaves the opt-in types below out
- * unless they are listed, and a `setWebhook` that sets `allowed_updates` drops
- * every type it does not list.
+ * Telegram `allowed_updates`. Telegram leaves reactions and chat-member
+ * updates out unless they are listed, and a `setWebhook` that sets
+ * `allowed_updates` drops every type it does not list.
  */
 export const HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES = [
   "business_message",
@@ -123,13 +123,6 @@ export const HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES = [
 
 export type HostedTelegramWebhookUpdateType =
   (typeof HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES)[number];
-
-/** Updates Telegram sends only when `allowed_updates` names them. */
-export const HOSTED_TELEGRAM_OPT_IN_UPDATE_TYPES = [
-  "chat_member",
-  "message_reaction",
-  "message_reaction_count",
-] as const;
 
 /**
  * Every created Retell call carries this path on the app's public origin and

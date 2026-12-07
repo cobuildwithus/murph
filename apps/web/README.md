@@ -940,8 +940,10 @@ Hosted onboarding extras:
   settings do not decide what Murph receives.
 - `RETELL_WEBHOOK_PUBLIC_BASE_URL` replaces that origin with a local tunnel.
   Root `pnpm dev` sets it from the managed local public tunnel when that tunnel
-  is running; leave it unset in production. Without a tunnel or a public HTTPS
-  app origin, Retell call creation fails before a call is placed.
+  is running; leave it unset in production. Without a tunnel or an HTTPS app
+  origin, Retell call creation fails before a call is placed. An HTTPS origin
+  Retell cannot reach, such as the local HTTPS host, still places the call, and
+  its webhooks then fail.
 - `MURPH_TELEGRAM_USERNAME_OVERRIDE` optionally overrides user-facing Murph Telegram links. It is not a secret and is exposed to the browser bundle so local Vercel dev can point links at a development bot, for example `@murphdevelopment_bot`.
 - `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_MONTHLY` and `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_EDGE_MONTHLY` select the dedicated Customer Portal configurations used for exact immediate plan confirmations. Each configuration enables price updates, invoices prorations immediately, and allows only its exact destination Price because Stripe rejects multiple monthly Prices from the same Product in one configuration.
 - `HOSTED_ONBOARDING_STRIPE_FAMILY_PORTAL_CONFIGURATION_ID` optionally selects a dedicated Family Billing Portal configuration.
@@ -1628,15 +1630,19 @@ with a compatible build. No production activation or rollback is implied by a PR
   local `stripe listen --events` listener forwards. A static test fails when
   code handles a type the list omits. The five-minute alert cron compares the
   live endpoint, the Linq subscription and the Telegram webhook with their
-  code-owned lists and opens one operator incident naming every gap. To fix a
-  gap, run `pnpm --dir apps/web provider-webhooks:sync` with production
+  code-owned lists, with one operator incident per provider, so a second
+  provider's gap is never hidden behind an open first one. To fix a gap, run
+  `pnpm --dir apps/web provider-webhooks:sync` with production
   `STRIPE_SECRET_KEY`, `LINQ_API_TOKEN`, `TELEGRAM_BOT_TOKEN`,
   `TELEGRAM_WEBHOOK_SECRET` and `HOSTED_ONBOARDING_PUBLIC_BASE_URL` in the
   environment. It only reads and prints each provider's diff; add `--apply` to
-  write the code-owned lists (Stripe `enabled_events`, the Linq subscription's
-  events and version, and Telegram `setWebhook` with url, secret and
-  `allowed_updates`). It never creates an endpoint, because a new one has a new
-  signing secret. The minute
+  add the missing types to Murph's existing subscriptions (Stripe
+  `enabled_events`, the Linq subscription's events and version, Telegram
+  `allowed_updates`). It never removes a type and never creates an endpoint,
+  because a new one has a new signing secret. Telegram's `setWebhook` also
+  resends the secret, which Telegram cannot show, so apply first proves the
+  secret against the live webhook and leaves a webhook at another URL to a
+  person. The minute
   Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
   from Stripe after a two-minute grace, emailing that the webhook was missed.
   In live mode the same cron also lists every handled type Stripe created

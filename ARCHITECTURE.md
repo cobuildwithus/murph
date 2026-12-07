@@ -1631,7 +1631,7 @@ runtimes remain compatible. Keep Web's poll callback while new runtimes exist;
 keep Telegram poll webhook consumption while open polls exist. Telegram
 `allowed_updates` and the Linq subscription's events and version come from the
 code-owned lists in `packages/hosted-execution/src/provider-webhook-events.ts`;
-`pnpm --dir apps/web provider-webhooks:sync --apply` registers them.
+`pnpm --dir apps/web provider-webhooks:sync --apply` adds any missing ones.
 After rollout, create/read a synthetic poll on each channel
 and vote/read/close on Telegram. Apply the additive result-notification migration
 before Web. Existing runtime notification consumers accept its unchanged envelope;
