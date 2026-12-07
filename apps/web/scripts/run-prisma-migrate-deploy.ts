@@ -115,11 +115,6 @@ const hostedWebPrismaCutoverDigests = new Map([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
-    "20261208010000_drop_product_feedback_changelog_ids",
-    // Web has neither read nor written these changelog ids since #5733.
-    new Set(["DROP COLUMN"]),
-  ],
-  [
     "20261206160000_health_commitment_ends_on",
     // The partial index keeps one open-ended goal per idea. Old Web writes a null end, so its starts stay unique.
     new Set(["DROP INDEX"]),

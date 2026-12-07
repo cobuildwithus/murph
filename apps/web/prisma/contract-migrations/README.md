@@ -136,3 +136,12 @@ status check. It also clears the painting from any post an older function
 deleted during the rollout. This Web version is the rollback floor after
 cleanup: older Web reads `released_claims` in every place-art claim, so
 restoring it requires re-adding the column with default 0 first.
+
+`20261208010000_drop_product_feedback_changelog_ids` drops
+`hosted_product_feedback.related_changelog_item_ids_json` once the Web
+deployment that removes its client field is live and drained. The changelog was
+removed earlier, and Web has stored only the column's `'[]'` default since.
+Older generated clients still name the column in every feedback insert, because
+Prisma fills in its `@default` itself. This Web version is the rollback floor
+after cleanup: restoring an older Web requires re-adding the column with that
+default first.
