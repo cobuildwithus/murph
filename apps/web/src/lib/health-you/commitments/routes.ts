@@ -5,15 +5,16 @@ import { hostedAuthRateLimitStorage } from "../../better-auth/rate-limit";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
 import { assertGameMemberAuthCurrentForRead } from "../../game/http/auth";
 import { gameNotFound } from "../../game/http/errors";
+import { assertPrivateHealthAuthority } from "../../health-wins/input-authority";
 import { withHealthRoute } from "../../health-wins/http";
 import { hostedOnboardingError } from "../../hosted-onboarding/errors";
 import { readHostedOnboardingJsonObject } from "../../hosted-onboarding/http";
 import { getPrisma } from "../../prisma";
 import { readCommitmentFacts } from "../read";
-import { isIdea } from "./catalog";
+import { isIdea, MAX_LENGTH_WEEKS } from "./catalog";
 import { commitmentDetail } from "./page";
 import {
-  actOnCommitment, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment, type Action,
+  actOnCommitment, memberToday, readCommitment, readCommitmentReminders, setReminders, snoozeIdea, startCommitment, type Action,
 } from "./store";
 
 type Context = { params: Promise<Record<string, string | undefined>> };
@@ -52,19 +53,22 @@ const action = z.union([
 async function detail(auth: HostedNativeMemberAuth, commitmentId: string, signal: AbortSignal) {
   const memberId = auth.member.id;
   const { today } = await memberToday(memberId);
-  const [{ item }, facts, { reminders }] = await Promise.all([
-    readCommitment(memberId, commitmentId, today, signal),
-    readCommitmentFacts(memberId, signal),
-    readCommitments(memberId, today, signal),
+  const { item } = await readCommitment(memberId, commitmentId, today, signal);
+  const [facts, reminders] = await Promise.all([
+    readCommitmentFacts(memberId, signal, item.spec.idea === "runs" ? today : undefined),
+    readCommitmentReminders(memberId),
   ]);
   return commitmentDetail(item, facts, today, reminders);
 }
 
-/** POST commitments `{ idea }` */
+/** POST commitments `{ idea, lengthWeeks? }` */
 export const start = route(async (request, auth) => {
-  const { idea } = await body(request, z.object({ idea: z.string().refine(isIdea) }).strict());
+  const { idea, lengthWeeks } = await body(request, z.object({ idea: z.string().refine(isIdea), lengthWeeks: z.number().int().min(1).max(MAX_LENGTH_WEEKS).optional() }).strict());
   if (!isIdea(idea)) throw invalid();
-  return startCommitment(auth, idea, await readCommitmentFacts(auth.member.id, request.signal), request.signal);
+  await assertPrivateHealthAuthority(auth);
+  const runDay = idea === "runs" ? (await memberToday(auth.member.id)).today : undefined;
+  const facts = await readCommitmentFacts(auth.member.id, request.signal, runDay);
+  return startCommitment(auth, idea, facts, request.signal, lengthWeeks);
 });
 
 /** GET commitments/{id} */

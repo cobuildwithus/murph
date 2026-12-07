@@ -11,7 +11,8 @@ import {
 import { hostedOnboardingError } from "./errors";
 import {
   projectHostedMemberAssistantPreferences,
-  upsertHostedMemberAssistantPreferencesTx,
+  lockedAssistantPreferencesSelect,
+  updateLockedHostedMemberAssistantPreferencesTx,
   type HostedMailboxAppendDispatch,
 } from "./member-preferences";
 import { lockHostedMemberRow } from "./shared";
@@ -88,10 +89,11 @@ export async function completeHostedInitialOnboardingTx(input: {
   now: Date;
   prisma: Prisma.TransactionClient;
   request: HostedInitialOnboardingCompletionRequest;
+  appendWake?: typeof import("../hosted-mailbox/store").appendHostedMailboxEnvelopeTx;
 }): Promise<HostedInitialOnboardingCompletionResult> {
   await lockHostedMemberRow(input.prisma, input.memberId);
   const member = await input.prisma.hostedMember.findUnique({
-    select: hostedInitialOnboardingMemberSelect,
+    select: { ...lockedAssistantPreferencesSelect, initialOnboardingCompletedAt: true },
     where: { id: input.memberId },
   });
   if (!member) {
@@ -111,8 +113,8 @@ export async function completeHostedInitialOnboardingTx(input: {
   }
 
   const preferenceResult = input.request.action === "save"
-    ? await upsertHostedMemberAssistantPreferencesTx({
-        memberId: input.memberId,
+    ? await updateLockedHostedMemberAssistantPreferencesTx(member, {
+        appendWake: input.appendWake,
         occurredAt: input.now.toISOString(),
         preferences: input.request.preferences,
         prisma: input.prisma,

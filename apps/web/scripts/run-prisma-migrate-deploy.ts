@@ -115,6 +115,11 @@ const hostedWebPrismaCutoverDigests = new Map([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
+    "20261206160000_health_commitment_ends_on",
+    // The partial index keeps one open-ended goal per idea. Old Web writes a null end, so its starts stay unique.
+    new Set(["DROP INDEX"]),
+  ],
+  [
     "20261203220000_hosted_domain_root_authority_ml_dsa_65",
     // The replacement accepts every existing P-256 envelope and adds ML-DSA-65.
     new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),

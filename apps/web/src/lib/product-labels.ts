@@ -269,6 +269,7 @@ export type ProductContaminantSummary = {
 };
 
 export type ProductLabelsQueries = {
+  getByIds: (input: { ids: string[]; includeOffMarket: boolean }) => Promise<Map<string, ProductLabelDetail>>;
   getById: (input: {
     id: string;
     includeOffMarket: boolean;
@@ -402,52 +403,52 @@ export function createProductLabelsQueries(
     });
   }
 
+  async function getByIds({ ids: requested, includeOffMarket }: { ids: string[]; includeOffMarket: boolean }) {
+    const ids = [...new Set(requested.map(id => id.trim()).filter(isProductLabelLookupId))];
+    if (!ids.length) return new Map<string, ProductLabelDetail>();
+    let rows: ProductLabelSearchRow[];
+    try {
+      ({ rows } = await client.query<ProductLabelSearchRow>(
+        `
+      SELECT
+        id,
+        canonical_key AS "canonicalKey",
+        data_origin AS "dataOrigin",
+        data_origin_id AS "dataOriginId",
+        name,
+        brand,
+        upc,
+        off_market AS "offMarket",
+        label
+      FROM ${tableSql}
+      WHERE
+        id = ANY($1::text[])
+        AND ($2::boolean OR off_market = false)
+        AND ${PRODUCT_LABEL_SOURCE_FILTER_SQL}
+      `,
+        [ids, includeOffMarket],
+      ));
+    } catch (error) {
+      throwProductLabelsSearchFailure("search_rows", error);
+    }
+
+    try {
+      const items = await attachProductContaminantSummaries(
+        client,
+        tableSql,
+        rows,
+      );
+
+      return new Map(items.map(item => [item.id, item]));
+    } catch (error) {
+      throwProductLabelsSearchFailure("contaminant_summary", error);
+    }
+  }
+
   return {
-    async getById(input) {
-      const id = input.id.trim();
-
-      if (!isProductLabelLookupId(id)) {
-        return null;
-      }
-
-      let rows: ProductLabelSearchRow[];
-      try {
-        ({ rows } = await client.query<ProductLabelSearchRow>(
-          `
-        SELECT
-          id,
-          canonical_key AS "canonicalKey",
-          data_origin AS "dataOrigin",
-          data_origin_id AS "dataOriginId",
-          name,
-          brand,
-          upc,
-          off_market AS "offMarket",
-          label
-        FROM ${tableSql}
-        WHERE
-          id = $1
-          AND ($2::boolean OR off_market = false)
-          AND ${PRODUCT_LABEL_SOURCE_FILTER_SQL}
-        LIMIT 1
-        `,
-          [id, input.includeOffMarket],
-        ));
-      } catch (error) {
-        throwProductLabelsSearchFailure("search_rows", error);
-      }
-
-      try {
-        const [item] = await attachProductContaminantSummaries(
-          client,
-          tableSql,
-          rows,
-        );
-
-        return item ?? null;
-      } catch (error) {
-        throwProductLabelsSearchFailure("contaminant_summary", error);
-      }
+    getByIds,
+    async getById({ id, includeOffMarket }) {
+      return (await getByIds({ ids: [id], includeOffMarket })).get(id.trim()) ?? null;
     },
 
     async getByUpc(input) {

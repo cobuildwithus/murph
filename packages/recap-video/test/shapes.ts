@@ -1,3 +1,4 @@
+import { billing } from "../src/pages.js";
 import type { RecapVideoInput, RecapVideoPage } from "../src/index.js";
 import { FIXTURE_PAGES, FIXTURE_SCORE, withCues, type FixtureExtras } from "./fixture.js";
 
@@ -53,6 +54,10 @@ export const SHAPES: Shape[] = [
   { name: "cover-failed-photo", page: "page-0", build: base => ({ ...base, scenes: withoutScenes(base, "page-0") }) },
   { name: "cover-failed-words", page: "page-0", build: base => ({ ...onPage(base, "page-0", page => ({ ...page, fallback: { kind: "text", entryIds: [] } })), scenes: withoutScenes(base, "page-0") }) },
   { name: "cover-label", page: "page-0", build: base => withBlocks(base, "page-0", [{ kind: "kicker", text: "Week three" }, { kind: "headline", text: "The Mat Takes the Stand" }]) },
+
+  { name: "time-pair", page: "time", build: base => pages(base, all => all.flatMap(page => page.kind === "song"
+    ? [{ id: "time", kind: "time", background: "paper", blocks: [], memberIds: billing(base), amount: 100800, text: "more life together" }, page]
+    : [page])) },
 
   // Story pages: words alone, failed scenes, kicker, stat, long quote, each ground.
   { name: "words-alone-paper", page: "page-1", build: base => withBlocks(base, "page-1", [{ kind: "headline", text: "Ava missed Wednesday." }, { kind: "quote", quote: { who: "Ava", text: "it was raining inside" } }, { kind: "headline", text: "It was not raining inside." }], { kind: "text", background: "paper" }) },

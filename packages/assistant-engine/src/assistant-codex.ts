@@ -140,7 +140,12 @@ import {
 } from './assistant-codex/app-server-protocol.js'
 import {
   collectCodexCompactionResponseUsage,
+  collectCodexTurnResponseUsage,
+  createCodexTurnResponseUsageCollector,
+  readCodexTurnResponseUsages,
   type CodexCompactionResponseUsage,
+  type CodexTurnResponseUsage,
+  type CodexTurnResponseUsageCollector,
 } from './assistant-codex/compaction-usage.js'
 import {
   createCodexFinalResponseCompletionTracker,
@@ -409,6 +414,22 @@ interface GroupRoomModelInContext {
   digest: string | null | undefined
 }
 
+function applyGroupRoomModelDigestPatch(
+  inContext: GroupRoomModelInContext,
+  patch: { digest: string | null } | undefined,
+): void {
+  if (patch !== undefined) {
+    inContext.digest = patch.digest
+  }
+}
+
+function updateCodexActiveTurnModel(
+  currentModel: string | null,
+  event: ReturnType<typeof normalizeCodexEvent>,
+): string | null {
+  return event.kind === 'model_rerouted' ? event.model : currentModel
+}
+
 function forgetRoomModelPageAfterCompaction(
   inContext: GroupRoomModelInContext,
   message: CodexRpcMessage,
@@ -439,6 +460,138 @@ function observeCodexContextCompactionActivity(
   ) {
     tracker.observeProviderActivity()
   }
+}
+
+function resolveCodexIdleCompactEligible(input: {
+  ephemeral?: boolean | null
+  idleCompactEligible?: boolean | null
+}): boolean {
+  return input.idleCompactEligible ?? input.ephemeral !== true
+}
+
+function createInitialGroupSharedReadTurnState(input: {
+  resumeSessionId?: string | null
+  resumedGameRuleDigests?: readonly string[] | null
+}): MurphGroupSharedReadTurnState {
+  return {
+    currentSenderDecisionByMessageRef: new Map(),
+    ...(input.resumeSessionId && (input.resumedGameRuleDigests?.length ?? 0) > 0
+      ? { gameRulesSent: new Set(input.resumedGameRuleDigests) }
+      : {}),
+    invalid: false,
+    readProjectionScopeKeyBatches: [],
+    roster: null,
+  }
+}
+
+function observeCodexInFlightNonDynamicItem(
+  inFlightItems: Set<string>,
+  method: string | null,
+  message: CodexRpcMessage,
+): void {
+  if (method !== 'item/started' && method !== 'item/completed') {
+    return
+  }
+  const itemRecord = readCodexRecord(readCodexRecord(message.params)?.item)
+  const itemId = readCodexNonEmptyString(itemRecord?.id)
+  const itemType = readCodexNonEmptyString(itemRecord?.type)
+  if (
+    !itemId ||
+    itemType === 'dynamicToolCall' ||
+    itemType === 'reasoning' ||
+    itemType === 'agentMessage' ||
+    itemType === 'userMessage'
+  ) {
+    return
+  }
+  if (method === 'item/started') {
+    inFlightItems.add(itemId)
+  } else {
+    inFlightItems.delete(itemId)
+  }
+}
+
+function updateCodexActiveCompactionItemId(
+  current: string | null,
+  message: CodexRpcMessage,
+): string | null {
+  if (isCodexContextCompactionStarted(message)) {
+    return readCodexContextCompactionItemId(message) ?? 'compaction'
+  }
+  if (isCodexContextCompactionCompletion(message)) {
+    return null
+  }
+  return current
+}
+
+function observeCodexRawResponseUsage(input: {
+  activeCompactionItemId: string | null
+  activeTurnModel: string | null
+  codexThreadId: string | null
+  message: CodexRpcMessage
+  method: string | null
+  serviceTier?: string | null
+  turnId: string | null
+  turnResponseUsages: CodexTurnResponseUsageCollector
+}): void {
+  if (input.method !== 'rawResponse/completed') {
+    return
+  }
+  collectCodexTurnResponseUsage(
+    input.message,
+    { threadId: input.codexThreadId, turnId: input.turnId },
+    input.turnResponseUsages,
+    {
+      model: input.activeTurnModel,
+      requestKind: input.activeCompactionItemId !== null ? 'compaction' : 'turn',
+      serviceTier: normalizeNullableString(input.serviceTier),
+    },
+  )
+}
+
+function shouldInterruptGroupFinishWithoutReply(input: {
+  activeDynamicToolRequestCount: number
+  completedUserMessageOrdinal: number
+  deliveryContextOrdinal: number
+  dynamicToolKind: MurphDynamicToolRequest['kind']
+  groupConversation: boolean
+  hasRequiredUserVisibleOutput: boolean
+  inFlightNonDynamicItemCount: number
+  steerAttempted: boolean
+}): boolean {
+  return (
+    input.dynamicToolKind === 'finish-without-reply' &&
+    input.groupConversation &&
+    !input.steerAttempted &&
+    !input.hasRequiredUserVisibleOutput &&
+    input.activeDynamicToolRequestCount === 1 &&
+    input.inFlightNonDynamicItemCount === 0 &&
+    input.deliveryContextOrdinal === Math.max(0, input.completedUserMessageOrdinal)
+  )
+}
+
+function buildCodexTurnContextDigestResultFields(input: {
+  gameRulesSent?: Set<string>
+  groupRoomModelDigest: string | null | undefined
+}): {
+  gameRuleDigestsInContext?: readonly string[]
+  groupRoomModelDigestInContext?: string | null
+} {
+  return {
+    ...(input.gameRulesSent && input.gameRulesSent.size > 0
+      ? { gameRuleDigestsInContext: [...input.gameRulesSent].sort() }
+      : {}),
+    ...(input.groupRoomModelDigest !== undefined
+      ? { groupRoomModelDigestInContext: input.groupRoomModelDigest }
+      : {}),
+  }
+}
+
+function buildCodexTurnResponseUsagesField(
+  turnResponseUsages: CodexTurnResponseUsageCollector,
+): { responseUsages?: readonly CodexTurnResponseUsage[] } {
+  const responseUsages = readCodexTurnResponseUsages(turnResponseUsages)
+  return responseUsages ? { responseUsages } : {}
 }
 
 // A compaction can summarize away an earlier read_game result, so the next read returns its rules again.
@@ -571,8 +724,10 @@ export interface CodexAppServerTurnInput {
   onTraceEvent?: (event: AssistantProviderTraceEvent) => void
   followUpAttachmentAllowed?: boolean | null
   groupConversation?: boolean | null
+  idleCompactEligible?: boolean | null
   groupRoomModelMaintenanceAuthorized?: boolean | null
   groupRoomModelInjectedDigest?: string | null
+  resumedGameRuleDigests?: readonly string[] | null
   memberMemoryMaintenanceAuthorized?: boolean | null
   materializeWorkspaceArtifacts?: AssistantWorkspaceArtifactMaterializer | null
   productFeedbackRecorder?: AssistantTurnProductFeedbackRecorder | null
@@ -629,6 +784,7 @@ export interface CodexAppServerTurnFailureContext {
   }[]
   codexThreadId: string | null
   providerTurnId: string | null
+  responseUsages?: readonly CodexTurnResponseUsage[]
   rolloutRelativePath: string | null
 }
 
@@ -667,6 +823,7 @@ export function readCodexAppServerTurnFailureContext(
     reactions: (context.reactions ?? []).map((entry) => ({ ...entry })),
     codexThreadId: context.codexThreadId,
     providerTurnId: context.providerTurnId,
+    ...(context.responseUsages ? { responseUsages: [...context.responseUsages] } : {}),
     rolloutRelativePath: context.rolloutRelativePath,
   }
 }
@@ -698,7 +855,10 @@ export interface CodexAppServerTurnResult {
   /** Local receipt of the final `rawResponse/completed` for the selected reply. */
   finalResponseCompletion?: AssistantProviderTurnExecutionResult['finalResponseCompletion']
   responseMedia: AssistantResponseMedia[]
+  responseUsages?: readonly CodexTurnResponseUsage[]
   followUpRequest: AssistantProviderTurnExecutionResult["followUpRequest"]
+  gameRuleDigestsInContext?: readonly string[]
+  groupRoomModelDigestInContext?: string | null
   responseCard: AssistantResponseCard | null
   jsonEvents: unknown[]
   providerActionCount: number
@@ -985,7 +1145,9 @@ export async function executeCodexAppServerTurn(
   const processInput = await prepareCodexAppServerProcessInput(input)
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'murph-codex-'))
   const preparedImages = await materializeCodexImages({
+    groupConversation: input.groupConversation === true,
     images: normalizeCodexAppServerImageDetails({
+      groupConversation: input.groupConversation === true,
       images: input.images,
       model: input.model,
       modelProvider: input.modelProvider,
@@ -1233,6 +1395,7 @@ class CodexAppServerProcess {
 
   private activeTurn: CodexAppServerActiveTurnBinding | null = null
   private boundThreadGroupConversation = false
+  private boundThreadIdleCompactEligible = true
   private boundThreadId: string | null = null
   private boundThreadModel: string | null = null
   private boundThreadServiceTier: AssistantProviderServiceTier | null = null
@@ -2002,14 +2165,19 @@ class CodexAppServerProcess {
     if (isCodexContextCompactionCompletion(message)) {
       const messageThreadId = extractCodexThreadIdFromMessage(message)
       if (
-        messageThreadId !== null &&
-        this.boundThreadId !== null &&
-        messageThreadId !== this.boundThreadId
+        messageThreadId === null ||
+        this.lastThreadTokenUsage === null ||
+        messageThreadId === this.lastThreadTokenUsage.threadId
       ) {
-        return
+        this.lastThreadTokenUsage = null
       }
-      this.lastThreadTokenUsage = null
-      this.currentStateCompactionEpoch += 1
+      if (
+        messageThreadId === null ||
+        this.boundThreadId === null ||
+        messageThreadId === this.boundThreadId
+      ) {
+        this.currentStateCompactionEpoch += 1
+      }
       return
     }
 
@@ -2017,6 +2185,11 @@ class CodexAppServerProcess {
     const lastInputTokens =
       typeof update?.last?.inputTokens === 'number' ? update.last.inputTokens : null
     if (!update?.threadId || lastInputTokens === null) {
+      return
+    }
+    // Isolated/ephemeral warm turns (notifications, context handoffs, recaps)
+    // must not clobber the resident conversation thread's idle-compact vitals.
+    if (!this.boundThreadIdleCompactEligible) {
       return
     }
     // Subagent threads emit tokenUsage on this connection too; vitals must
@@ -2050,6 +2223,10 @@ class CodexAppServerProcess {
 
   noteBoundThreadGroupConversation(groupConversation: boolean): void {
     this.boundThreadGroupConversation = groupConversation
+  }
+
+  noteBoundThreadIdleCompactEligible(eligible: boolean): void {
+    this.boundThreadIdleCompactEligible = eligible
   }
 
   noteBoundThreadModel(model: string | null): void {
@@ -3295,12 +3472,7 @@ async function runCodexAppServerTurnOnProcess(
   const analyzeVideoTurnState =
     input.analyzeVideoTurnState ?? createAnalyzeVideoTurnState()
   const askGrokTurnState = input.askGrokTurnState ?? createAskGrokTurnState()
-  const groupSharedReadTurnState = {
-    currentSenderDecisionByMessageRef: new Map(),
-    invalid: false,
-    readProjectionScopeKeyBatches: [],
-    roster: null,
-  }
+  const groupSharedReadTurnState = createInitialGroupSharedReadTurnState(input)
   const groupRoomModelInContext: GroupRoomModelInContext = {
     digest: input.groupRoomModelInjectedDigest,
   }
@@ -3313,6 +3485,9 @@ async function runCodexAppServerTurnOnProcess(
   ]
   const subagentTokenUsageByTurn =
     new Map<string, CodexSubagentTurnTokenUsageSample>()
+  const turnResponseUsages = createCodexTurnResponseUsageCollector()
+  let activeTurnModel = normalizeNullableString(input.model)
+  let activeCompactionItemId: string | null = null
   let rolloutRelativePath: string | null = null
   let providerActionCount = 0
   const providerActionItemIds = new Set<string>()
@@ -3368,6 +3543,8 @@ async function runCodexAppServerTurnOnProcess(
   let releaseLiveTurn = () => {}
   const pendingDynamicToolRequests = new Set<Promise<void>>()
   const pendingProgressDeliveries = new Set<Promise<void>>()
+  let activeDynamicToolRequestCount = 0
+  const inFlightNonDynamicItemIds = new Set<string>()
   let dynamicToolExecutionChain: Promise<void> = Promise.resolve()
   const dynamicToolAbortController = new AbortController()
   const turnCompleted = new Promise<void>((resolve, reject) => {
@@ -3505,6 +3682,7 @@ async function runCodexAppServerTurnOnProcess(
       })),
       codexThreadId,
       providerTurnId: turnId,
+      ...buildCodexTurnResponseUsagesField(turnResponseUsages),
       rolloutRelativePath,
     } satisfies CodexAppServerTurnFailureContext
     codexAppServerTurnFailureContexts.set(error, context)
@@ -4667,6 +4845,54 @@ async function runCodexAppServerTurnOnProcess(
     }
 
     let dynamicToolRequestSettled = false
+    const handleDynamicToolFinalActionPatch = async (
+      result: Awaited<ReturnType<typeof executeMurphDynamicToolRequest>>,
+    ): Promise<boolean> => {
+      if (!result.finalActionPatch) {
+        return false
+      }
+      const applied = await applyFinalActionPatch(
+        result.finalActionPatch,
+        dynamicToolRequestDeliveryContextOrdinal,
+      )
+      if (!applied) {
+        recordDynamicToolRejection('conflict', undefined, result)
+        void tryWriteRpcMessage({
+          id: requestId,
+          result: {
+            success: false,
+            contentItems: [
+              {
+                type: 'inputText',
+                text: 'finish_without_reply unavailable after assistant output',
+              },
+            ],
+          },
+        })
+        return true
+      }
+      if (
+        !shouldInterruptGroupFinishWithoutReply({
+          activeDynamicToolRequestCount,
+          completedUserMessageOrdinal,
+          deliveryContextOrdinal: dynamicToolRequestDeliveryContextOrdinal,
+          dynamicToolKind: dynamicToolRequest.kind,
+          groupConversation: input.groupConversation === true,
+          hasRequiredUserVisibleOutput: hasRequiredUserVisibleOutput(),
+          inFlightNonDynamicItemCount: inFlightNonDynamicItemIds.size,
+          steerAttempted,
+        })
+      ) {
+        return false
+      }
+      // Safe group terminal silence: no other dynamic tool or Codex item is
+      // in flight and no steer occurred, so interrupt before returning a
+      // tool result to avoid a redundant closing LLM request.
+      dynamicToolRequestSettled = true
+      await interruptLiveTurnForTerminalNoReply()
+      return true
+    }
+    activeDynamicToolRequestCount += 1
     const runDynamicTool = () => withHostedCanonicalWritePort(
       hostedCanonicalWritePort,
       async () => {
@@ -4888,6 +5114,7 @@ async function runCodexAppServerTurnOnProcess(
       for (const runtimeIssueInput of result.runtimeIssueInputs ?? []) {
         pushRuntimeIssueInput(runtimeIssueInput)
       }
+      applyGroupRoomModelDigestPatch(groupRoomModelInContext, result.groupRoomModelDigestPatch)
       if (result.usageDraft) {
         additionalUsages.push(result.usageDraft)
       }
@@ -5000,27 +5227,8 @@ async function runCodexAppServerTurnOnProcess(
           return
         }
       }
-      if (result.finalActionPatch) {
-        const applied = await applyFinalActionPatch(
-          result.finalActionPatch,
-          dynamicToolRequestDeliveryContextOrdinal,
-        )
-        if (!applied) {
-          recordDynamicToolRejection('conflict', undefined, result)
-          void tryWriteRpcMessage({
-            id: requestId,
-            result: {
-              success: false,
-              contentItems: [
-                {
-                  type: 'inputText',
-                  text: 'finish_without_reply unavailable after assistant output',
-                },
-              ],
-            },
-          })
-          return
-        }
+      if (await handleDynamicToolFinalActionPatch(result)) {
+        return
       }
       if (result.reactionPatch && dynamicToolDeliveryContextOrdinal !== null) {
         reactionPatches = [
@@ -5106,6 +5314,7 @@ async function runCodexAppServerTurnOnProcess(
         },
       })
     }).finally(() => {
+      activeDynamicToolRequestCount = Math.max(0, activeDynamicToolRequestCount - 1)
       releaseNoReplyRequestReservation?.()
     })
 
@@ -5181,11 +5390,17 @@ async function runCodexAppServerTurnOnProcess(
     }
     lastEventError = extractCodexErrorMessage(message) ?? lastEventError
     lastEventErrorInfo = extractCodexErrorInfo(message) ?? lastEventErrorInfo
+    observeCodexInFlightNonDynamicItem(inFlightNonDynamicItemIds, method, message)
     observeCodexContextCompactionActivity(finalResponseCompletion, message)
+    activeCompactionItemId = updateCodexActiveCompactionItemId(
+      activeCompactionItemId,
+      message,
+    )
     forgetGameRulesAfterCompaction(groupSharedReadTurnState, message)
     forgetRoomModelPageAfterCompaction(groupRoomModelInContext, message)
 
     const normalizedEvent = normalizeCodexEvent(message)
+    activeTurnModel = updateCodexActiveTurnModel(activeTurnModel, normalizedEvent)
     recordProviderEventReceipt(normalizedEvent)
     const runtimeIssueInput = actionRuntimeIssueTracker.recordEvent({
       activeTurnId: turnId,
@@ -5598,8 +5813,18 @@ async function runCodexAppServerTurnOnProcess(
       method === 'rawResponse/completed'
     ) {
       // Raw response notifications can contain provider payload content and
-      // do not belong in the parent turn's persisted event surface. Only the
-      // receipt instant of a turn-scoped completion is kept.
+      // do not belong in the parent turn's persisted event surface. Capture
+      // only content-free per-response usage counters and completion timing.
+      observeCodexRawResponseUsage({
+        activeCompactionItemId,
+        activeTurnModel,
+        codexThreadId,
+        message,
+        method,
+        serviceTier: input.serviceTier,
+        turnId,
+        turnResponseUsages,
+      })
       finalResponseCompletion.observeRawNotification({
         activeTurnId: turnId,
         messageTurnId,
@@ -5703,7 +5928,9 @@ async function runCodexAppServerTurnOnProcess(
     steerAttempted = true
     const liveTurn = requireLiveTurnIds()
     const preparedSteerImages = await materializeCodexImages({
+      groupConversation: input.groupConversation === true,
       images: normalizeCodexAppServerImageDetails({
+        groupConversation: input.groupConversation === true,
         images: steerInput.images,
         model: input.model,
         modelProvider: input.modelProvider,
@@ -5916,6 +6143,9 @@ async function runCodexAppServerTurnOnProcess(
     lifecycleStage = 'turn_start'
     codexProcess.noteBoundThreadGroupConversation(
       input.groupConversation === true,
+    )
+    codexProcess.noteBoundThreadIdleCompactEligible(
+      resolveCodexIdleCompactEligible(input),
     )
     codexProcess.noteBoundThreadModel(input.model ?? null)
     codexProcess.noteBoundThreadServiceTier(input.serviceTier ?? null)
@@ -6165,7 +6395,12 @@ async function runCodexAppServerTurnOnProcess(
       selectedFromEarlierSampling: finalResponseCandidate !== null,
     }),
     responseMedia: finalHasDeliverableOutput ? [...finalResponseMedia] : [],
+    ...buildCodexTurnResponseUsagesField(turnResponseUsages),
     followUpRequest: finalFollowUpRequest(finalDeliveryContextOrdinal, finalHasDeliverableOutput),
+    ...buildCodexTurnContextDigestResultFields({
+      gameRulesSent: groupSharedReadTurnState.gameRulesSent,
+      groupRoomModelDigest: groupRoomModelInContext.digest,
+    }),
     responseCard: finalHasDeliverableOutput ? deliveredFinalResponseCard : null,
     jsonEvents,
     providerActionCount,

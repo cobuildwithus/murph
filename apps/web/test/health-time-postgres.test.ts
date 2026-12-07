@@ -1,4 +1,4 @@
-import { stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { shortMovingRun, recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -6,7 +6,7 @@ import * as healthCrypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
 import { commitTimeBatch } from "../src/lib/health-time/reconcile";
-import { earningVersions, pay, replayWeek, storedPin } from "../src/lib/health-time/earning-week";
+import { earningVersions, occurrenceId, pay, replayWeek, storedPin } from "../src/lib/health-time/earning-week";
 import { PacedWeek } from "../src/lib/health-time/paced-week";
 import { readTime, readTimeWeek } from "../src/lib/health-time/read";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
@@ -74,11 +74,37 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     const original = new PacedWeek(pin);
     const action = { kind: "steps_day", dose: 8150, id: "steps_day/" + today, day: today, received: today,
       proof: "device", provider: "apple", original: true, complete: true, identity_resolved: true, eligible_on_day: true };
-    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today })!;
+    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today }, 3)!;
     await admit(id,0,{ kind: "week_pin", weekStart: monday, version: 3, state: { pin, ...earningVersions } },payment);
     const rows = (await readTimeWeek(id,monday)).rows;
     expect(original.balance.standard[1]).toBeGreaterThan(0);
     expect(replayWeek(storedPin(rows)!.pin,rows).balance).toEqual(original.balance);
+  });
+
+  it("replays a pre-expansion pin and keeps fast reported runs on its original tariff", async () => {
+    const id = (await member()).member.id;
+    const frozen = {week: monday, version: "time-5" as const, zone: "UTC", sex: "2" as const, age: 48, eligible: true,
+      movement_ok: true, zones_ok: true, food_ok: false, lane: "steps" as const, step_provider: "apple", sleep_provider: null,
+      step_wear: "unknown" as const, reserve: {}, history: {}, gap: 0, coverage: 0, panel: 0,
+      workout_providers: ["apple","fitbit","whoop"], pace_providers: ["apple"]};
+    const book = new PacedWeek(frozen);
+    const evidence = {day: today, received: today, eligible_on_day: true, complete: true, identity_resolved: true, proof: "device"};
+    const steps = pay(book, {sourceId: "wrist", sourceKind: "vault", revision: "1", observedAt: today,
+      action: {...evidence, id: occurrenceId("steps_day", today), kind: "steps_day", original: true, provider: "apple", dose: 8150}}, 3)!;
+    const start = Date.parse(today + "T07:00:00Z");
+    const runs = ["whoop", "fitbit"].map((provider, i) => {
+      const session = {sourceId: provider, sourceKind: "workout" as const, revision: "1", observedAt: today,
+        action: {...evidence, id: provider, kind: "running", provider, op: "workout" as const,
+          interval: [start+i*3600000, start+i*3600000+1800000] as [number,number], movingMs: 1800000, distance_m: 4600}};
+      const receipt = pay(book, session, 3)!;
+      expect(receipt).toMatchObject({standard:[0,0,0], settlement:{state:{fact:{method:"recorded",mv:[0,0]}}}});
+      return receipt;
+    });
+    await admit(id, 0, {kind:"week_pin", weekStart:monday, version:3, state:{pin:frozen, ...earningVersions}}, steps, ...runs);
+    const rows = (await readTimeWeek(id, monday)).rows;
+    const saved = storedPin(rows)!.pin;
+    expect(saved).toEqual(frozen);
+    expect(JSON.stringify(replayWeek(saved, rows).balance)).toBe('{"personal":[0,1406,2210],"reference":[0,1406,2210],"standard":[0,1406,2210]}');
   });
 
   it.each(["legacy","recorded","absolute"] as const)("uses qualified %s run receipts in four-week history", async method => {
@@ -93,11 +119,29 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await stepWeekRides(await member(65), available); } finally { vi.useRealTimers(); }
   }, 30000);
 
-  it("prices typed wearable runs and deduplicates a recorder under the member lock", async () => {
+  it.each(["whoop", "fitbit"] as const)("prices Junction %s runs once across wearable and recorder copies", async provider => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
-    try { await typedRunScenario(await member(21)); } finally { vi.useRealTimers(); }
+    try { await typedRunScenario(await member(21), provider); } finally { vi.useRealTimers(); }
   },30000);
+
+  it("keeps the old sessions tariff and reservation for manual Fitbit workouts", async () => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await preExpansionManualFitbit(await member(65)); } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it.each([false, true])("preserves pre-expansion Garmin runs and late WHOOP revisions with implicit pace=%s", async implicitPace => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await preExpansionRuns(await member(65), implicitPace); } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it.each([false, true])("retains the time-3 Sunday boundary when the device arrives first=%s", async deviceFirst => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await legacySundayRun(await member(65), deviceFirst); } finally { vi.useRealTimers(); }
+  }, 30000);
 
   it.each(["run","ride"] as const)("reserves a cross-midnight recorder %s against the opposite device classification", async kind => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -111,7 +155,8 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await correctedDeviceWorkout(await member(65),sport); } finally { vi.useRealTimers(); }
   },30000);
 
-  it.each([["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+  it.each([["settles both weeks when a Junction run moves for ten seconds", shortMovingRun],
+    ["pays a paused recorder run first and aliases its Garmin copy",recorderFirstPace],["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
     "%s", async (_label, scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));

@@ -25,9 +25,6 @@ import {
   readAssistantCliSurfaceBootstrapContext,
   scopeAssistantCliSurfaceContractForAssistant,
 } from '../cli-surface-bootstrap.js'
-import {
-  refreshAssistantContextSnapshotBestEffort,
-} from '../context-snapshot.js'
 import { readAssistantCurrentStatePrompt } from '../current-state.js'
 import {
   assistantRouteSupportsGroupRoomModel,
@@ -66,8 +63,9 @@ import {
 } from '../conversation-persistence.js'
 import {
   listAssistantTranscriptEntries,
+  listAssistantTranscriptTailEntries,
 } from '../store.js'
-import { findEntriesAfterBookmark, readTranscriptBoundary } from '../transcript-bookmark.js'
+import { findEntriesAfterBookmark, readTranscriptBoundary, readTranscriptTailAtBookmark } from '../transcript-bookmark.js'
 import {
   ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT,
 } from '../store/persistence.js'
@@ -146,7 +144,6 @@ import {
   type AssistantPromptTimeContext,
 } from '../prompt-time.js'
 
-const ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS = 64
 
 export interface AssistantRouteTurnPlan {
   customConnections?: readonly HostedCustomConnectionManifestEntry[]
@@ -165,6 +162,8 @@ export interface AssistantRouteTurnPlan {
   onboardingGuidanceInjected: boolean
   /** Digest of the room-model page whose body this turn's context carries. */
   groupRoomModelInjectedDigest?: string | null
+  /** SHA-256 digests of read_game rule blocks already present in the resumed Codex thread. */
+  resumedGameRuleDigests?: readonly string[]
   codexContinuation: AssistantCodexContinuation
   planningDiagnostics: AssistantRoutePlanningDiagnostics
   resume: AssistantRouteCodexResumePlan | null
@@ -902,13 +901,35 @@ function resolveRouteNativeResumeThreadId({
   }
 }
 
-/** Only a page body that really reached this turn's context lets show omit it. */
+/** Only a page body that really reached this thread's context lets show omit it. */
+function canReuseGroupRoomModelOnResume(
+  groupRoomModel: AssistantGroupRoomModelPrompt | null,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): boolean {
+  return Boolean(
+    groupRoomModel?.bodyDigest &&
+    resumeBinding?.groupRoomModelDigest === groupRoomModel.bodyDigest,
+  )
+}
+
+function resolveResumedGameRuleDigestsField(
+  resumeCodexThreadId: string | null,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): { resumedGameRuleDigests?: readonly string[] } {
+  return resumeCodexThreadId !== null && (resumeBinding?.gameRuleDigests?.length ?? 0) > 0
+    ? { resumedGameRuleDigests: resumeBinding!.gameRuleDigests }
+    : {}
+}
+
 function resolveGroupRoomModelInjectedDigest(
   groupRoomModel: AssistantGroupRoomModelPrompt | null,
   turnContextPrompt: string | null,
+  reusedFromResumedThread = false,
 ): string | null {
-  return groupRoomModel?.bodyDigest
-    && turnContextPrompt?.includes(groupRoomModel.prompt)
+  if (!groupRoomModel?.bodyDigest) {
+    return null
+  }
+  return reusedFromResumedThread || turnContextPrompt?.includes(groupRoomModel.prompt)
     ? groupRoomModel.bodyDigest
     : null
 }
@@ -1012,7 +1033,11 @@ export async function resolveAssistantRouteTurnPlan(
     input.profile.promptProfile === 'conversation' && privateInteractiveAudience
 
   const routePlanSettled = await Promise.allSettled([
-    readRouteTranscript(input.input.vault, input.session.sessionId),
+    readRouteTranscript(
+      input.input.vault,
+      input.session.sessionId,
+      resolveRouteTranscriptBookmark(input, resumeBinding),
+    ),
     measureRoutePlanningAsync(
       routePlanningSpans,
       'followUpContextElapsedMs',
@@ -1043,37 +1068,13 @@ export async function resolveAssistantRouteTurnPlan(
           () => readAssistantCliSurfaceBootstrapContext(),
         )
       : Promise.resolve(null),
-    (async () => {
-      if (privateInteractiveProviderTurn) {
-        // A small vault can repair its navigation snapshot before provider start.
-        // Larger vaults yield to the degraded prompt instead of delaying the turn.
-        let remainingRefreshSteps =
-          ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS
-        await measureRoutePlanningAsync(
-          routePlanningSpans,
-          'assistantContextSnapshotRefreshElapsedMs',
-          () => refreshAssistantContextSnapshotBestEffort({
-            shouldYield: () => {
-              if (remainingRefreshSteps <= 0) {
-                return true
-              }
-              remainingRefreshSteps -= 1
-              return false
-            },
-            vaultRoot: input.input.vault,
-          }),
-        )
-      }
-      return maintenanceTurn || systemNotificationTurn || !privateInteractiveAudience
-        ? undefined
-        : await measureRoutePlanningAsync(
-            routePlanningSpans,
-            'assistantContextSnapshotElapsedMs',
-            () => readAssistantCurrentStatePrompt({
-              vaultRoot: input.input.vault,
-            }),
-          )
-    })(),
+    readOptionalAssistantContextSnapshot({
+      maintenanceTurn,
+      privateInteractiveAudience,
+      routePlanningSpans,
+      systemNotificationTurn,
+      vaultRoot: input.input.vault,
+    }),
   ])
   const unwrapSettled = <T,>(result: PromiseSettledResult<T>): T => {
     if (result.status === 'rejected') {
@@ -1081,7 +1082,7 @@ export async function resolveAssistantRouteTurnPlan(
     }
     return result.value
   }
-  const routeTranscript = unwrapSettled(routePlanSettled[0])
+  let routeTranscript = unwrapSettled(routePlanSettled[0])
   const { followUp, customConnections } = unwrapSettled(routePlanSettled[1])
   const gameLoreGuidance = unwrapSettled(routePlanSettled[2])
   const groupRoomModel = unwrapSettled(routePlanSettled[3])
@@ -1211,9 +1212,13 @@ export async function resolveAssistantRouteTurnPlan(
     acceptedInputItems: input.acceptedInputItems ?? [],
     turnTrigger: input.input.turnTrigger ?? null,
   })
-  const assistantDynamicContextPrompts = [
+  const canReuseGroupRoomModelFromResume = canReuseGroupRoomModelOnResume(
+    groupRoomModel,
+    resumeBinding,
+  )
+  const buildAssistantDynamicContextPrompts = (includeGroupRoomModelPrompt: boolean) => [
     ...hostedDynamicContextPrompts,
-    ...(groupRoomModel ? [groupRoomModel.prompt] : []),
+    ...optionalPrompt(includeGroupRoomModelPrompt ? groupRoomModel?.prompt ?? null : null),
     ...gameGroupPointerPrompts(input, userActionAcceptedInputIds, conversationScope),
     ...gamePhotoContextPrompts(input, userActionAcceptedInputIds, conversationScope),
     ...privateGameReminderPrompts(input, conversationScope, userActionAcceptedInputIds),
@@ -1238,6 +1243,7 @@ export async function resolveAssistantRouteTurnPlan(
   const pollsAvailable = areConversationPollsAvailable(input, userActionAcceptedInputIds, currentAudienceDeliveryFields.channel, scheduledInvocationScope)
   const buildRouteSystemPromptResult = (options: {
     assistantCliContract: string | null
+    includeGroupRoomModelPrompt: boolean
     injectOnboardingGuidance: boolean
   }) => {
     if (input.profile.promptProfile === 'maintenance') {
@@ -1277,7 +1283,9 @@ export async function resolveAssistantRouteTurnPlan(
         input.sharedPlan.cliAccess.env,
       ),
       assistantCliContract: options.assistantCliContract,
-      assistantDynamicContextPrompts: assistantDynamicContextPrompts,
+      assistantDynamicContextPrompts: buildAssistantDynamicContextPrompts(
+        options.includeGroupRoomModelPrompt,
+      ),
       assistantHostedAutomationAvailable:
         input.hostedToolContext?.automationTool != null,
       assistantHostedDeviceConnectProviders:
@@ -1336,11 +1344,12 @@ export async function resolveAssistantRouteTurnPlan(
         Boolean(normalizeNullableString(section)),
       )
       .join('\n\n')
-  const threadStartPromptResult = measureRoutePlanningSync(
+  let threadStartPromptResult = measureRoutePlanningSync(
     routePlanningSpans,
     'primarySystemPromptElapsedMs',
     () => buildRouteSystemPromptResult({
       assistantCliContract: bootstrapAssistantCliContract,
+      includeGroupRoomModelPrompt: !canReuseGroupRoomModelFromResume,
       injectOnboardingGuidance: shouldInjectOnboardingGuidance,
     }),
   )
@@ -1460,7 +1469,22 @@ export async function resolveAssistantRouteTurnPlan(
     threadStartDeveloperInstructions,
     dynamicTools,
   })
+  routeTranscript = await ensureFullRouteTranscriptIfFreshThread(
+    input,
+    resumeCodexThreadId,
+    routeTranscript,
+  )
   assertRecapContinuationCompatible(input, resumeCodexThreadId)
+  const groupRoomModelReusedFromResumedThread =
+    resumeCodexThreadId !== null && canReuseGroupRoomModelFromResume
+  threadStartPromptResult = maybeRebuildPromptForGroupRoomModelFallback({
+    bootstrapAssistantCliContract,
+    buildRouteSystemPromptResult,
+    canReuseGroupRoomModelFromResume,
+    groupRoomModelReusedFromResumedThread,
+    shouldInjectOnboardingGuidance,
+    threadStartPromptResult,
+  })
   const conversationHistoryMessages =
     await resolveCommittedTranscriptHistoryMessages(resumeCodexThreadId)
   const shouldPrepareBootstrapContext = resumeCodexThreadId === null
@@ -1525,7 +1549,9 @@ export async function resolveAssistantRouteTurnPlan(
     groupRoomModelInjectedDigest: resolveGroupRoomModelInjectedDigest(
       groupRoomModel,
       turnContextPrompt,
+      groupRoomModelReusedFromResumedThread,
     ),
+    ...resolveResumedGameRuleDigestsField(resumeCodexThreadId, resumeBinding),
     codexContinuation: resolveAssistantCodexContinuation({
       resumeCodexThreadId,
     }),
@@ -1577,14 +1603,53 @@ type TranscriptHistoryCandidate = {
   userPromptKey: string | null
 }
 
-// Reads the transcript once per plan. An unread transcript is not an empty
-// one, so it gives no boundary and no bookmark is saved from this turn.
-async function readRouteTranscript(vault: string, sessionId: string): Promise<{
+function resolveRouteTranscriptBookmark(
+  input: AssistantRouteTurnPlanInput,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): TranscriptSeenThrough | undefined {
+  if (input.profile.threadScope === 'session-thread' || input.executionContext?.hosted?.gameRecapScope?.show) {
+    return resumeBinding?.transcriptSeenThrough
+  }
+  return undefined
+}
+
+function readOptionalAssistantContextSnapshot(input: {
+  maintenanceTurn: boolean
+  privateInteractiveAudience: boolean
+  routePlanningSpans: AssistantRoutePlanningSpanMetrics
+  systemNotificationTurn: boolean
+  vaultRoot: string
+}) {
+  if (input.maintenanceTurn || input.systemNotificationTurn || !input.privateInteractiveAudience) return undefined
+  return measureRoutePlanningAsync(
+    input.routePlanningSpans,
+    'assistantContextSnapshotElapsedMs',
+    () => readAssistantCurrentStatePrompt({ vaultRoot: input.vaultRoot }),
+  )
+}
+
+async function ensureFullRouteTranscriptIfFreshThread(
+  input: AssistantRouteTurnPlanInput,
+  resumeCodexThreadId: string | null,
+  routeTranscript: Awaited<ReturnType<typeof readRouteTranscript>>,
+) {
+  if (!resumeCodexThreadId && routeTranscript.tailOnly) {
+    return readRouteTranscript(input.input.vault, input.session.sessionId)
+  }
+  return routeTranscript
+}
+
+async function readRouteTranscript(vault: string, sessionId: string, bookmark?: TranscriptSeenThrough): Promise<{
   boundary: TranscriptSeenThrough | undefined
   entries: readonly AssistantTranscriptEntry[] | null
+  tailOnly: boolean
 }> {
-  const entries = await listAssistantTranscriptEntries(vault, sessionId).catch(() => null)
+  const tail = await readTranscriptTailAtBookmark(bookmark, (maxBytes) =>
+    listAssistantTranscriptTailEntries(vault, sessionId, { maxBytes }),
+  )
+  const entries = tail ?? await listAssistantTranscriptEntries(vault, sessionId).catch(() => null)
   return {
+    tailOnly: tail !== null,
     boundary: entries === null ? undefined : readTranscriptBoundary(entries),
     entries,
   }
@@ -2074,6 +2139,31 @@ function recapShowTools(dynamicTools: ReturnType<typeof resolveMurphDynamicTools
     ...dynamicTools.filter(tool => !['read_game', 'write_recap', 'game_lore', 'generate_image', 'generate_song'].includes(tool.name)),
     MURPH_READ_GAME_RECAP_TOOL, MURPH_WRITE_RECAP_FILE_TOOL, MURPH_GAME_LORE_TOOL, MURPH_GENERATE_IMAGE_RECAP_TOOL, MURPH_GENERATE_SONG_RECAP_TOOL,
   ];
+}
+
+function maybeRebuildPromptForGroupRoomModelFallback(input: {
+  bootstrapAssistantCliContract: string | null
+  buildRouteSystemPromptResult: (options: {
+    assistantCliContract: string | null
+    includeGroupRoomModelPrompt: boolean
+    injectOnboardingGuidance: boolean
+  }) => ReturnType<typeof buildAssistantSystemPromptResult>
+  canReuseGroupRoomModelFromResume: boolean
+  groupRoomModelReusedFromResumedThread: boolean
+  shouldInjectOnboardingGuidance: boolean
+  threadStartPromptResult: ReturnType<typeof buildAssistantSystemPromptResult>
+}): ReturnType<typeof buildAssistantSystemPromptResult> {
+  if (
+    !input.canReuseGroupRoomModelFromResume ||
+    input.groupRoomModelReusedFromResumedThread
+  ) {
+    return input.threadStartPromptResult
+  }
+  return input.buildRouteSystemPromptResult({
+    assistantCliContract: input.bootstrapAssistantCliContract,
+    includeGroupRoomModelPrompt: true,
+    injectOnboardingGuidance: input.shouldInjectOnboardingGuidance,
+  })
 }
 
 function connectedToolAvailability(context: AssistantHostedToolContext | null | undefined) {

@@ -27,6 +27,7 @@ type ProductLabelsLookupParam =
   | { key: "upc"; value: string };
 
 type ProductLabelsRouteQueries<TItem> = {
+  getByIds: (input: { ids: string[]; includeOffMarket: boolean }) => Promise<ReadonlyMap<string, TItem>>;
   getById: (input: {
     id: string;
     includeOffMarket: boolean;
@@ -226,6 +227,16 @@ export function createProductLabelsRouteHandlers<TItem>(
     const startedAt = performance.now();
 
     try {
+      const plans = uniqueQueries.map(q => resolveLabelLookupParams(q, config));
+      // Food GTINs prefer a UPC match. Only misses enter the exact-ID query.
+      const preferredUpcs = plans.flatMap(([first]) => first?.key === "upc" ? [first.value] : []);
+      const upcs = new Map(await mapLimit(preferredUpcs, BATCH_SEARCH_CONCURRENCY, async upc =>
+        [upc, await config.getByUpc({ upc, includeOffMarket })] as const));
+      const ids = plans.flatMap(plan => {
+        if (plan[0]?.key === "upc" && upcs.get(plan[0].value)) return [];
+        return plan.filter(lookup => lookup.key === "id").map(lookup => lookup.value);
+      });
+      const exact = ids.length ? await config.getByIds({ ids, includeOffMarket }) : new Map<string, TItem>();
       const uniqueResults = await mapLimit(
         uniqueQueries,
         BATCH_SEARCH_CONCURRENCY,
@@ -236,7 +247,7 @@ export function createProductLabelsRouteHandlers<TItem>(
             includeOffMarket,
             limit,
             q,
-          }),
+          }, { ids: exact, upcs }),
         }),
       );
       const resultByQuery = new Map(
@@ -336,10 +347,12 @@ async function lookupProductLabels<TItem>(
     limit: number;
     q: string;
   },
+  batch?: { ids: ReadonlyMap<string, TItem>; upcs: ReadonlyMap<string, TItem | null> },
 ): Promise<TItem[]> {
-  for (const lookup of resolveLabelLookupParams(input.q, config)) {
+  const lookups = resolveLabelLookupParams(input.q, config);
+  for (const lookup of lookups) {
     if (lookup.key === "id") {
-      const item = await config.getById({
+      const item = batch ? batch.ids.get(lookup.value) : await config.getById({
         id: lookup.value,
         includeOffMarket: input.includeOffMarket,
       });
@@ -352,7 +365,7 @@ async function lookupProductLabels<TItem>(
     }
 
     if (lookup.key === "upc") {
-      const item = await config.getByUpc({
+      const item = batch?.upcs.has(lookup.value) ? batch.upcs.get(lookup.value) : await config.getByUpc({
         upc: lookup.value,
         includeOffMarket: input.includeOffMarket,
       });

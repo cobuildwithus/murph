@@ -215,6 +215,7 @@ import {
   MURPH_REACT_TO_MESSAGE_TOOL,
   MURPH_GROUP_CHAT_TOOL,
   MURPH_GROUP_DATA_TOOL,
+  MURPH_GROUP_READ_SHARED_TOOL,
   MURPH_GROUP_MEMBERSHIP_TOOL,
   MURPH_GROUP_SHARED_READ_TOOL,
   MURPH_GROUP_USAGE_TOOL,
@@ -15560,13 +15561,13 @@ describeRealCodex('real Codex group-chat behavior e2e', () => {
         })}\n`)
         // Count attempted calls as well as successful reads: no invalid call followed by a repair.
         expect(attempts).toHaveLength(1)
-        expect(attempts[0]?.tool).toBe(MURPH_GROUP_DATA_TOOL.name)
+        expect(attempts[0]?.tool).toBe(MURPH_GROUP_READ_SHARED_TOOL.name)
         expect(attempts[0]?.argumentsValue).toEqual({
           action: 'read_shared', projectionScopes: expect.arrayContaining([sleepScope, timeZoneScope]), freshness,
         })
         expect(attempts[0]?.argumentsValue.projectionScopes).toHaveLength(2)
         expect(actions).toHaveLength(1)
-        expect(actions[0]).toMatchObject({ tool: MURPH_GROUP_DATA_TOOL.name, success: true })
+        expect(actions[0]).toMatchObject({ tool: MURPH_GROUP_READ_SHARED_TOOL.name, success: true })
         expect(sharedRequests).toEqual([{
           includeCompanionPresence: true,
           projectionScopes: expect.arrayContaining([sleepScope, timeZoneScope]), freshness,
@@ -44838,7 +44839,7 @@ async function runGroupSharedStepsReadJourney(input: {
     const sharedReads = readCapabilityRoutingActions(result.jsonEvents).filter(
       (action) =>
         action.kind === 'dynamic'
-        && action.tool === (input.fullGroupTools ? MURPH_GROUP_DATA_TOOL.name : MURPH_GROUP_SHARED_READ_TOOL.name),
+        && action.tool === (input.fullGroupTools ? MURPH_GROUP_READ_SHARED_TOOL.name : MURPH_GROUP_SHARED_READ_TOOL.name),
     )
     const finalAnswerEventIndex = result.jsonEvents.findIndex((event) => {
       const record = readRecord(event)

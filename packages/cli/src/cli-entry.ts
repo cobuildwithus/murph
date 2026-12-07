@@ -367,6 +367,9 @@ async function stopWarmCodexAppServerForCliExit(): Promise<void> {
 }
 
 export function loadCliEnvFiles(cwd = process.cwd()): void {
+  // Matches HOSTED_RUNTIME_PROCESS_ENV in @murphai/hosted-execution/env without
+  // pulling @murphai/hosted-execution onto the scoped vault-cli entry graph.
+  if (process.env.MURPH_HOSTED_RUNTIME_PROCESS === '1') return
   // Keep exported shell variables authoritative while allowing repo-local
   // `.env` files to provide defaults for operator commands.
   for (const fileName of ['.env.local', '.env']) {

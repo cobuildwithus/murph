@@ -1,8 +1,9 @@
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({ bearer: vi.fn(), callback: vi.fn(), record: vi.fn(), read: vi.fn() }));
+vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({ assertActiveHostedMemberAccessAllowed: vi.fn() }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({}) }));
-vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: m.bearer }));
+vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireHostedMemberAuthFromBearerToken: m.bearer }));
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({ requireHostedCloudflareCallbackJsonRequest: m.callback }));
 vi.mock("@/src/lib/companion/presence", () => ({ recordCompanionHeartbeat: m.record, readRuntimeCompanionPresence: m.read }));
 import { POST as heartbeat } from "../app/api/companion/heartbeat/route";

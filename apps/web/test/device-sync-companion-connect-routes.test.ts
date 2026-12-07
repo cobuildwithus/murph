@@ -277,7 +277,7 @@ describe("disconnect", () => {
     mocks.access.mockRejectedValue(hostedOnboardingError({ code: "HOSTED_ACCESS_REQUIRED", httpStatus: 403, message: "Access." }));
     mocks.grant.mockResolvedValue({ scope: "launch.health-data", status: "revoked" });
     expect((await disconnect(post("connect-sources/oura/disconnect"), forSource("oura"))).status).toBe(200);
-    expect(mocks.settings).toHaveBeenCalledWith({ member, toDisconnect: true });
+    expect(mocks.settings).toHaveBeenCalledWith({ member, toDisconnect: true, catalog: true });
     expect(mocks.disconnectConnectionSource).toHaveBeenCalledTimes(1);
     expect((await disconnect(post("connect-sources/oura/disconnect", undefined, false), forSource("oura"))).status).toBe(401);
   });

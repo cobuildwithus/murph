@@ -321,3 +321,157 @@ export async function readClinicalReviewChanges(vaultRoot: string, runRef: strin
     return { items, more: false };
   });
 }
+
+export interface ClinicalReceiptBindingParentSummary {
+  matchKey: string;
+  system: string;
+  manifestPath: string;
+  rawRef: string;
+}
+
+export interface ClinicalReceiptRetrievalBatchSummary {
+  batch: number;
+  generation: number | undefined;
+  inputDigest: string;
+  manifestPath?: string;
+  manifestSha256?: string;
+  bindingParents: ClinicalReceiptBindingParentSummary[];
+}
+
+export interface ClinicalChangeReceiptShardInspection {
+  runRef: string;
+  relativePath: string;
+  exists: boolean;
+  valid: boolean;
+  rowCount: number;
+  connectionId: string | null;
+  runId: string | null;
+  generation: number | null;
+  hasInconsistentIdentity: boolean;
+  duplicateRetrievalBatch: boolean;
+  hasDurableEffects: boolean;
+  retrievalBatches: ClinicalReceiptRetrievalBatchSummary[];
+  bindingParents: ClinicalReceiptBindingParentSummary[];
+  witnessPaths: string[];
+}
+
+function summarizeReceiptBindingParents(
+  binding: ClinicalChangeReceipt["binding"],
+): ClinicalReceiptBindingParentSummary[] {
+  if (!binding) return [];
+  const { parents, ...location } = binding;
+  return parents.map((parent) => {
+    const locator = { ...location, ...parent };
+    return {
+      matchKey: clinicalMatchKey(locator),
+      system: parent.system,
+      manifestPath: location.manifestPath,
+      rawRef: parent.rawRef,
+    };
+  });
+}
+
+function receiptRowHasDurableEffects(
+  receipt: ClinicalChangeReceipt,
+  invalidatedFacets: StoredReceipt["invalidatedFacets"],
+): boolean {
+  if (receipt.changes.length > 0 || (invalidatedFacets?.length ?? 0) > 0 || (receipt.witnesses?.length ?? 0) > 0) {
+    return true;
+  }
+  const p = receipt.presentation;
+  if (receipt.identity.unit.kind === "retrieval") {
+    return !p || p.createdCount > 0 || p.supersededCount > 0 || p.retractedCount > 0 || p.visibleChanges.length > 0;
+  }
+  return p !== undefined && (p.createdCount > 0 || p.supersededCount > 0 || p.retractedCount > 0 || p.visibleChanges.length > 0);
+}
+
+/** Lists all clinical change-receipt shard runRefs (`<64-hex>`) present on disk. */
+export async function listClinicalChangeReceiptRunRefs(vaultRoot: string): Promise<string[]> {
+  const directory = await resolveVaultPathOnDisk(vaultRoot, VAULT_LAYOUT.clinicalChangeReceiptDirectory);
+  let entries;
+  try { entries = await opendir(directory.absolutePath); }
+  catch (error) { if (isErrnoException(error) && error.code === "ENOENT") return []; throw error; }
+  const refs: string[] = [];
+  for await (const { name } of entries) {
+    if (/^[a-f0-9]{64}\.jsonl$/u.test(name)) refs.push(name.slice(0, -6));
+  }
+  return refs.sort();
+}
+
+/** Private inspection of one clinical change-receipt shard without exposing raw private bookkeeping. */
+export function inspectClinicalChangeReceiptShard(
+  vaultRoot: string,
+  runRef: string,
+): Promise<ClinicalChangeReceiptShardInspection> {
+  const relativePath = shardPath(runRef);
+  return withCanonicalWriteLock(vaultRoot, async () => {
+    const file = await resolveVaultPathOnDisk(vaultRoot, relativePath);
+    try { await lstat(file.absolutePath); }
+    catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        return {
+          runRef, relativePath, exists: false, valid: false, rowCount: 0,
+          connectionId: null, runId: null, generation: null,
+          hasInconsistentIdentity: false, duplicateRetrievalBatch: false, hasDurableEffects: false,
+          retrievalBatches: [], bindingParents: [], witnessPaths: [],
+        };
+      }
+      throw error;
+    }
+    const result: ClinicalChangeReceiptShardInspection = {
+      runRef, relativePath, exists: true, valid: true, rowCount: 0,
+      connectionId: null, runId: null, generation: null,
+      hasInconsistentIdentity: false, duplicateRetrievalBatch: false, hasDurableEffects: false,
+      retrievalBatches: [], bindingParents: [], witnessPaths: [],
+    };
+    const seenBatches = new Set<number>();
+    try {
+      for await (const { receipt, invalidatedFacets } of readRun(vaultRoot, runRef)) {
+        result.rowCount += 1;
+        recordReceiptRowInspection(result, seenBatches, receipt, invalidatedFacets);
+      }
+    } catch (error) {
+      if (error instanceof VaultError && (error.code === "CLINICAL_RECEIPT_INVALID" || error.code === "CLINICAL_RECEIPT_UNSUPPORTED_VERSION")) {
+        result.valid = false;
+        return result;
+      }
+      throw error;
+    }
+    if (result.rowCount === 0) result.valid = false;
+    return result;
+  });
+}
+
+function recordReceiptRowInspection(
+  result: ClinicalChangeReceiptShardInspection,
+  seenBatches: Set<number>,
+  receipt: ClinicalChangeReceipt,
+  invalidatedFacets: StoredReceipt["invalidatedFacets"],
+): void {
+  const { connectionId, runId, unit, inputDigest } = receipt.identity;
+  if (result.connectionId === null) result.connectionId = connectionId;
+  else if (result.connectionId !== connectionId) result.hasInconsistentIdentity = true;
+  if (result.runId === null) result.runId = runId;
+  else if (result.runId !== runId) result.hasInconsistentIdentity = true;
+  if (receiptRowHasDurableEffects(receipt, invalidatedFacets)) result.hasDurableEffects = true;
+  for (const w of receipt.witnesses ?? []) {
+    result.witnessPaths.push(w.direct.manifestPath, w.direct.rawRef, w.apple.manifestPath, w.apple.rawRef);
+  }
+  const parents = summarizeReceiptBindingParents(receipt.binding);
+  result.bindingParents.push(...parents);
+  if (unit.kind === "retrieval") {
+    if (unit.generation !== undefined) {
+      if (result.generation === null) result.generation = unit.generation;
+      else if (result.generation !== unit.generation) result.hasInconsistentIdentity = true;
+    }
+    if (seenBatches.has(unit.batch)) result.duplicateRetrievalBatch = true;
+    else seenBatches.add(unit.batch);
+    result.retrievalBatches.push({
+      batch: unit.batch,
+      generation: unit.generation,
+      inputDigest,
+      ...(receipt.binding ? { manifestPath: receipt.binding.manifestPath, manifestSha256: receipt.binding.manifestSha256 } : {}),
+      bindingParents: parents,
+    });
+  }
+}

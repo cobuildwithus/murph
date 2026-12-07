@@ -25,6 +25,6 @@ export const PUT = withJsonError(async (request: Request, context: { params: Pro
   const otherId = await resolveDecodedRouteParam(context.params, "memberId");
   const board = await withRetryableServerFailures(() => savePairBoardSharing(auth.member.id, otherId,
     { expectedMembershipId, expectedSharingRevision, numbers,
-      beforeMutationTx: tx => assertGameMemberAuthCurrentTx(auth, tx) }, request.signal));
+      beforeMutationTx: tx => assertGameMemberAuthCurrentTx(auth, tx) }));
   return jsonOk({ board }, 200, { "Cache-Control": "private, no-store" });
 });

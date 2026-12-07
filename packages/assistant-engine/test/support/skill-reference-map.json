@@ -316,7 +316,8 @@
     "tools": [
       "murph.group_consult",
       "murph.group_data",
-      "murph.group_membership"
+      "murph.group_membership",
+      "murph.group_read_shared"
     ]
   },
   "product-feedback": {

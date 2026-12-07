@@ -2,7 +2,10 @@ export { clinicalUnitPublication, heldAppleClinicalParents, readClinicalPresenta
 export type { ClinicalRetrievalBinding } from "./clinical-proof-types.ts";
 export { readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "./clinical-evidence.ts";
 export { readClinicalReviewChanges, hasClinicalRunChanges, clinicalChangeRunRef, listClinicalChangeReceipts, readClinicalChangeReceipt,
-  type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity } from "./clinical-change-receipts.ts";
+  inspectClinicalChangeReceiptShard, listClinicalChangeReceiptRunRefs,
+  type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, type ClinicalChangeReceiptShardInspection,
+  type ClinicalReceiptBindingParentSummary, type ClinicalReceiptRetrievalBatchSummary } from "./clinical-change-receipts.ts";
+export { validateClinicalRawSnapshot } from "./clinical-raw-validation.ts";
 export {
   BASELINE_EVENT_KINDS,
   BASELINE_SAMPLE_STREAMS,

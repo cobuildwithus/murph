@@ -24,7 +24,12 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", async (original) => ({ ...a
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedMailboxAppendRuntime: m.signal }));
 vi.mock("@/src/lib/hosted-execution/runtime-owner", async (original) => ({ ...await original<typeof import("@/src/lib/hosted-execution/runtime-owner")>(), requireHostedRuntimeCallbackTx: vi.fn() }));
 vi.mock("@/src/lib/hosted-mailbox/runtime-access", async (original) => ({ ...await original<typeof import("@/src/lib/hosted-mailbox/runtime-access")>(), requireHostedRuntimeActiveAccessForUpdateTx: vi.fn() }));
-vi.mock("@/src/lib/hosted-onboarding/hosted-member-identity-store", () => ({ readHostedMemberIdentity: async ({ memberId }: { memberId: string }) => ({ phoneNumber: memberId === m.first ? "+15555550101" : "+15555550102", phoneNumberVerifiedAt: m.phones ? new Date() : null }) }));
+vi.mock("@/src/lib/hosted-onboarding/hosted-member-identity-store", () => ({
+  readHostedMemberIdentity: async ({ memberId }: { memberId: string }) => ({ phoneNumber: memberId === m.first ? "+15555550101" : "+15555550102", phoneNumberVerifiedAt: m.phones ? new Date() : null }),
+  readHostedMemberVerifiedPhoneNumbers: async ({ memberIds }: { memberIds: readonly string[] }) => new Map(
+    m.phones ? memberIds.map(memberId => [memberId, memberId === m.first ? "+15555550101" : "+15555550102"]) : [],
+  ),
+}));
 vi.mock("@/src/lib/hosted-onboarding/linq-line-store", async (original) => ({ ...await original<typeof import("@/src/lib/hosted-onboarding/linq-line-store")>(),
   listHostedLinqHealthyProactiveLines: async () => [{ phoneNumber: "+15555550100", phoneNumberLookupKey: m.lineKey, maxNewConversationsPerDay: 10 }],
   claimHostedLinqProactiveConversationCapacityTx: async () => true,

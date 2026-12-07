@@ -1,6 +1,6 @@
 import "server-only";
-import { readProfilePairBoard } from "../game/board";
-import { gameMediaUrl } from "../game/views";
+import { prepareProfilePairBoard } from "../game/board";
+import { gameMediaUrl, gameProfileCover } from "../game/views";
 import { getPrisma } from "../prisma";
 import { assertProfileAccess, type ProfileAuth, type ProfileDb } from "./access";
 import { factorInfo, factors, formatReading } from "./factors";
@@ -29,36 +29,32 @@ function compareRows(theirs: Numbers, mine: Numbers, currentStreaks: Streaks) {
   return compare;
 }
 
-function profileCover(cover: { coverKind: string; coverArt: string | null; coverPhotoKey: string | null } | null) {
-  if (cover?.coverKind === "photo" && cover.coverPhotoKey) return { kind: "photo", url: gameMediaUrl(cover.coverPhotoKey) };
-  return cover?.coverKind === "art" ? { kind: "art", key: cover.coverArt } : null;
-}
-
-async function viewerAge(viewer: string, compare: boolean) {
+async function viewerAge(viewer: string, compare: boolean, signal: AbortSignal) {
   if (!compare) return null;
   const rows = (await storedPins(viewer)).filter(p => p.stored.kind === "age");
-  const [published] = await publishedPins(viewer, rows);
+  const [published] = await publishedPins(viewer, rows, undefined, signal);
   return published && { row: rows[0].row, published };
 }
 
 export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, signal: AbortSignal) {
   const db = getPrisma(), viewer = auth.member.id, isMe = viewer === owner;
   await assertProfileAccess(db, auth, owner);
-  const profile = await db.gameProfile.findUnique({ where: { memberId: owner },
-    select: { timeZone: true } });
-  const pinRows = await storedPins(owner);
-  const items = await readWorkingSelections(owner, viewer);
-  const streaks = await readProfileStreaks(owner, viewer);
-  const pins = await publishedPins(owner, pinRows, isMe ? streaks : undefined);
-  const theirAge = pins.find(p => p.card.kind === "biological_age");
-  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge));
-  const pair = isMe ? null : await readProfilePairBoard(viewer, owner, items.some(i => i.factor === "bedtime")).catch(error => {
-    // A game partner can have a group game and no pair board.
-    if (error?.code === "GAME_NOT_FOUND" || error?.code === "BOARD_PROJECTION_UNAVAILABLE") return null;
-    throw error;
-  });
+  const [profile, pinRows, items, streaks] = await Promise.all([
+    db.gameProfile.findUnique({ where: { memberId: owner }, select: { timeZone: true } }),
+    storedPins(owner), readWorkingSelections(owner, viewer), readProfileStreaks(owner, viewer),
+  ]);
   const zone = profile?.timeZone ?? "UTC";
-  const ownWorking = isMe ? await profileWorking(auth, owner, zone, null, signal, items) : null;
+  const [pins, pair, ownWorking] = await Promise.all([
+    publishedPins(owner, pinRows, isMe ? streaks : undefined, signal),
+    isMe ? null : prepareProfilePairBoard(viewer, owner, items.some(i => i.factor === "bedtime")).catch(error => {
+      // A game partner can have a group game and no pair board.
+      if (error?.code === "GAME_NOT_FOUND" || error?.code === "BOARD_PROJECTION_UNAVAILABLE") return null;
+      throw error;
+    }),
+    isMe ? profileWorking(auth, owner, zone, null, signal, items) : null,
+  ]);
+  const theirAge = pins.find(p => p.card.kind === "biological_age");
+  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge), signal);
   return async (tx: ProfileDb) => {
     await assertProfileAccess(tx, auth, owner);
     const published = await tx.healthProfilePin.findMany({ where: { memberId: owner }, select: { sourceKey: true, specEncrypted: true }, take: 3 });
@@ -81,7 +77,7 @@ export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, s
       compare.unshift({ label: "Biological age", them: theirAge.card.title.number, you: myAge.published.card.title.number });
     }
     return { numbers: theirs ?? null, extras: { isMe,
-      cover: profileCover(cover),
+      cover: gameProfileCover(cover),
       pins: visiblePins.map(pin => isMe ? pin : { key: pin.key, card: pin.card, ...(pin.pinnedOn && { pinnedOn: pin.pinnedOn }) }), workingOn: workingRows.filter((_, index) => working.some(r => r.factor === items[index].lookup && r.since === items[index].since)),
       streaks: currentStreaks.map(({ row }) => {
         const fresh = partners.find(p => p.id === row.partner?.memberId);

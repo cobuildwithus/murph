@@ -373,8 +373,12 @@ export const workoutFamilies = ["apple", "garmin", "whoop", "oura", "fitbit", "p
 export type WorkoutFamily = typeof workoutFamilies[number];
 
 export const junctionPaceCapability = {
-  apple: true, garmin: true, oura: true, polar: true, whoop: false, fitbit: false,
-} satisfies Record<WorkoutFamily, boolean>;
+  apple: "hardware", garmin: "hardware", oura: "hardware", polar: "hardware", whoop: "provider", fitbit: "provider",
+} as const satisfies Record<WorkoutFamily, "hardware" | "provider">;
+
+export function providerReportedRun(family: WorkoutFamily | null, sport: unknown) {
+  return family !== null && junctionPaceCapability[family] === "provider" && timeWorkoutKind(sport) === "running";
+}
 
 export function workoutProviderFamily(slug: unknown): WorkoutFamily | null {
   if (typeof slug !== "string") return null;

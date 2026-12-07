@@ -1,4 +1,12 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import {
+  createClinicalDuplicateCleanupSignal,
+  finalizeClinicalDuplicateCleanupSnapshot,
+  isFatalClinicalCleanupError,
+  runHostedClinicalDuplicateCleanupAtQuiescentBoundary,
+  type HostedClinicalDuplicateCleanupMode,
+  type RunHostedClinicalDuplicateCleanupInput,
+} from "./hosted-runtime/clinical-duplicate-cleanup.ts";
 import { getHostedSystemMailboxModelFreeRouteActions } from "./hosted-runtime/mailbox-routing.ts";
 import { createHostedMealMediaBudget, createHostedMealMediaMaintenance, needsHostedMealMediaCheckpoint, withHostedMealMediaRetry, mergeHostedMealMediaRetry, type HostedMealMediaBudget } from "./hosted-runtime/meal-media-maintenance.ts";
 import { existsSync } from "node:fs";
@@ -844,6 +852,10 @@ function isHostedInitialBootstrapPending(input: {
 }
 
 export interface HostedWorkspaceRuntimeJobOptions {
+  /** Optional override for the one-time clinical duplicate raw cleanup pass (defaults to compiled mode). */
+  clinicalDuplicateCleanupMode?: HostedClinicalDuplicateCleanupMode;
+  /** Optional test hook to inject cleanup execution faults inside the quiescent boundary. */
+  executeClinicalDuplicateRunCleanup?: RunHostedClinicalDuplicateCleanupInput["executeRunCleanup"];
   /** Invocation-scoped diagnostic scalars for the completion log; never authority. */
   fetchTransportDiagnostics?: { read(): HostedRuntimeRedactedObject } | null;
   createCheckpointSnapshot: HostedWorkspaceSnapshotCheckpointBuilder;
@@ -2090,9 +2102,14 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         || BigInt(item.laneSeq) <= latestDeviceImportAdmissionConversationSeq) return;
       latestDeviceImportAdmissionConversationSeq = BigInt(item.laneSeq);
       deviceImportAdmissionOpenedAt = Date.now();
+      suspendHostedClinicalEnrichmentForForeground(clinicalEnrichmentController);
     };
     const closeDeviceImportAdmission = (): void => {
       deviceImportAdmissionOpenedAt = null;
+      resumeHostedBackgroundAfterForegroundAdmission(
+        clinicalEnrichmentController,
+        systemWork,
+      );
     };
     const importMailboxItem: HostedWorkspaceRunnerInput["importItem"] = (item, context) =>
       mailboxBudget.importItem(
@@ -2165,6 +2182,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     let pendingCanonicalReceiptCount = restored.canonicalWriteReceiptCount;
     // A restored log's metadata size is unknown until this invocation appends.
     let pendingCanonicalReceiptBytes: number | null = null;
+    let receiptCapacityBlocksDueNonClinicalSystemWork = false;
     const canonicalWriteReceiptLogBlocksBackgroundMaintenance = (): boolean =>
       pendingCanonicalReceiptCount
         >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_YIELD_THRESHOLD;
@@ -2184,6 +2202,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     const clearPendingCanonicalReceiptCount = (): void => {
       pendingCanonicalReceiptCount = 0;
       pendingCanonicalReceiptBytes = 0;
+      receiptCapacityBlocksDueNonClinicalSystemWork = false;
     };
     const canonicalWriteReceiptRecoveryFailed =
       restored.canonicalWriteReceiptRecoveryFailed;
@@ -3103,7 +3122,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     // Only canonical receipts may share an extraction window's checkpoint; see the controller.
     const readClinicalPendingCheckpointWork = () => classifyHostedClinicalPendingCheckpointWork({
       canonicalReceiptCount: pendingCanonicalReceiptCount,
-      canonicalReceiptLogNearlyFull: clinicalReceiptCapacityExhausted(),
+      canonicalReceiptLogNearlyFull:
+        clinicalReceiptCapacityExhausted() || receiptCapacityBlocksDueNonClinicalSystemWork,
       durableEffectCount: readOutstandingDurableCheckpointEffects().length,
       durableFollowUpPending: durableCheckpointFollowUpPending,
     });
@@ -4977,6 +4997,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                     // even when the provider outlasted the admission window.
                     if (acceptedInputContext.foregroundPriorityInputAccepted) {
                       deviceImportAdmissionOpenedAt = Date.now();
+                      suspendHostedClinicalEnrichmentForForeground(clinicalEnrichmentController);
                     }
                   };
                 },
@@ -5242,6 +5263,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         emitPhaseLog({ error, input, requestId, stage: "runtime", status: "fail" });
       },
     });
+    syncHostedClinicalEnrichmentForegroundSuspension(
+      clinicalEnrichmentController,
+      deviceImportAdmissionOpenedAt,
+    );
     pauseDetachedAssistantAskBeforeWorkspaceBoundary = async () => {
       await Promise.all([
         detachedAssistantAskController?.pauseAndRequeue(),
@@ -7488,6 +7513,12 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           setIdleCheckpointStartBy(Date.now());
         }
         await workspaceSystemWork.settleClinicalSyncProbe();
+        receiptCapacityBlocksDueNonClinicalSystemWork =
+          await isDueNonClinicalSystemWorkBlockedByCanonicalReceipts({
+            blockedByReceipts: canonicalWriteReceiptLogBlocksBackgroundMaintenance(),
+            nowMs: Date.now(),
+            vaultRoot: restored.vaultRoot,
+          });
         // Projected wakes share the full wait deadline, including retained work.
         const backgroundWait = readBackgroundCheckpointWait();
         const waitDeadlineMs = Math.max(idleCheckpointStartByMs, backgroundWait.deadline ?? 0);
@@ -7818,6 +7849,143 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             shouldInterrupt: (wake) => !wake.internal,
           });
         const checkpointSignal = checkpointWakeInterruption.signal ?? runtimeAbortController.signal;
+        let preCleanupDurableCheckpointEffectCount = 0;
+        const publishQuiescentSnapshot = async (): Promise<HostedWorkspaceCheckpointResponse> => {
+          const quiescentMailboxWake = await resolveHostedIdleBoundarySystemMailboxWake({ vaultRoot: restored.vaultRoot });
+          const checkpointNowMs = Date.now();
+          const recomputeCarriedDueAssistantWake = shouldRecomputeCarriedDueAssistantWake({
+            checkpointNowMs,
+            clinicalEnrichmentWorkObserved,
+            committedWorkspace,
+            durableCheckpointFollowUpPending,
+            idleCheckpointWake: checkpointInput.idleCheckpointWake,
+            invocationLocalProjectedAssistantWakeKey,
+            latestSystemWorkWake,
+            passProducedWakeSinceCheckpoint,
+          });
+          const idleWake = await resolveHostedQuiescentIdleWakeWithSystemWork({
+            assistantExecutionBlocked,
+            clinicalEnrichmentWorkObserved,
+            idleWake: clearCarriedAssistantWakeIfRecomputed(
+              checkpointInput.idleCheckpointWake,
+              recomputeCarriedDueAssistantWake,
+            ),
+            latestSystemWorkWake,
+            vaultRoot: restored.vaultRoot,
+          });
+          redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
+          const autonomousWakeWindow = readHostedAutonomousWakeWindow(
+            redactedStatus,
+            checkpointNowMs,
+          );
+          const autonomousFloorWindow = floorWindowForMemberAwaitedWork(
+            autonomousWakeWindow, memberAwaitedWorkObserved,
+          );
+          const quiescentWake = selectBudgetedQuiescentWake({
+            idleWake,
+            mailboxWake: quiescentMailboxWake,
+            nowMs: checkpointNowMs,
+            window: autonomousFloorWindow,
+          });
+          // Remove server-acknowledged terminal inputs before the bounded
+          // wake probe; retained acknowledgments are not maintenance work.
+          const handledConversationMailboxSelection =
+            await compactHostedConversationMailboxHandledItemSelection({
+              consumedThroughSeq: readHostedConversationConsumedSeqFromStatus(redactedStatus),
+              signal: checkpointSignal,
+              vaultRoot: restored.vaultRoot,
+            });
+          const defaultProcessingWake =
+            await resolveHostedSystemMailboxProcessingModeWake({
+              assistantExecutionBlocked,
+              autonomousWakeWindow: autonomousFloorWindow,
+              extraCandidates: [
+                createHostedRuntimeWakeCandidate(
+                  quiescentWake.nextWakeAt,
+                  quiescentWake.nextWakeReason,
+                  quiescentWake.autonomous === true,
+                ),
+              ],
+              mailboxImportRetryAt: null,
+              nowMs: checkpointNowMs,
+              operatorHomeRoot: restored.operatorHomeRoot,
+              runtimeEnv: invocationRuntimeEnv,
+              vaultRoot: restored.vaultRoot,
+            });
+          const checkpointWake = selectHostedDirtyCheckpointWake({
+            defaultProcessingWake,
+            quiescentWake,
+            recomputeCarriedDueAssistantWake,
+          });
+          const autonomousPublication = prepareAutonomousPublication(
+            checkpointWake, defaultProcessingWake, redactedStatus,
+            checkpointNowMs,
+          );
+          const systemMailboxProgressGeneration =
+            resolveHostedSystemMailboxCheckpointProgressGeneration({
+              currentGeneration:
+                // Canonical publications drained above can advance the builder
+                // without rebasing the foreground workspace projection.
+                checkpointRequestBuilder.latestWorkspace()
+                  ?.systemMailboxProgressGeneration ?? null,
+              progressed: systemMailboxProgressedSinceCheckpoint,
+            });
+          const published = await checkpointHostedRuntimeDirtyWorkspace({
+            assistantExecutionBlocked,
+            assertRuntimeNotAborted,
+            checkpointRequestBuilder,
+            handledConversationMailboxSelection,
+            checkpointSignal: checkpointWakeInterruption.signal,
+            expectedUserId: input.request.userId,
+            idleCheckpointTrigger: idleCheckpointPhaseLogDetails.idleCheckpointTrigger,
+            nextWakeAt: checkpointWake.nextWakeAt,
+            nextWakeReason: checkpointWake.nextWakeReason,
+            inboxMediaRetentionWakeAt:
+              checkpointInput.idleCheckpointWake.inboxMediaRetentionWakeAt,
+            issueExportPort: runtime.platform.issueExportPort ?? null,
+            nextDefaultProcessingWakeAt:
+              defaultProcessingWake.nextDefaultProcessingWakeAt,
+            nextDefaultProcessingWakeReason:
+              defaultProcessingWake.nextDefaultProcessingWakeReason,
+            onCanonicalWriteReceiptLogCleared: clearPendingCanonicalReceiptCount,
+            redactedStatus: autonomousPublication.status,
+            runtimeWakePendingAtCheckpoint,
+            runtimeAbortSignal: runtimeAbortController.signal,
+            vaultRoot: restored.vaultRoot,
+            workspacePort: foregroundWorkspacePort,
+            systemMailboxProgressGeneration,
+          });
+          acceptAutonomousPublication(autonomousPublication);
+          return published;
+        };
+        const persistClinicalDuplicateCleanupRun = async <T>(write: () => Promise<T>): Promise<T> => {
+          const workspace = overlayPendingWakeOnCommittedWorkspace(
+            runtimeStateDirty,
+            resolveCanonicalWriteDueAssistantServiceBarrierKey(),
+          );
+          const persisted = await runHostedWorkspaceCanonicalWriteAtBoundary({
+            previousRedactedStatus: workspace?.redactedStatus ?? redactedStatus,
+            runnerInput: {
+              ...baseRunnerInput,
+              workspace,
+              checkpointRuntimeRedactedStatus: async (cp) => checkpointRuntimeRedactedStatus({
+                ...cp,
+                nextWakeAt: workspace?.nextWakeAt ?? null,
+                nextWakeReason: workspace?.nextWakeReason ?? null,
+              }),
+            },
+            write,
+          });
+          if (persisted.canonicalWritePersisted && persisted.workspace) {
+            rebaseCommittedWorkspace(persisted.workspace);
+          } else if (persisted.redactedStatus) {
+            redactedStatus = mergeHostedWorkspaceInvocationRedactedStatus(
+              redactedStatus,
+              persisted.redactedStatus,
+            );
+          }
+          return persisted.result;
+        };
         try {
           latestCheckpointSnapshotCleanForWarmReuse = false;
           try {
@@ -7829,117 +7997,58 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               checkpointSignal,
             );
             checkpointWakeInterruption.signal?.throwIfAborted();
-            const quiescentMailboxWake = await resolveHostedIdleBoundarySystemMailboxWake({ vaultRoot: restored.vaultRoot });
-            const checkpointNowMs = Date.now();
-            const recomputeCarriedDueAssistantWake = shouldRecomputeCarriedDueAssistantWake({
-              checkpointNowMs,
-              clinicalEnrichmentWorkObserved,
-              committedWorkspace,
-              durableCheckpointFollowUpPending,
-              idleCheckpointWake: checkpointInput.idleCheckpointWake,
-              invocationLocalProjectedAssistantWakeKey,
-              latestSystemWorkWake,
-              passProducedWakeSinceCheckpoint,
-            });
-            const idleWake = await resolveHostedQuiescentIdleWakeWithSystemWork({
-              assistantExecutionBlocked,
-              clinicalEnrichmentWorkObserved,
-              idleWake: clearCarriedAssistantWakeIfRecomputed(
-                checkpointInput.idleCheckpointWake,
-                recomputeCarriedDueAssistantWake,
-              ),
-              latestSystemWorkWake,
+            let preCleanupCheckpoint: HostedWorkspaceCheckpointResponse | null = null;
+            const cleanupOutcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
               vaultRoot: restored.vaultRoot,
-            });
-            redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
-            const autonomousWakeWindow = readHostedAutonomousWakeWindow(
-              redactedStatus,
-              checkpointNowMs,
-            );
-            const autonomousFloorWindow = floorWindowForMemberAwaitedWork(
-              autonomousWakeWindow, memberAwaitedWorkObserved,
-            );
-            const quiescentWake = selectBudgetedQuiescentWake({
-              idleWake,
-              mailboxWake: quiescentMailboxWake,
-              nowMs: checkpointNowMs,
-              window: autonomousFloorWindow,
-            });
-            // Remove server-acknowledged terminal inputs before the bounded
-            // wake probe; retained acknowledgments are not maintenance work.
-            const handledConversationMailboxSelection =
-              await compactHostedConversationMailboxHandledItemSelection({
-                consumedThroughSeq: readHostedConversationConsumedSeqFromStatus(redactedStatus),
-                signal: checkpointSignal,
-                vaultRoot: restored.vaultRoot,
-              });
-            const defaultProcessingWake =
-              await resolveHostedSystemMailboxProcessingModeWake({
-                assistantExecutionBlocked,
-                autonomousWakeWindow: autonomousFloorWindow,
-                extraCandidates: [
-                  createHostedRuntimeWakeCandidate(
-                    quiescentWake.nextWakeAt,
-                    quiescentWake.nextWakeReason,
-                    quiescentWake.autonomous === true,
-                  ),
-                ],
-                mailboxImportRetryAt: null,
-                nowMs: checkpointNowMs,
-                operatorHomeRoot: restored.operatorHomeRoot,
-                runtimeEnv: invocationRuntimeEnv,
-                vaultRoot: restored.vaultRoot,
-              });
-            const checkpointWake = selectHostedDirtyCheckpointWake({
-              defaultProcessingWake,
-              quiescentWake,
-              recomputeCarriedDueAssistantWake,
-            });
-            const autonomousPublication = prepareAutonomousPublication(
-              checkpointWake, defaultProcessingWake, redactedStatus,
-              checkpointNowMs,
-            );
-            const systemMailboxProgressGeneration =
-              resolveHostedSystemMailboxCheckpointProgressGeneration({
-                currentGeneration:
-                  // Canonical publications drained above can advance the builder
-                  // without rebasing the foreground workspace projection.
-                  checkpointRequestBuilder.latestWorkspace()
-                    ?.systemMailboxProgressGeneration ?? null,
-                progressed: systemMailboxProgressedSinceCheckpoint,
-              });
-            checkpoint = await checkpointHostedRuntimeDirtyWorkspace({
-              assistantExecutionBlocked,
-              assertRuntimeNotAborted,
-              checkpointRequestBuilder,
-              handledConversationMailboxSelection,
-              checkpointSignal: checkpointWakeInterruption.signal,
-              expectedUserId: input.request.userId,
+              userId: input.request.userId,
+              mode: options.clinicalDuplicateCleanupMode,
+              executeRunCleanup: options.executeClinicalDuplicateRunCleanup,
               idleCheckpointTrigger: idleCheckpointPhaseLogDetails.idleCheckpointTrigger,
-              nextWakeAt: checkpointWake.nextWakeAt,
-              nextWakeReason: checkpointWake.nextWakeReason,
-              inboxMediaRetentionWakeAt:
-                checkpointInput.idleCheckpointWake.inboxMediaRetentionWakeAt,
-              issueExportPort: runtime.platform.issueExportPort ?? null,
-              nextDefaultProcessingWakeAt:
-                defaultProcessingWake.nextDefaultProcessingWakeAt,
-              nextDefaultProcessingWakeReason:
-                defaultProcessingWake.nextDefaultProcessingWakeReason,
-              onCanonicalWriteReceiptLogCleared: clearPendingCanonicalReceiptCount,
-              redactedStatus: autonomousPublication.status,
-              runtimeWakePendingAtCheckpoint,
-              runtimeAbortSignal: runtimeAbortController.signal,
-              vaultRoot: restored.vaultRoot,
-              workspacePort: foregroundWorkspacePort,
-              systemMailboxProgressGeneration,
+              runtimeOwnerHandoffRequested,
+              canonicalWriteReceiptRecoveryFailed,
+              signal: createClinicalDuplicateCleanupSignal(
+                runtimeAbortController.signal,
+                checkpointWakeInterruption.signal,
+              ),
+              shouldYield: () =>
+                options.shutdownSignal?.aborted === true
+                || runtimeOwnerHandoffRequested
+                || clinicalReceiptCapacityExhausted(),
+              publishPreCleanupSnapshot: async () => {
+                preCleanupCheckpoint = await publishQuiescentSnapshot();
+                preCleanupDurableCheckpointEffectCount += pendingDurableCheckpointEffects.length;
+                readyDurableCheckpointEffects.push(...pendingDurableCheckpointEffects.splice(0));
+                rebaseCommittedWorkspace(preCleanupCheckpoint.workspace);
+                redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
+                systemMailboxProgressedSinceCheckpoint = false;
+                runtimeStateDirty = false;
+                durableCheckpointFollowUpPending = false;
+                latestCheckpointSnapshotCleanForWarmReuse = false;
+              },
+              persistCanonicalCleanupRun: persistClinicalDuplicateCleanupRun,
+              onFatalBeforeThrow: async () => {
+                latestCheckpointSnapshotCleanForWarmReuse = false;
+                await clearHostedWorkspaceCleanCheckpointMarkerBestEffort(restored.vaultRoot);
+              },
             });
-            acceptAutonomousPublication(autonomousPublication);
+            checkpoint = await finalizeClinicalDuplicateCleanupSnapshot(
+              cleanupOutcome,
+              preCleanupCheckpoint,
+              publishQuiescentSnapshot,
+            );
           } finally {
             await checkpointWakeInterruption.dispose();
             checkpointWakeNotificationAfterCommit =
               checkpointWakeInterruption.takeNotification();
           }
         } catch (error) {
+          // Intentionally skip workspaceSystemWork.resume() for both post-commit
+          // cleanup faults and HostedCanonicalWriteOutcomeUnknownError (including on
+          // the normal checkpoint path): durable write outcome is unknown, so force
+          // cold restore rather than resuming workers on uncertain local state.
+          if (isFatalClinicalCleanupError(error)) {
+            throw error;
+          }
           workspaceSystemWork.resume();
           if (error instanceof HostedRuntimeCheckpointInterruptedByWakeError) {
             activePhaseLogger.close("workspace.checkpoint.idle_shutdown");
@@ -8012,7 +8121,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           stage: "workspace.checkpoint.idle_shutdown",
           status: "done",
         });
-        const durableCheckpointEffectCount = pendingDurableCheckpointEffects.length;
+        const durableCheckpointEffectCount =
+          preCleanupDurableCheckpointEffectCount + pendingDurableCheckpointEffects.length;
         readyDurableCheckpointEffects.push(...pendingDurableCheckpointEffects.splice(0));
         const conversationInputAhead = checkpoint.conversationInputAhead === true;
         rebaseCommittedWorkspace(checkpoint.workspace);
@@ -10691,6 +10801,42 @@ function hasHostedRuntimeEnvValue(
   key: string,
 ): boolean {
   return typeof env[key] === "string" && env[key].trim().length > 0;
+}
+
+function suspendHostedClinicalEnrichmentForForeground(
+  controller: HostedClinicalEnrichmentController | null,
+): void {
+  controller?.suspendForForeground();
+}
+
+function syncHostedClinicalEnrichmentForegroundSuspension(
+  controller: HostedClinicalEnrichmentController | null,
+  admissionOpenedAt: number | null,
+): void {
+  if (admissionOpenedAt !== null) {
+    controller?.suspendForForeground();
+  }
+}
+
+function resumeHostedBackgroundAfterForegroundAdmission(
+  controller: HostedClinicalEnrichmentController | null,
+  systemWork: ReturnType<typeof createHostedWorkspaceSystemWork> | null,
+): void {
+  controller?.resumeAfterForeground();
+  systemWork?.flushDeferredKick();
+}
+
+async function isDueNonClinicalSystemWorkBlockedByCanonicalReceipts(input: {
+  blockedByReceipts: boolean;
+  nowMs: number;
+  vaultRoot: string;
+}): Promise<boolean> {
+  if (!input.blockedByReceipts) return false;
+  const state = await readHostedSystemMailboxState(input.vaultRoot);
+  return state.pending.some((item) =>
+    (item.routeAction === "run-device-sync-wake" || item.routeAction === "import-apple-clinical-batch")
+    && item.status === "pending"
+    && (item.nextAttemptAt === null || Date.parse(item.nextAttemptAt) <= input.nowMs));
 }
 
 function createHostedDeferredStartupBackgroundController(input: {

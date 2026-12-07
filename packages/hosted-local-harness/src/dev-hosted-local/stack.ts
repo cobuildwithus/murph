@@ -1,4 +1,8 @@
 import { writePrivateTextFileAtomically } from "./private-text-file.ts";
+import {
+  HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
+  HOSTED_STRIPE_WEBHOOK_PATH,
+} from "@murphai/hosted-execution/stripe-webhook-events";
 import { buildHostedLocalWebAuthEnvironment, removeHostedLocalWebAuthorityEnvironment } from "../authority-env.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -168,7 +172,6 @@ export interface HostedLocalDevStack {
   workerBaseUrl: string;
 }
 
-const STRIPE_WEBHOOK_FORWARD_PATH = "/api/hosted-onboarding/stripe/webhook";
 const STRIPE_LISTENER_SECRET_CAPTURE_TIMEOUT_MS = 15_000;
 const HOSTED_LOCAL_E2E_PARSER_TOOLCHAIN_ENV = "HOSTED_LOCAL_E2E_PARSER_TOOLCHAIN";
 const HOSTED_LOCAL_PRESERVE_DOCKER_CONFIG_ENV = "MURPH_DEV_PRESERVE_DOCKER_CONFIG";
@@ -2570,11 +2573,13 @@ async function maybeStartStripeWebhookListener(input: {
     delete runtimeEnv.STRIPE_WEBHOOK_SECRET;
   }
 
-  const forwardUrl = `http://${config.webHost}:${config.webPort}${STRIPE_WEBHOOK_FORWARD_PATH}`;
+  const forwardUrl = `http://${config.webHost}:${config.webPort}${HOSTED_STRIPE_WEBHOOK_PATH}`;
 
   try {
     const result = await spawnStripeListenerWithSecretCapture({
-      args: ["listen", "--forward-to", forwardUrl],
+      // Forward only what the production endpoint subscribes to, so a handler
+      // whose event type production never receives fails here as well.
+      args: ["listen", "--events", HOSTED_STRIPE_WEBHOOK_EVENT_TYPES.join(","), "--forward-to", forwardUrl],
       command: "stripe",
       env: {
         ...runtimeEnv,

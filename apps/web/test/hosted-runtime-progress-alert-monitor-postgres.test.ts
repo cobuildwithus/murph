@@ -368,7 +368,14 @@ describe.skipIf(!runPostgresProof)(
       }
     }, 60_000);
 
-    it.each(["member.activated", "device-sync.wake", "meal-photo.captured"])("bounds %s deferral to imported work and the current owner's latest completed foreground input", async (kind) => {
+    it.each([
+      "member.activated",
+      "device-sync.wake",
+      "meal-photo.captured",
+      "clinical-records.sync-requested",
+      "clinical-records.apple-batch",
+      "clinical-records.enrichment-requested",
+    ])("bounds %s deferral to imported work and the current owner's latest completed foreground input", async (kind) => {
       const prisma = createPrismaClient({ databaseUrl, poolMax: 1 });
       const userId = `progress-activation-proof-${randomUUID()}`;
       const acceptedAt = new Date("2026-08-10T15:00:00Z");
@@ -432,6 +439,21 @@ describe.skipIf(!runPostgresProof)(
           await prisma.hostedWorkspace.update({ where: { userId }, data: { systemMailboxProgressGeneration } });
           await assertStalled(0);
         }
+        // Status-only canonical receipt-log commits advance checkpointed_at
+        // without finishing the full snapshot checkpoint.
+        await prisma.hostedWorkspace.update({ where: { userId }, data: {
+          checkpointedAt: new Date(+completedAt + 60_000),
+          redactedStatusJson: {
+            hostedMailboxSystemImportedSeq: "1",
+            hostedCanonicalWriteReceiptLogSha256: "a".repeat(64),
+          },
+        } });
+        await assertStalled(0);
+        await assertStalled(1, new Date(+deadline + 1));
+        await prisma.hostedWorkspace.update({ where: { userId }, data: {
+          systemMailboxProgressGeneration: 0n, checkpointedAt,
+          redactedStatusJson: { hostedMailboxSystemImportedSeq: "1" },
+        } });
         for (const override of [
           { redactedStatusJson: { hostedMailboxSystemImportedSeq: "0" } },
           { checkpointedAt: completedAt },

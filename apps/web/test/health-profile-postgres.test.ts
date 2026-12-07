@@ -81,7 +81,7 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     const key = await putGameMedia({ prefix: `game/${owner}/`, bytes: Uint8Array.from([255, 216, 255, 219]), contentType: "image/jpeg" });
     const save = (actorMemberId: string, cover: Record<string, unknown>) => runGameCommand({ actorMemberId, command: { ...cover, type: "setProfile" } });
     expect(await save(peer.member.id, { coverPhotoKey: key })).toMatchObject({ ok: false, error: { code: "MEDIA_MISSING" } });
-    expect(await save(owner, { coverPhotoKey: key })).toMatchObject({ ok: true });
+    expect(await save(owner, { coverPhotoKey: key })).toMatchObject({ ok: true, profile: { cover: { kind: "photo", url: expect.any(String) } } });
     expect((await readExtendedProfile(peer, owner, signal)).extras.cover).toMatchObject({ kind: "photo", url: expect.any(String) });
     expect(await authorizeMediaRead(peer.member.id, key)).toBe(true);
     expect(await authorizeMediaRead(other.member.id, key)).toBe(false);
@@ -90,10 +90,10 @@ describe.skipIf(!enabled)("Health profile publication", () => {
       await expect(serveGameMedia({ memberId: peer.member.id, key, delivery })).rejects.toMatchObject({ httpStatus: 404 });
     }
     await getPrisma().hostedMember.update({ where: { id: peer.member.id }, data: { billingStatus: "active" } });
-    await save(owner, { coverArt: "ink" });
+    expect(await save(owner, { coverArt: "ink" })).toMatchObject({ profile: { cover: { kind: "art", key: "ink" } } });
     expect(await authorizeMediaRead(peer.member.id, key)).toBe(false);
     expect((await readExtendedProfile(peer, owner, signal)).extras.cover).toEqual({ kind: "art", key: "ink" });
-    await save(owner, { cover: null });
+    expect(await save(owner, { cover: null })).toMatchObject({ profile: { cover: null } });
     expect((await readExtendedProfile(peer, owner, signal)).extras.cover).toBeNull();
   });
   it("fences replacement during sealing and preserves the chosen variant after its source disappears", async () => {
@@ -234,7 +234,7 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     expect(extras.compare?.rows).toEqual([{ label: "Biological age", them: "43.2", you: "40.8" }]);
     expect(extras.pins[0].card.chart).toEqual({ type: "hidden" });
     vi.mocked(profileAge.read).mockResolvedValue({ value: 43.2, gap: -0.8, timeZone: "UTC", revision: "republished" });
-    vi.spyOn(board, "readProfilePairBoard").mockRejectedValue(hostedOnboardingError({
+    vi.spyOn(board, "prepareProfilePairBoard").mockRejectedValue(hostedOnboardingError({
       code: "BOARD_PROJECTION_UNAVAILABLE", retryable: true, httpStatus: 503, message: "Unavailable",
     }));
     const after = await readExtendedProfile(peer, owner, signal);

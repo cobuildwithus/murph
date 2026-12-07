@@ -16,10 +16,11 @@ const mocks = vi.hoisted(() => ({
   control: vi.fn(), decode: vi.fn(), wake: vi.fn(), refresh: vi.fn(), pending: vi.fn(), prisma: vi.fn(() => ({})),
 }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: mocks.prisma }));
-vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.auth }));
+vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireHostedMemberAuthFromBearerToken: mocks.auth }));
 vi.mock("@/src/lib/better-auth/native-auth", () => ({
   assertHostedNativeMemberAuthCurrentTx: mocks.current, assertHostedNativeMemberAuthCurrentForRead: mocks.current,
 }));
+vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({ assertActiveHostedMemberAccessAllowed: vi.fn() }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
 vi.mock("@/src/lib/member-actions/pending", async (importOriginal) => ({

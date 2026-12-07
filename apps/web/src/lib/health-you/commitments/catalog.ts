@@ -26,7 +26,7 @@ export const ideas = {
   },
   runs: {
     title: "Runs", icon: "run", counter: "runs", unit: ["runs", "run"], watches: "rhr", good: "For your heart",
-    hint: "Any run your watch records.",
+    hint: "Runs recorded on your phone or watch.",
   },
   strength: {
     title: "Strength", icon: "lifts", counter: "lifts", unit: ["sessions", "session"], watches: null, good: "For strength",
@@ -94,6 +94,8 @@ export interface Facts {
   /** When sleep began, in minutes after noon. */
   bedtime: (number | null)[];
   runs: string[];
+  timedRuns?: import("./runs").TimedRun[];
+  runMeters?: Record<string, number>;
   lifts: string[];
   /** A watch recorded a workout in the last four weeks. */
   workouts: boolean;
@@ -205,6 +207,9 @@ export function hint(spec: Spec) {
   return ideas[spec.idea].hint;
 }
 
+export const MAX_LENGTH_WEEKS = 6;
+export const FINISHED_DAYS = 14;
+
 export type DayMark = "done" | "today" | "rest";
 
 /** One week of a commitment: its count and which days counted. */
@@ -250,7 +255,7 @@ export function stepUp(key: IdeaKey, facts: Facts): Omit<Offer, "weeks"> | null 
       return { idea: key, goal: Math.min(300, Math.max(30, Math.ceil((before + 15) / 5) * 5)), threshold: null, last: before };
     }
     case "runs": {
-      if (!facts.workouts) return null;
+      if (!facts.workouts && !facts.runs.some(day => day >= offset(facts.asOf, -28) && day <= facts.asOf)) return null;
       const before = last({ idea: key, goal: 0, threshold: null, weeks: null });
       return before >= 5 ? null : { idea: key, goal: before + 1, threshold: null, last: before };
     }

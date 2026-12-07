@@ -314,7 +314,14 @@ describe("hosted runtime progress health", () => {
     }
   });
 
-  it.each(["member.activated", "device-sync.wake", "meal-photo.captured"])("defers imported %s behind a current foreground checkpoint only until its deadline", (headKind) => {
+  it.each([
+    "member.activated",
+    "device-sync.wake",
+    "meal-photo.captured",
+    "clinical-records.sync-requested",
+    "clinical-records.apple-batch",
+    "clinical-records.enrichment-requested",
+  ])("defers imported %s behind a current foreground checkpoint only until its deadline", (headKind) => {
     const row = progressRow({
       progressOriginAt: "2026-08-10T15:30:00Z", lane: "system", runtimeKey: "runtime_a",
       headKind, workspaceCheckpointedAt: instant("2026-08-10T15:40:00Z"),
@@ -350,6 +357,18 @@ describe("hosted runtime progress health", () => {
     ]) {
       expect(summarize({ ...row, ...override }).anomalous).toBe(true);
     }
+    // Lightweight canonical receipt-log status commits advance checkpointed_at
+    // without compacting the snapshot, so deferral holds until the deadline.
+    expect(summarize({
+      ...row,
+      workspaceCheckpointedAt: instant("2026-08-10T15:59:30Z"),
+      workspaceCanonicalReceiptLogPending: true,
+    }).anomalous).toBe(false);
+    expect(summarize({
+      ...row,
+      workspaceCheckpointedAt: instant("2026-08-10T15:59:30Z"),
+      workspaceCanonicalReceiptLogPending: true,
+    }, new Date(+now + 60_001)).anomalous).toBe(true);
   });
 
   it("allows a checkpointed recap capacity retry but bounds the time to finish", () => {

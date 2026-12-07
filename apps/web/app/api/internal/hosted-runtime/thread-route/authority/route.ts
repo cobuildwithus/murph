@@ -6,7 +6,7 @@ import {
 } from "@murphai/hosted-execution/parsers";
 
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import { buildHostedThreadRouteAuthorityResponse } from "@/src/lib/hosted-execution/runtime-protocol";
 import {
@@ -25,17 +25,17 @@ import {
 import {
   assertHostedAssistantNotificationRouteAuthority,
 } from "@/src/lib/hosted-routing/assistant-notification-destination";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import { handoffHostedMailboxWake } from "@/src/lib/hosted-orchestration/mailbox-wake";
 import { getPrisma } from "@/src/lib/prisma";
 
 const HOSTED_THREAD_ROUTE_AUTHORITY_BODY_LIMIT_BYTES = 8 * 1024;
 
 export const POST = withJsonError(async (request: Request) => {
-  const memberId = await requireHostedCloudflareCallbackRequest(request, {
+  const { payload, userId: memberId } = await requireHostedCloudflareCallbackJsonRequest(request, {
     maxBodyBytes: HOSTED_THREAD_ROUTE_AUTHORITY_BODY_LIMIT_BYTES,
   });
-  const body = await readOptionalJsonObject(request);
+  const body = requireJsonObject(payload);
   const assistantAskCompletion = parseAssistantAskCompletionAuthority(
     body.assistantAskCompletion,
   );

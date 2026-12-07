@@ -540,9 +540,9 @@ describe("hosted runtime internal web routes", () => {
       return value;
     };
     mocks.getPrisma.mockReturnValue(prisma);
-    mocks.requireHostedCloudflareCallbackRequest.mockImplementationOnce(async () => {
+    mocks.requireHostedCloudflareCallbackJsonRequest.mockImplementationOnce(async (request: Request) => {
       elapsed += 30;
-      return "member_routes_1";
+      return { userId: "member_routes_1", payload: await request.json() };
     });
     mocks.requireHostedRuntimeCallbackTx.mockImplementationOnce(async () => { elapsed += 40; });
     mocks.hostedRuntimeMailboxMemberFindUnique.mockImplementationOnce(async () => {
@@ -674,7 +674,7 @@ describe("hosted runtime internal web routes", () => {
     const payload = parseHostedMailboxFetchResponse(await response.json());
 
     expect(response.status).toBe(200);
-    expect(mocks.requireHostedCloudflareCallbackRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.requireHostedCloudflareCallbackJsonRequest).toHaveBeenCalledTimes(1);
     expect(mocks.fetchHostedRuntimeMailboxProjection).toHaveBeenCalledTimes(1);
     expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
     expect(mocks.readHostedMemberAssistantModelPreference).not.toHaveBeenCalled();
@@ -1421,7 +1421,9 @@ describe("hosted runtime internal web routes", () => {
     expect(mocks.readHostedMailboxConsumedSeqByLane).toHaveBeenCalledTimes(cursorReads);
     expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledTimes(usageReads);
     if (usageReads) {
+      expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
       expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
+        memberState: buildRuntimeMailboxAccessRecord(),
         mode: "read_first",
         prisma: expect.objectContaining({ kind: "prisma" }),
         userId: "member_routes_1",
@@ -1524,9 +1526,9 @@ describe("hosted runtime internal web routes", () => {
     expect(workspace.hostedAssistantAstraAllowed).toBe(astraAllowed);
     expect(workspace.hostedAssistantPriorityUntil).toBe(!group
       ? "2026-09-24T12:00:00.000Z" : undefined);
-    // Every listed paid plan (and every group) may select Sol; Astra stays
-    // independently restricted by the assertion above.
-    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(true);
+    // Every listed paid personal plan may select Sol for subagents; groups stay
+    // inherited on their route's default model/effort, and Astra stays restricted above.
+    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(!group);
   });
 
   it("preloads approved customConnections only on fresh-claim reads, skips tools JSON, falls back without losing assistant settings, and omits invalid rows", async () => {

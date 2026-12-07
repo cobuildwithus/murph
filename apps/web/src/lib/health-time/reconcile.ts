@@ -12,20 +12,22 @@ import { currentTimePublication, readTimePublication } from "../health-you/read"
 import { getPrisma } from "../prisma";
 import type { TimeEvent } from "./event";
 import { priorHistory } from "./earning-history";
-import { closingPayment, earningVersions, pay, replayWeek, storedPin, type Candidate, type TimedCandidate, type OpenedRow } from "./earning-week";
+import { closingPayment, earningVersions, pay, replayWeek, storedPin, type Candidate, type OpenedRow } from "./earning-week";
 import { weekGames } from "./game-facts";
 import { prepareTimeEntries, type TimeProposal } from "./ledger";
 import { weekRecordings } from "./recorder-facts";
 import { readTimeWeek } from "./read";
 import type { PacedPin } from "./types";
 import { workoutCandidates, connectedWorkoutProviders, readWorkoutReservations } from "./workout-admission";
-import { workoutCalendar } from "./workout-source";
+import { workoutCalendar, workoutForPin } from "./workout-source";
 import { datedClearance, buildPin, canPinWeek, dailyVaultFacts, legacyVaultFacts } from "./vault-facts";
+
+const newPinReceiptVersion = 4;
 
 type Publication = { inputs: YouInputs; revision: string; time?: ReturnType<typeof datedClearance> };
 type EventRequest = { source: TimeEvent; expires: number };
 type Context = { earningDay: ReturnType<typeof workoutCalendar>; member: string; clock: Date; signal: AbortSignal; inputs?: YouInputs;
-  revision: string; sourceRevision: string; observedAt: string; legacyDates: Set<string>; dates: Set<string>; workouts: TimedCandidate[]; zones: Set<string>; event?: EventRequest };
+  revision: string; sourceRevision: string; observedAt: string; legacyDates: Set<string>; dates: Set<string>; workouts: ReturnType<typeof workoutCandidates>; zones: Set<string>; event?: EventRequest };
 
 function adjacentWeeks(day: string) {
   return [...new Set([-2,0,2].map(delta => mondayOf(offset(day,delta))))];
@@ -102,8 +104,11 @@ async function scanSources(context: Context, pin: PacedPin, zone: string, catalo
   }
   const dates = context.dates, scan = await sources(dates,true);
   const from = offset(pin.week,-1), through = offset(pin.week,7);
-  const movement = [...context.workouts,...scan.recordings?.facts ?? []]
-    .filter(candidate => candidate.action.day >= from && candidate.action.day <= through);
+  const inWindow = (candidate: Candidate) => candidate.action.day >= from && candidate.action.day <= through;
+  const recordings = scan.recordings?.facts.filter(inWindow) ?? [];
+  for (const {action} of recordings) action.zones_allowed_on_day = context.zones.has(action.day);
+  const movement = [...context.workouts.filter(inWindow).map(candidate => workoutForPin(candidate, pin)),
+    ...recordings];
   const candidates = [...scan.photos?.candidates ?? [],...movement,...inputs ? dailyVaultFacts(inputs,pin,clock,dates) : []];
   return { ...scan, candidates:candidates.sort(byWorkoutArrival), reservations:await readWorkoutReservations(member,movement,signal) };
 }
@@ -116,15 +121,16 @@ async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: A
     pin.schedule = { lift: schedule.days };
     pin.schedule_provenance = { lift: { source: "game", evidenceKey: schedule.key } };
   }
-  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: 3,
+  // Older Web skips pin receipts it cannot price. The settlement kernel stays time-5.
+  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: newPinReceiptVersion,
     state: { pin: { ...pin }, ...earningVersions, revision: c.sourceRevision, publication: c.revision } };
   return { receipt, unchanged: prior.unchanged };
 }
 
 function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnType<typeof scanSources>>, today: string) {
   const proposals: TimeProposal[] = [...scan.reservations?.corrections ?? []];
-  const frozen = rows.find(row => row.kind === "week_pin");
-  const modelVersion = frozen ? frozen.state.modelVersion : earningVersions.modelVersion;
+  const pinReceipt = rows.find(row => row.kind === "week_pin") ?? {state: earningVersions, version: newPinReceiptVersion};
+  const {modelVersion} = pinReceipt.state;
   if (typeof modelVersion !== "string") throw Error("Invalid frozen model version.");
   const book = replayWeek(pin,rows);
   for (const candidate of scan.candidates) {
@@ -137,7 +143,7 @@ function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnT
       }
       if (action.recorded && !action.original || mondayOf(action.day) !== pin.week) continue;
     }
-    const receipt = pay(book,candidate);
+    const receipt = pay(book,candidate,pinReceipt.version);
     if (receipt && action.op === "workout") scan.reservations?.reserve(sourceId,sourceId,action.day,action.interval);
     if (receipt) proposals.push({ ...receipt, modelVersion });
   }
@@ -237,6 +243,12 @@ export async function reconcileTime(member: string, published?: Publication, clo
   const db = getPrisma();
   return withInputAuthority(() => assertBrowserVaultMemberAuthority({ memberId: member, prisma: db }), async () => {
     const input = published?.inputs;
+    // The commitment's source date is outside the workout revision used by Time.
+    const typedWorkouts = (input?.typedWorkouts ?? []).map(source => {
+      const workout = { ...source };
+      delete workout.sourceDay;
+      return workout;
+    });
     const admitted: TimeProposal[] = [];
     for (let attempt = 0; attempt < 2; attempt++) {
       signal.throwIfAborted();
@@ -250,7 +262,7 @@ export async function reconcileTime(member: string, published?: Publication, clo
       if (today !== source.asOf) break;
       const { earningDay, weeks } = await workoutRouting(member,today,source.timeZone,clock,signal,input,event);
       const dates = new Set(source.dates), zones = new Set(source.zones);
-      const workouts = workoutCandidates(earningDay,input?.typedWorkouts ?? [],dates,zones,clock,source.observedAt,input?.evidence);
+      const workouts = workoutCandidates(earningDay,typedWorkouts,dates,zones,clock,source.observedAt,input?.evidence);
       const context = { ...source, earningDay, member, inputs:input, clock, signal, workouts,
         legacyDates:new Set(source.legacyDates), zones, dates, event };
       let retry = false;

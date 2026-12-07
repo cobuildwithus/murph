@@ -562,7 +562,12 @@ describe('game recap dynamic contract', () => {
     expect(MURPH_READ_GAME_TOOL.description).not.toContain('loreGuidance')
     expect(MURPH_GAME_LORE_TOOL.inputSchema).toEqual({
       type: 'object', additionalProperties: false, required: ['operation'],
-      properties: { operation: { enum: ['read', 'replace'] }, content: { type: 'string' } },
+      properties: {
+        operation: { enum: ['read', 'append', 'patch', 'replace'] },
+        content: { type: 'string' },
+        oldText: { type: 'string' },
+        newText: { type: 'string' },
+      },
     })
   })
   it('shows no model game selector and binds reads and writes to the trusted recap scope', async () => {
@@ -979,6 +984,48 @@ it('submits host-owned song timings without asking the draft to carry them', asy
 it('both-win settled meaning is present in every read-facts block', () => {
   expect(GAME_READ_FACTS_GUIDANCE).toContain('A both_get stake is a prize both players get if both do every scheduled day. After such a game the result lists it once each way: say they both earned it, never that one owes the other. If either missed a day it lapsed; leave it out.');
 });
+
+it('supports incremental append and unique patch edits on game_lore and enforces read-only recap access', async () => {
+  const { executeGameTool, readGameDynamicToolRequest } = await import('../src/assistant-codex/dynamic-tools/games.js')
+  let lore = '2026-10-01: Ava ran 5 miles.\n2026-10-02: Leo skipped.'
+  const ctx: AssistantHostedToolContext = {
+    ...context(),
+    readGameLore: async () => lore,
+    replaceGameLore: async (next) => { lore = next },
+  }
+  const run = async (args: unknown, targetCtx = ctx) => {
+    const parsed = readGameDynamicToolRequest({ arguments: args, tool: 'game_lore' })
+    if (!parsed || parsed.kind !== 'game') throw new Error('Expected game_lore request')
+    return await executeGameTool({ context: targetCtx, request: parsed.request })
+  }
+
+  expect((await run({ operation: 'append', content: '2026-10-03: Both finished.' })).rpcResult.success).toBe(true)
+  expect(lore).toBe('2026-10-01: Ava ran 5 miles.\n2026-10-02: Leo skipped.\n2026-10-03: Both finished.\n')
+
+  expect((await run({
+    operation: 'patch',
+    oldText: '2026-10-02: Leo skipped.',
+    newText: '2026-10-02: Leo made it up late.',
+  })).rpcResult.success).toBe(true)
+  expect(lore).toContain('2026-10-02: Leo made it up late.')
+
+  // Missing and ambiguous targets fail without mutating lore.
+  expect((await run({ operation: 'patch', oldText: 'missing line', newText: 'x' })).rpcResult.success).toBe(false)
+  expect((await run({ operation: 'patch', oldText: '2026-10-', newText: '2026-11-' })).rpcResult.success).toBe(false)
+
+  // Read-only recap scope blocks append and patch too.
+  const readOnlyCtx: AssistantHostedToolContext = {
+    ...ctx,
+    currentGameRecapScope: () => ({
+      eventId: 'evt-1',
+      gameId: 'game-1',
+      loreAccess: 'read',
+      pairFingerprint: 'a'.repeat(32),
+    }),
+  }
+  expect((await run({ operation: 'append', content: 'blocked' }, readOnlyCtx)).rpcResult.success).toBe(false)
+  expect((await run({ operation: 'patch', oldText: 'Ava', newText: 'B' }, readOnlyCtx)).rpcResult.success).toBe(false)
+})
 
 
 it('both-win writer exposes the new change kind and exact pair guidance', () => {

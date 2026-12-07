@@ -155,6 +155,7 @@ export async function executeCodexAssistantTurnAttempt(
     fetchImpl: input.providerFetch ?? undefined,
     followUpAttachmentAllowed: input.followUpAttachmentAllowed === true,
     groupConversation: input.groupConversation === true,
+    ...buildCodexTurnContextInputFields(input),
     groupRoomModelMaintenanceAuthorized:
       input.groupRoomModelMaintenanceAuthorized === true,
     groupRoomModelInjectedDigest: input.groupRoomModelInjectedDigest,
@@ -244,10 +245,11 @@ export async function executeCodexAssistantTurnAttempt(
       readCodexAppServerTurnFailureContext(failureError)
     const rawEvents = failureContext?.jsonEvents ?? []
     const recapCapacityRefusal = isRecapCapacityRefusal(input, failureError)
-    const usage = rawEvents.length > 0 || recapCapacityRefusal
+    const usage = hasCodexFailureUsageEvidence(rawEvents, failureContext, recapCapacityRefusal)
       ? extractCodexAssistantProviderUsage({
           providerConfig,
           rawEvents,
+          responseUsages: failureContext?.responseUsages,
           serviceTier: input.serviceTier ?? null,
         })
       : null
@@ -297,6 +299,7 @@ export async function executeCodexAssistantTurnAttempt(
   const usage = extractCodexAssistantProviderUsage({
     providerConfig,
     rawEvents: result.jsonEvents,
+    responseUsages: result.responseUsages,
     serviceTier: input.serviceTier ?? null,
   })
   const productFeedbackCandidate =
@@ -363,6 +366,7 @@ export async function executeCodexAssistantTurnAttempt(
           }
         : {}),
       followUpRequest: result.followUpRequest,
+      ...buildCodexTurnContextResultFields(result),
       responseMedia: result.responseMedia,
       ...(result.responseCard === undefined
         ? {}
@@ -442,6 +446,36 @@ function emitAssistantProviderPromptSizeTraceEvent(input: {
     })
   } catch {
     // Diagnostic traces are best-effort and must not affect assistant turns.
+  }
+}
+
+function buildCodexTurnContextInputFields(input: AssistantProviderTurnExecutionInput) {
+  return {
+    ...(input.idleCompactEligible === undefined
+      ? {}
+      : { idleCompactEligible: input.idleCompactEligible }),
+    resumedGameRuleDigests: input.resumedGameRuleDigests ?? null,
+  }
+}
+
+function hasCodexFailureUsageEvidence(
+  rawEvents: readonly unknown[],
+  failureContext: CodexAppServerTurnFailureContext | null,
+  recapCapacityRefusal: boolean,
+): boolean {
+  return rawEvents.length > 0
+    || (failureContext?.responseUsages?.length ?? 0) > 0
+    || recapCapacityRefusal
+}
+
+function buildCodexTurnContextResultFields(result: Awaited<ReturnType<typeof executeCodexAppServerTurn>>) {
+  return {
+    ...(result.gameRuleDigestsInContext !== undefined
+      ? { gameRuleDigestsInContext: result.gameRuleDigestsInContext }
+      : {}),
+    ...(result.groupRoomModelDigestInContext !== undefined
+      ? { groupRoomModelDigestInContext: result.groupRoomModelDigestInContext }
+      : {}),
   }
 }
 

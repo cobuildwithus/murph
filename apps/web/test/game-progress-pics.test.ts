@@ -1,18 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('server-only', () => ({}));
-const mocks = vi.hoisted(() => ({ find: vi.fn(), many: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), read: vi.fn(), put: vi.fn(), purge: vi.fn(), open: vi.fn(), seal: vi.fn(), auth: vi.fn() }));
+const mocks = vi.hoisted(() => ({ find: vi.fn(), many: vi.fn(), metadata: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), read: vi.fn(), put: vi.fn(), purge: vi.fn(), open: vi.fn(), seal: vi.fn(), auth: vi.fn() }));
 const db = { gameProgressPic: { findFirst: mocks.find, findMany: mocks.many, createMany: mocks.create, updateMany: mocks.update, deleteMany: mocks.remove },
   $transaction: (run: (tx: object) => Promise<unknown>) => run(db) };
 vi.mock('../src/lib/prisma', () => ({ getPrisma: () => db }));
-vi.mock('../src/lib/game/progress/crypto', () => ({ sealProgress: async () => 'sealed-meta', openProgress: async () => ({ measureId: 'pushups.reps' }), openProgressMany: async () => [] }));
+vi.mock('../src/lib/game/progress/crypto', () => ({ sealProgress: async () => 'sealed-meta', openProgress: async () => ({ measureId: 'pushups.reps' }), openNullableProgressMany: mocks.metadata }));
 vi.mock('../src/lib/hosted-crypto/secure-box', () => ({ openHostedUserSecureBoxBytes: mocks.open, sealHostedUserSecureBoxBytes: mocks.seal }));
 vi.mock('../src/lib/hosted-execution/control', () => ({ readHostedExecutionControlClientIfConfigured: () => ({ readProgressPic: mocks.read, putProgressPic: mocks.put, purgeRuntimeResource: mocks.purge }) }));
-import { picturePin, putProgressPic, readProgressPic, deleteProgressPic, deleteProgressPicsForAccount } from '../src/lib/game/progress/pics';
+import { picturePin, putProgressPic, readProgressPic, readProgressPics, deleteProgressPic, deleteProgressPicsForAccount } from '../src/lib/game/progress/pics';
 const id = '11111111-1111-4111-8111-111111111111';
 const storageKey = `progress/${'a'.repeat(32)}.jpg`;
 const row = { id, storageKey, takenAt: new Date('2026-11-02T12:00:00Z'), metaEncrypted: 'sealed-meta' };
 beforeEach(() => { vi.resetAllMocks(); mocks.update.mockResolvedValue({ count: 1 }); mocks.seal.mockResolvedValue('sealed-bytes'); mocks.open.mockResolvedValue(new Uint8Array([1, 2])); });
 describe('Progress picture ownership and deletion', () => {
+  it("retries only missing metadata in a second uppercase-AAD batch", async () => {
+    const ids = ["face-a", "face-b", "face-c"];
+    mocks.many.mockResolvedValue(ids.map(id => ({ ...row, id })));
+    mocks.metadata.mockResolvedValueOnce([{ measureId: "steps" }, null, null])
+      .mockResolvedValueOnce([{ measureId: "sleep" }, null]);
+    expect((await readProgressPics("owner")).map(pic => pic.id)).toEqual(ids.slice(0, 2));
+    expect(mocks.metadata.mock.calls.map(([entries]) => entries.map((e: { rowId: string }) => e.rowId)))
+      .toEqual([ids, ["FACE-B", "FACE-C"]]);
+  });
   it.each([
     ['2026-11-01T02:00:00Z', '2026-10-31', 0],
     ['2026-11-02T02:00:00Z', '2026-11-01', 40],

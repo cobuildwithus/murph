@@ -12,6 +12,10 @@ vi.mock("@/src/lib/prisma", async original => ({
 }));
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
   requireHostedCloudflareCallbackRequest: async () => mocks.memberId,
+  requireHostedCloudflareCallbackJsonRequest: async (request: Request) => ({
+    payload: await request.json(),
+    userId: mocks.memberId,
+  }),
 }));
 import { POST } from "../app/api/internal/hosted-runtime/linq-egress/engagement/route";
 

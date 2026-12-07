@@ -7,14 +7,20 @@ import { runWithHostedDomainRootUnwrapCache } from '../../hosted-crypto/domain-r
 import { hostedOnboardingError } from '../../hosted-onboarding/errors';
 import { getPrisma } from '../../prisma';
 import { progressEffect } from './http';
-import { openProgress, openProgressMany, sealProgress } from './crypto';
+import { openProgress, openNullableProgressMany, sealProgress } from './crypto';
 import type { BeforeProgressMutation } from './state';
 import type { Day, Pic, PicUploadQuery } from './contract';
 import { progressMediaStore, purgeProgressMedia } from './media-store';
 
 export function picturePin(pic: { id: string; takenAt: Date }, points: readonly [Day, number][], timeZone: string): Pic {
   const takenOn = formatTimeZoneDateTimeParts(pic.takenAt, timeZone).dayKey;
-  return { id: pic.id, takenOn, at: points.filter(([day]) => day <= takenOn).at(-1)?.[1] ?? 0 };
+  let low = 0, high = points.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (points[mid][0] <= takenOn) low = mid + 1;
+    else high = mid;
+  }
+  return { id: pic.id, takenOn, at: low ? points[low - 1][1] : 0 };
 }
 
 const MAX_PROGRESS_PICS = 10_000;
@@ -97,19 +103,14 @@ export async function readProgressPics(memberId: string) {
 }
 
 async function readPictureMetadata(memberId: string, rows: PictureRow[]) {
-  const pin = (row: PictureRow, meta: PictureMeta) => ({ id: row.id, takenAt: row.takenAt, measureId: meta.measureId });
-  try {
-    const metadata = await openProgressMany<PictureMeta>(rows.map(row => ({ ...metaTarget(memberId, row.id), value: row.metaEncrypted })), true);
-    return rows.map((row, index) => pin(row, metadata[index]));
-  } catch {
-    // Preserve readable pins and reuse the request's cached roots on the recovery path.
-    const pics = [];
-    for (const row of rows) {
-      const meta = await openPictureMeta(memberId, row).catch(() => null);
-      if (meta) pics.push(pin(row, meta));
-    }
-    return pics;
+  const entries = rows.map(row => ({ ...metaTarget(memberId, row.id), value: row.metaEncrypted }));
+  const metadata = await openNullableProgressMany<PictureMeta>(entries);
+  const legacy = rows.flatMap((row, i) => metadata[i] || row.id === row.id.toUpperCase() ? [] : [i]);
+  if (legacy.length) {
+    const recovered = await openNullableProgressMany<PictureMeta>(legacy.map(i => ({ ...entries[i], rowId: rows[i].id.toUpperCase() })));
+    legacy.forEach((index, i) => { metadata[index] = recovered[i]; });
   }
+  return rows.flatMap((row, i) => metadata[i] ? [{ id: row.id, takenAt: row.takenAt, measureId: metadata[i].measureId }] : []);
 }
 
 /** Called after account suspension, before member cascades. Tombstones outlive both rows and keys. */

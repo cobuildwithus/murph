@@ -33,13 +33,20 @@ export async function externalizeHostedCanonicalWriteMediaPayloads(input: {
 }): Promise<HostedCanonicalWritePersistenceInput> {
   if (!input.mediaStore) return input.persistence;
   const referencedPaths = readCanonicalEventMediaReferencePaths(input.persistence);
-  if (!receiptHasRawPayload(input.persistence) && referencedPaths.size === 0) {
+  const receiptPaths = new Set(referencedPaths);
+  for (const action of input.persistence.receipt.actions) {
+    if (action.kind === "raw_upsert" && action.contentRef && (isPublishableRawMediaPath(action.targetRelativePath) || isRetainedPhotoPath(action.targetRelativePath))) {
+      receiptPaths.add(action.targetRelativePath);
+    }
+  }
+  if (receiptPaths.size === 0) {
     return input.persistence;
   }
 
   const entries = await publishHostedWorkspaceMediaReferences({
     mediaStore: input.mediaStore,
     inboxCapture: readInboxCaptureReceipt(input.persistence),
+    receiptPaths,
     vaultRoot: input.vaultRoot,
   });
   const mediaRefsByPath = new Map(
@@ -156,8 +163,7 @@ function readCanonicalEventMediaReferencePaths(
           continue;
         }
         if (
-          normalized.startsWith(`${VAULT_LAYOUT.rawInboxDirectory}/`)
-          || normalized.startsWith(`${VAULT_LAYOUT.rawCapturesDirectory}/`)
+          isPublishableRawMediaPath(normalized)
           || normalized.startsWith(`${VAULT_LAYOUT.rawMealsDirectory}/`)
           || normalized.startsWith(`${VAULT_LAYOUT.rawMeasurementsDirectory}/`)
         ) {
@@ -191,13 +197,9 @@ function toHostedMediaReceiptAction(
   };
 }
 
-function receiptHasRawPayload(
-  persistence: HostedCanonicalWritePersistenceInput,
-): boolean {
-  return persistence.receipt.actions.some((action) =>
-    action.kind === "raw_upsert"
-    && Boolean(action.contentRef)
-  );
+function isPublishableRawMediaPath(relativePath: string): boolean {
+  return relativePath.startsWith(`${VAULT_LAYOUT.rawInboxDirectory}/`)
+    || relativePath.startsWith(`${VAULT_LAYOUT.rawCapturesDirectory}/`);
 }
 
 function readHostedCanonicalWriteActionContentRef(

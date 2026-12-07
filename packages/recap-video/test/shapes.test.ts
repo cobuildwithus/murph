@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { RecapVideoRefusal, createRecapVideoRenderer, type RecapVideoInput } from "../src/index.js";
+import { formatRecapTime } from "../src/pages.js";
 import { slantRuns } from "../src/surface.js";
 import { writeFixture, type FixtureExtras } from "./fixture.js";
 import { SHAPES } from "./shapes.js";
@@ -24,6 +25,10 @@ afterAll(async () => {
 });
 
 const tenth = (value: number): number => Math.round(value * 10) / 10;
+
+it.each([[29, "0m"], [30, "1m"], [42, "1m"], [3570, "1h"], [6871, "1h 55m"], [86370, "1d"], [90000, "1d 1h"], [100800, "1d 4h"], [172800, "2d"]] as const)(
+  "formats %i seconds as %s", (seconds, expected) => expect(formatRecapTime(seconds)).toBe(expected),
+);
 
 describe("every shape a recap can take", () => {
   for (const shape of SHAPES) {

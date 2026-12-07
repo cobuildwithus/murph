@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readPrivateImage } from '../src/lib/private-images';
+import { createCloudflareHostedControlClient } from '@murphai/cloudflare-hosted-control/client';
+import { readPrivateImage, signedPrivateImage } from '../src/lib/private-images';
 
-const sign = vi.hoisted(() => vi.fn());
+const { sign, control } = vi.hoisted(() => ({ sign: vi.fn(), control: vi.fn() }));
 vi.mock('../src/lib/hosted-execution/control', () => ({
-  readHostedExecutionControlClientIfConfigured: () => ({ privateImageDelivery: sign }),
+  readHostedExecutionControlClientIfConfigured: control,
 }));
 
 const url = 'https://imagedelivery.net/fixture/photo?sig=private-test-signature&exp=1';
@@ -11,12 +12,28 @@ const download = vi.fn();
 const read = () => readPrivateImage('owner', 'x/fixture');
 const limit = 4 * 1024 * 1024;
 beforeEach(() => {
+  control.mockReset().mockReturnValue({ privateImageDelivery: sign });
   sign.mockReset().mockResolvedValue({ url, expiresAt: 'soon' });
   download.mockReset();
   vi.stubGlobal('fetch', download);
 });
 
 describe('server-side private image reads', () => {
+  it('aborts the control fetch when its signing budget expires', async () => {
+    const aborted = vi.fn();
+    control.mockImplementation((timeoutMs: number) => createCloudflareHostedControlClient({
+      baseUrl: 'https://control.example.test',
+      getBearerToken: async () => 'synthetic-proof',
+      timeoutMs,
+      fetchImpl: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => { aborted(); reject(init.signal?.reason); }, { once: true });
+      }),
+    }));
+    await expect(signedPrivateImage('owner', 'x/00000000-0000-4000-8000-000000000001', 'photo', 30))
+      .rejects.toMatchObject({ code: 'GAME_MEDIA_UNAVAILABLE' });
+    expect(aborted).toHaveBeenCalledOnce();
+  });
+
   it('reads a bounded JPEG rendition with a 15 second deadline and no forwarded credentials', async () => {
     const timeout = vi.spyOn(AbortSignal, 'timeout');
     download.mockResolvedValue(new Response(new Uint8Array(limit), { headers: { 'Content-Type': 'image/jpeg' } }));

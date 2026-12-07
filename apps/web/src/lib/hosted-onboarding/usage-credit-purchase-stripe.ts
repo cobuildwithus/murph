@@ -132,7 +132,7 @@ export async function retrieveAndExpireHostedUsageCreditStripeSession(input: {
   return session;
 }
 
-async function retrieveHostedUsageCreditStripeSession(input: {
+export async function retrieveHostedUsageCreditStripeSession(input: {
   purchase: HostedUsageCreditPurchase;
   sessionId: string;
   stripe: Stripe;

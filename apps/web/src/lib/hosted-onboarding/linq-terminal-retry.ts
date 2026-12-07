@@ -236,21 +236,26 @@ async function readRetryPolicyBlock(input: {
     memberId, prisma: input.prisma,
   });
   if (!access.allowed) return { reason: access.reason, memberId };
-  const line = await input.prisma.hostedLinqLine.findUnique({
-    where: { phoneNumberLookupKey: input.lineKey },
-    select: {
-      configuredAt: true, egressPolicy: true, healthStatus: true,
-      providerReputationStatus: true, providerServiceStatus: true,
-    },
-  });
+  const [line] = await input.prisma.$queryRaw<{
+    configuredAt: Date | null; healthStatus: string; egressPolicy: string;
+    providerReputationStatus: string | null; providerServiceStatus: string | null;
+    chatHealthStatus: string | null; chatLineKey: string | null;
+  }[]>(Prisma.sql`
+    SELECT line.configured_at AS "configuredAt", line.health_status AS "healthStatus",
+           line.egress_policy AS "egressPolicy", line.provider_reputation_status AS "providerReputationStatus",
+           line.provider_service_status AS "providerServiceStatus", chat.provider_status AS "chatHealthStatus",
+           chat.phone_number_lookup_key AS "chatLineKey"
+    FROM hosted_linq_line line
+    LEFT JOIN LATERAL (
+      SELECT provider_status, phone_number_lookup_key FROM hosted_linq_chat_health
+      WHERE linq_chat_lookup_key = ANY(ARRAY[${Prisma.join(input.chatKeys)}]::text[]) LIMIT 1
+    ) chat ON true
+    WHERE line.phone_number_lookup_key = ${input.lineKey}
+  `);
   if (!line?.configuredAt) return { reason: "line_not_configured", memberId };
-  const chat = await input.prisma.hostedLinqChatHealth.findFirst({
-    where: { linqChatLookupKey: { in: input.chatKeys } },
-    select: { providerStatus: true, phoneNumberLookupKey: true },
-  });
-  if (chat?.phoneNumberLookupKey && chat.phoneNumberLookupKey !== input.lineKey) return { reason: "chat_line_mismatch", memberId };
+  if (line.chatLineKey && line.chatLineKey !== input.lineKey) return { reason: "chat_line_mismatch", memberId };
   const policy = evaluateHostedLinqEgressPolicy({
-    chatHealthStatus: chat?.providerStatus,
+    chatHealthStatus: line.chatHealthStatus,
     lineDeliveryHealthStatus: line.healthStatus,
     lineEgressPolicy: line.egressPolicy,
     lineReputationStatus: line.providerReputationStatus,

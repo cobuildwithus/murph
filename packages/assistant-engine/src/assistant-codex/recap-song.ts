@@ -15,13 +15,13 @@ const cues = {
   last: ['Pre-Chorus', 'full band rising', 'building anticipation', 'ends on a held dominant chord'],
 } as const
 
-export function buildRecapScorePlan(story: GameRecapStory, voice: string): ElevenLabsMusicChunk[] {
-  const kinds = recapMusicPageKinds(story), song = story.song
+export function buildRecapScorePlan(story: GameRecapStory, voice: string, hasTime = false): ElevenLabsMusicChunk[] {
+  const kinds = recapMusicPageKinds(story, hasTime), song = story.song
   if (!song || kinds.length < 1 || kinds.length > 9) throw new Error('The draft needs music pages, a style and lyrics.')
   if (song.lyrics.some(line => /[\r\n]/u.test(line) || line.length > 200)) throw new Error('Each lyric must be one line of at most 200 characters.')
   return [...kinds.map((kind, index): ElevenLabsMusicChunk => {
     const last = index === kinds.length - 1
-    const [name, ...styles] = cues[last ? 'last' : kind]
+    const [name, ...styles] = cues[last || kind === 'time' ? 'last' : kind]
     return { text: `[${name}]` + (last ? '\n{drum fill and pickup, the band stops on the last beat for the singer}' : ''),
       positiveStyles: [song.style, '96 BPM', '4/4', 'instrumental', ...styles],
       negativeStyles: ['vocals', 'lyrics', 'singing', 'spoken word'], durationMs: 5000, contextAdherence: 'high' }
@@ -36,12 +36,12 @@ const RECAP_SONG_TAKES = 3
 const RECAP_LATE_SINGER_MS = 1000
 
 export async function executeGenerateRecapSongFile(input: {
-  draft: unknown; voice: string; fileRuntime: GeneratedMediaFileRuntime; env?: NodeJS.ProcessEnv; abortSignal?: AbortSignal | null
+  draft: unknown; hasTime?: boolean; voice: string; fileRuntime: GeneratedMediaFileRuntime; env?: NodeJS.ProcessEnv; abortSignal?: AbortSignal | null
 }): Promise<GenerateVoiceMemoToolResult> {
   try {
     input.abortSignal?.throwIfAborted()
     const { story } = gameRecapDraftSchema.parse(input.draft)
-    const chunks = buildRecapScorePlan(story, input.voice)
+    const chunks = buildRecapScorePlan(story, input.voice, input.hasTime)
     const durationMs = chunks.reduce((sum, chunk) => sum + chunk.durationMs, 0), sungStartMs = durationMs - 20_000
     const runtime = input.fileRuntime
     const apiKey = runtime.elevenLabsApiKey ?? resolveElevenLabsApiKey(input.env ?? {})
@@ -77,7 +77,7 @@ export async function executeGenerateRecapSongFile(input: {
     }
     input.abortSignal?.throwIfAborted()
     const file = await runtime.save(selected.bytes, 'audio/mpeg', selected.wordsTimestamps,
-      { songStartMs: selected.songStartMs, signature: recapScoreSignature(story) })
+      { songStartMs: selected.songStartMs, signature: recapScoreSignature(story, input.hasTime) })
     return { rpcSuccess: true, rpcText: JSON.stringify({ path: file }) }
   } catch (error) {
     if (input.abortSignal?.aborted) throw input.abortSignal.reason ?? error

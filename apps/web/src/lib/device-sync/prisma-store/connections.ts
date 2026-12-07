@@ -804,7 +804,7 @@ export class PrismaHostedConnectionStore {
   }
 
   async listMemberConnectionStatuses(input: {
-    limit: number;
+    limit?: number;
     provider: string;
     status: "active" | "all" | "not_disconnected";
     userId: string;
@@ -814,7 +814,7 @@ export class PrismaHostedConnectionStore {
     if (!provider || !userId) {
       throw new ContractValidationError("Hosted device-sync member connection status query requires member and provider ids.");
     }
-    if (!Number.isSafeInteger(input.limit) || input.limit < 1) {
+    if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
       throw new ContractValidationError("Hosted device-sync member connection status query requires a positive safe limit.");
     }
 
@@ -831,7 +831,7 @@ export class PrismaHostedConnectionStore {
         userId,
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-      take: input.limit + 1,
+      take: input.limit === undefined ? undefined : input.limit + 1,
       select: {
         id: true,
         setupPhase: true,
@@ -839,7 +839,7 @@ export class PrismaHostedConnectionStore {
       },
     });
 
-    if (records.length > input.limit) {
+    if (input.limit !== undefined && records.length > input.limit) {
       throw deviceSyncError({
         code: "MEMBER_CONNECTION_STATUS_SNAPSHOT_SATURATED",
         httpStatus: 503,

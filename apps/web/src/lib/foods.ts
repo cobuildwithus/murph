@@ -105,6 +105,7 @@ let defaultFoodsQueriesInstance: ReturnType<typeof createFoodsQueries> | null =
   null;
 
 export function createFoodsQueries(client: ProductLabelsQueryClient): {
+  getFoodByIds: ReturnType<typeof createProductLabelsQueries>["getByIds"];
   getFoodById: (input: {
     id: string;
     includeOffMarket: boolean;
@@ -127,6 +128,7 @@ export function createFoodsQueries(client: ProductLabelsQueryClient): {
   });
 
   return {
+    getFoodByIds: queries.getByIds,
     getFoodById: queries.getById,
     getFoodByUpc: queries.getByUpc,
     searchFoods: queries.search,
@@ -140,6 +142,10 @@ export async function searchFoods(input: {
   genericOnly?: boolean;
 }): Promise<FoodSearchItem[]> {
   return await defaultFoodsQueries().searchFoods(input);
+}
+
+export function getFoodByIds(input: { ids: string[]; includeOffMarket: boolean }) {
+  return defaultFoodsQueries().getFoodByIds(input);
 }
 
 export async function getFoodById(input: {

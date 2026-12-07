@@ -17,10 +17,9 @@ function matchesBookmark(
   bookmark: TranscriptSeenThrough,
 ): boolean {
   if (bookmark === 'start') return false
-  const fingerprint = fingerprintTranscriptEntry(entry)
-  return fingerprint.createdAt === bookmark.createdAt
-    && fingerprint.kind === bookmark.kind
-    && fingerprint.textSha256 === bookmark.textSha256
+  return entry.createdAt === bookmark.createdAt
+    && entry.kind === bookmark.kind
+    && fingerprintTranscriptEntry(entry).textSha256 === bookmark.textSha256
 }
 
 export function readTranscriptBoundary(
@@ -40,6 +39,15 @@ export function findEntriesAfterBookmark(
     if (entry && matchesBookmark(entry, bookmark)) return entries.slice(index + 1)
   }
   return null
+}
+
+export async function readTranscriptTailAtBookmark(
+  bookmark: TranscriptSeenThrough | undefined,
+  readTail: (maxBytes: number) => Promise<readonly AssistantTranscriptEntry[]>,
+): Promise<readonly AssistantTranscriptEntry[] | null> {
+  if (!bookmark || bookmark === 'start') return null
+  const tail = await readTail(128 * 1024).catch(() => null)
+  return tail && findEntriesAfterBookmark(tail, bookmark) !== null ? tail : null
 }
 
 export function advanceBookmarkOverOwnEntries(input: {
