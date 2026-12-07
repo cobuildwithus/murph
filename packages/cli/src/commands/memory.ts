@@ -149,14 +149,15 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryShowOptionsSchema,
     output: memoryShowResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async ({ getMemoryRecord, MemoryRecordNotFoundError, readMemoryDocument }) => {
+      return runMemoryCommand(async ({ MemoryRecordNotFoundError, readMemoryDocument }) => {
         if (options.recordOnly && !args.memoryId) {
           throw new VaultCliError("invalid_option", "--record-only requires a memory id.", {
             retryable: false,
             stage: "validation",
           });
         }
-        const memory = args.memoryId ? await getMemoryRecord(options.vault, args.memoryId) : null;
+        const document = await readMemoryDocument(options.vault);
+        const memory = args.memoryId ? document.records.find((record) => record.id === args.memoryId) ?? null : null;
         if (args.memoryId && !memory) {
           throw new MemoryRecordNotFoundError();
         }
@@ -168,7 +169,6 @@ export function registerMemoryCommands(cli: Cli.Cli) {
               : projectMemoryRecordWithoutSource(memory),
           };
         }
-        const document = await readMemoryDocument(options.vault);
         if (options.compact) {
           return {
             document: {

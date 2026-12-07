@@ -1,7 +1,3 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
-
 import {
   FOOD_STATUSES,
   NUTRITION_CONFIDENCE_LEVELS,
@@ -253,20 +249,6 @@ export function buildFoodSavePayload(input: FoodSavePayloadInput): FoodSavePaylo
   return payload
 }
 
-async function writeFoodSavePayloadFile(payload: FoodSavePayload) {
-  const directory = await mkdtemp(path.join(tmpdir(), 'murph-food-save-'))
-  const payloadPath = path.join(directory, 'payload.json')
-  await writeFile(payloadPath, `${JSON.stringify(payload)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-
-  return {
-    directory,
-    inputFile: `@${payloadPath}`,
-  }
-}
-
 function createFoodSaveCommandConfig(services: VaultServices) {
   return {
     args: z.object({
@@ -370,20 +352,11 @@ function createFoodSaveCommandConfig(services: VaultServices) {
         title: context.args.title,
         vendor: context.options.vendor,
       })
-      const { directory, inputFile } = await writeFoodSavePayloadFile(payload)
-
-      try {
-        return await services.core.upsertFood({
-          vault: context.options.vault,
-          requestId: requestIdFromOptions(context.options),
-          inputFile,
-        })
-      } finally {
-        await rm(directory, {
-          force: true,
-          recursive: true,
-        })
-      }
+      return services.core.upsertFood({
+        vault: context.options.vault,
+        requestId: requestIdFromOptions(context.options),
+        payload,
+      })
     },
   }
 }

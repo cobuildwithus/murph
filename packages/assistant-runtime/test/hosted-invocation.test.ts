@@ -380,6 +380,7 @@ function createSnapshotArchiveBuilder(): HostedWorkspaceSnapshotArchiveBuilder {
         compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
         encryptedByteSize: 12,
         encryptedFilePath: "/tmp/hosted-invocation.snapshot.enc",
+        encryptedMd5: "0".repeat(32),
         encryptedObjectSha256: "a".repeat(64),
         fileCount: 1,
         plaintextArchiveSha256: "b".repeat(64),

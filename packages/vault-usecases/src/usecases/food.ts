@@ -150,7 +150,12 @@ export function parseFoodPayload(value: unknown): FoodPayload {
   return payload
 }
 
-export async function upsertFoodRecord(input: {
+export async function upsertFoodRecord(input: Parameters<typeof writeFoodRecord>[0]) {
+  const { created, food } = await writeFoodRecord(input)
+  return { vault: input.vault, foodId: food.foodId, lookupId: food.foodId, path: food.relativePath, created }
+}
+
+async function writeFoodRecord(input: {
   vault: string
   payload: FoodPayload
   clearedFields?: ReadonlySet<string>
@@ -159,7 +164,7 @@ export async function upsertFoodRecord(input: {
   const core = await loadFoodCoreRuntime()
 
   try {
-    const persisted = await persistFoodRecord({
+    return await persistFoodRecord({
       core,
       vault: input.vault,
       payload: buildFoodCoreInput({
@@ -170,13 +175,6 @@ export async function upsertFoodRecord(input: {
       }),
     })
 
-    return {
-      vault: input.vault,
-      foodId: persisted.food.foodId,
-      lookupId: persisted.food.foodId,
-      path: persisted.food.relativePath,
-      created: persisted.created,
-    }
   } catch (error) {
     throw toVaultCliError(error, {
       VAULT_INVALID_INPUT: {
@@ -192,13 +190,10 @@ export async function upsertFoodRecord(input: {
   }
 }
 
-export async function upsertFoodRecordFromInput(input: {
-  vault: string
-  inputFile: string
-}) {
-  const payload = parseFoodPayload(
-    await loadJsonInputFile(input.inputFile, 'food payload'),
-  )
+export type FoodUpsertInput = { inputFile: string } | { payload: FoodPayload }
+
+export async function upsertFoodRecordFromInput(input: { vault: string } & FoodUpsertInput) {
+  const payload = parseFoodPayload('payload' in input ? input.payload : await loadJsonInputFile(input.inputFile, 'food payload'))
 
   return upsertFoodRecord({
     vault: input.vault,
@@ -227,14 +222,14 @@ export async function editFoodRecord(input: {
       parsePayload: parseFoodPayload,
     })
 
-    await upsertFoodRecord({
+    const updated = await writeFoodRecord({
       vault: input.vault,
       payload: patched.payload,
       clearedFields: patched.clearedFields,
       allowSlugRename: patched.allowSlugRename,
     })
 
-    return showFoodRecord(input.vault, food.foodId)
+    return describeFoodRecord(input.vault, updated.food)
   })
 }
 
@@ -467,7 +462,10 @@ async function persistFoodRecord(input: {
 }
 
 export async function showFoodRecord(vault: string, lookup: string) {
-  const food = await requireFoodRecord(vault, lookup)
+  return describeFoodRecord(vault, await requireFoodRecord(vault, lookup))
+}
+
+function describeFoodRecord(vault: string, food: FoodReadModel) {
   const data = buildFoodData(food)
 
   return {

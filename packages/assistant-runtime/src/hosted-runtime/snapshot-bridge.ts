@@ -132,6 +132,7 @@ export interface HostedWorkspaceSnapshotArchiveBuilder {
     compression: typeof HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION;
     encryptedByteSize: number;
     encryptedFilePath: string;
+    encryptedMd5: string;
     encryptedObjectSha256: string;
     fileCount: number;
     plaintextArchiveSha256: string;
@@ -714,6 +715,7 @@ async function createHostedWorkspaceV2Snapshot(
       key: "snapshotDirectR2UploadElapsedMs",
       run: async () =>
         await workspaceSnapshotPort.putSnapshotObjectDirect({
+          encryptedMd5: encrypted.encryptedMd5,
           encryptedByteSize: encrypted.encryptedByteSize,
           encryptedObjectSha256: encrypted.encryptedObjectSha256,
           objectKey: activeSnapshotSession.objectKey,

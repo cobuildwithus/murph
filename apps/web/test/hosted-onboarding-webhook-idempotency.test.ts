@@ -1418,6 +1418,11 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     prisma.hostedLinqDelivery.findMany.mockImplementation(async (query: {
       where?: { template?: string };
     }) => query.where?.template === "group_join_outreach" ? [outreach] : []);
+    prisma.$queryRaw.mockImplementation(async (query) => {
+      return readRawQuerySql(query).toLowerCase().includes("hosted_group_join_outreach")
+        ? [{ joinCode: "join_active_member", outreachId: "hgrpjoa_active_member" }]
+        : [{ id: "member_123" }];
+    });
     prisma.hostedGroupJoinOutreach.findFirst.mockResolvedValue({
       offer: outreach.groupJoinOutreach.offer,
     });
@@ -1844,7 +1849,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     const refreshedAccessReadOrder =
       prisma.hostedMember.findUnique.mock.invocationCallOrder[3]!;
     const selectedMemberLockIndex = prisma.$queryRaw.mock.calls.findIndex(([sql]) =>
-      sql.join(" ").toLowerCase().includes('from "hosted_member"'),
+      readRawQuerySql(sql).toLowerCase().includes('from "hosted_member"'),
     );
     expect(selectedMemberLockIndex).toBeGreaterThanOrEqual(0);
     const selectedMemberLockOrder =
@@ -2213,11 +2218,21 @@ function buildLinqProviderWebhookBody(input: {
   });
 }
 
+function readRawQuerySql(query: TemplateStringsArray | { sql?: string }): string {
+  return Array.isArray(query)
+    ? query.join(" ")
+    : ("sql" in query && typeof query.sql === "string" ? query.sql : "");
+}
+
 function createPrismaStub() {
   const prisma = {
     hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
     $executeRaw: vi.fn().mockResolvedValue([]),
-    $queryRaw: vi.fn().mockResolvedValue([{ id: "member_123" }]),
+    $queryRaw: vi.fn(async (query: TemplateStringsArray | { sql?: string }): Promise<Array<Record<string, unknown>>> => {
+      return readRawQuerySql(query).toLowerCase().includes("hosted_group_join_outreach")
+        ? []
+        : [{ id: "member_123" }];
+    }),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma)),
     // Inbound planning consults pending pre-member group-join outreach to
     // recover the originating group. This fixture has no outreach rows.

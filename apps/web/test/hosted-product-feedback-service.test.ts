@@ -264,43 +264,43 @@ describe("recordHostedProductFeedback", () => {
 });
 
 describe("normalizeHostedProductFeedback", () => {
-  it("accepts canonical changelog feature interest", () => {
-    expect(normalizeHostedProductFeedback(makeFeedback())).toEqual(makeFeedback());
+  it("accepts canonical changelog feature interest", async () => {
+    expect(await normalizeHostedProductFeedback(makeFeedback())).toEqual(makeFeedback());
   });
 
-  it("accepts a newly published changelog id while rejecting unknown ids", () => {
+  it("accepts a newly published changelog id while rejecting unknown ids", async () => {
     const feedback = makeFeedback({
       relatedChangelogItemIds: ["ask-grok-x-research"],
       summary: "Interested in asking Grok about X.",
     });
 
-    expect(normalizeHostedProductFeedback(feedback)).toEqual(feedback);
-    expect(() =>
+    expect(await normalizeHostedProductFeedback(feedback)).toEqual(feedback);
+    await expect(
       normalizeHostedProductFeedback(makeFeedback({
         relatedChangelogItemIds: ["not-a-real-item"],
       })),
-    ).toThrow(HostedOnboardingError);
+    ).rejects.toThrow(HostedOnboardingError);
   });
 
-  it("normalizes bounded summary text", () => {
-    expect(normalizeHostedProductFeedback(makeFeedback({
+  it("normalizes bounded summary text", async () => {
+    expect((await normalizeHostedProductFeedback(makeFeedback({
       summary: "  Wants   better message formatting.  ",
-    })).summary).toBe("Wants better message formatting.");
+    }))).summary).toBe("Wants better message formatting.");
   });
 
-  it("redacts high-confidence contact details and secret-shaped tokens", () => {
-    expect(normalizeHostedProductFeedback(makeFeedback({
+  it("redacts high-confidence contact details and secret-shaped tokens", async () => {
+    expect((await normalizeHostedProductFeedback(makeFeedback({
       kind: "feature_request",
       relatedChangelogItemIds: [],
       summary:
         "Email user@example.com, call 415-555-1212, token sk_test_abcdefghijklmnopqrstuvwxyz.",
-    })).summary).toBe(
+    }))).summary).toBe(
       "Email [redacted], call [redacted], token [redacted].",
     );
   });
 
-  it("redacts account identifiers, handles, network addresses, and exact health values", () => {
-    expect(normalizeHostedProductFeedback(makeFeedback({
+  it("redacts account identifiers, handles, network addresses, and exact health values", async () => {
+    expect((await normalizeHostedProductFeedback(makeFeedback({
       kind: "frustration",
       relatedChangelogItemIds: [],
       summary: [
@@ -312,18 +312,18 @@ describe("normalizeHostedProductFeedback", () => {
         "72 bpm",
         "120 mg/dL",
       ].join(", "),
-    })).summary).toBe(
+    }))).summary).toBe(
       "Handle [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted]",
     );
   });
 
-  it("redacts compound blood-pressure readings without leaving either component", () => {
+  it("redacts compound blood-pressure readings without leaving either component", async () => {
     for (const reading of ["120/80 mmHg", "120 / 80 mmHg"]) {
-      const summary = normalizeHostedProductFeedback(makeFeedback({
+      const summary = (await normalizeHostedProductFeedback(makeFeedback({
         kind: "frustration",
         relatedChangelogItemIds: [],
         summary: `Blood pressure was ${reading} and the cuff sync failed.`,
-      })).summary;
+      }))).summary;
       expect(summary).toBe(
         "Blood pressure was [redacted] and the cuff sync failed.",
       );
@@ -332,12 +332,12 @@ describe("normalizeHostedProductFeedback", () => {
     }
   });
 
-  it("throws the hosted onboarding error type for rejected content", () => {
-    expect(() =>
+  it("throws the hosted onboarding error type for rejected content", async () => {
+    await expect(
       normalizeHostedProductFeedback(
         makeFeedback({ relatedChangelogItemIds: ["not-a-real-item"] }),
       ),
-    ).toThrow(HostedOnboardingError);
+    ).rejects.toThrow(HostedOnboardingError);
   });
 });
 

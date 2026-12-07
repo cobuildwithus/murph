@@ -1,3 +1,4 @@
+import type { FoodUpsertInput } from './food.js'
 import {
   type ExperimentStatus,
   resolveSystemTimeZone,
@@ -517,9 +518,7 @@ function createIntegratedCoreServices(
         payload: scaffoldFoodPayload(),
       }
     },
-    async upsertFood(input: CommandContext & {
-      inputFile: string
-    }) {
+    async upsertFood(input: CommandContext & FoodUpsertInput) {
       return upsertFoodRecordFromInput(input)
     },
     async renameFood(input: CommandContext & {

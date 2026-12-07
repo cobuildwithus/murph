@@ -657,7 +657,10 @@ export async function saveAssistantSession(
   session: AssistantSession,
 ): Promise<AssistantSession> {
   return withAssistantRuntimeWriteLock(vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await Promise.all([
+      ensureAssistantStateDirectory(paths.sessionsDirectory),
+      ensureAssistantStateDirectory(paths.stateDirectory),
+    ])
     return saveAssistantSessionAtPaths(paths, session)
   })
 }

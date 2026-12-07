@@ -25,6 +25,8 @@ import {
   pathSlug,
 } from "./shared.ts";
 import {
+  DEFAULT_FILE_READ_CONCURRENCY,
+  mapWithConcurrency,
   readMarkdownDocument,
   walkRelativeFiles,
 } from "./loaders.ts";
@@ -193,17 +195,10 @@ async function loadRegistry<TEntity extends RegistryQueryEntity>(
   definition: RegistryDefinition<TEntity>,
 ): Promise<RegistryStoredDocument<TEntity>[]> {
   const relativePaths = await walkRelativeFiles(vaultRoot, definition.registry.directory, ".md");
-  const records: RegistryStoredDocument<TEntity>[] = [];
-
-  for (const relativePath of relativePaths) {
-    const document = await readMarkdownDocument(vaultRoot, relativePath);
-    const record = toRegistryRecord(document, definition);
-    if (record) {
-      records.push(record);
-    }
-  }
-
-  return sortRegistryRecords(records, definition);
+  const records = await mapWithConcurrency(relativePaths, DEFAULT_FILE_READ_CONCURRENCY, async (relativePath) =>
+    toRegistryRecord(await readMarkdownDocument(vaultRoot, relativePath), definition),
+  );
+  return sortRegistryRecords(records.filter((record) => record !== null), definition);
 }
 
 export function createRegistryQueries<TEntity extends RegistryQueryEntity>(

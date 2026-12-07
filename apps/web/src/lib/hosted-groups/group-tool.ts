@@ -3,6 +3,7 @@ import { handleGameChatBootstrapControl } from "../game/chat-bootstrap";
 import { handleGameChatTool } from "../game/chat-tool";
 import type { HostedRuntimeIdentity } from "../hosted-execution/runtime-owner";
 import "server-only";
+import { after } from "next/server";
 import { handleHostedLinqGroupLeaveTool } from "./linq-group-leave-tool";
 import { sharesCompanionContact } from "@murphai/hosted-execution/vault-share";
 
@@ -106,6 +107,7 @@ import {
 import {
   requestHostedGroupAssistantAsk,
   requestHostedGroupContextHandoff,
+  type HostedAssistantAskMailboxWake,
   requestHostedGroupMemberAssistantAsk,
 } from "./group-assistant-ask";
 import {
@@ -338,10 +340,7 @@ type HostedRuntimeGroupToolHandlerInput = {
    * budget as the work below. Direct unit callers may omit it.
    */
   requestStartedAtMs?: number;
-  scheduleMailboxWake?: (input: {
-    expectedUserId: string;
-    mailboxItemId: string;
-  }) => Promise<void>;
+  scheduleMailboxWake?: (input: HostedAssistantAskMailboxWake) => Promise<void>;
 };
 
 type HostedRuntimeGroupJournalToolRequest = Extract<
@@ -1543,15 +1542,7 @@ async function handleHostedRuntimeGroupCreateJoinLink(input: {
     return unavailable("join_links_unavailable");
   }
 
-  try {
-    // The owner's membership grants profile-name.v0 in the transaction above;
-    // waking their runtime lets the name projection deliver promptly instead of
-    // waiting for the owner's next organic wake.
-    await signalHostedRuntimeMaintenanceRuntime({ userId: created.ownerMemberId });
-  } catch {
-    // Durable grant already committed; the owner's runtime offers the
-    // projection on a later wake if this best-effort signal fails.
-  }
+  await scheduleGroupOwnerMaintenance(created.ownerMemberId);
   return {
     action: "create_join_link",
     result: {
@@ -1560,6 +1551,15 @@ async function handleHostedRuntimeGroupCreateJoinLink(input: {
       status: "ok",
     },
   };
+}
+
+async function scheduleGroupOwnerMaintenance(userId: string): Promise<void> {
+  const signal = async () => {
+    try { await signalHostedRuntimeMaintenanceRuntime({ userId }); } catch {
+      // The next runtime wake also delivers the committed grant.
+    }
+  };
+  try { after(signal); } catch { await signal(); }
 }
 
 async function handleHostedRuntimeGroupPostDisclosureRequest(input: {
@@ -1854,12 +1854,7 @@ async function handleHostedRuntimeGroupPostJoinOffer(input: {
     return unavailable("offer_binding_failed");
   }
 
-  try {
-    await signalHostedRuntimeMaintenanceRuntime({ userId: created.ownerMemberId });
-  } catch {
-    // The group and offer binding are durable; owner runtime maintenance can
-    // catch up on its next organic wake.
-  }
+  await scheduleGroupOwnerMaintenance(created.ownerMemberId);
   return {
     action: "post_join_offer",
     result: {

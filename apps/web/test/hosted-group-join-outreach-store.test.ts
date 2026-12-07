@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { Prisma } from "@prisma/client";
+import { sha256Hex } from "@/src/lib/primitives";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -196,177 +199,60 @@ describe("hosted group join outreach store", () => {
     expect(outreachCreateMany).not.toHaveBeenCalled();
   });
 
-  function createReplyDelivery(input?: {
-    joinCode?: string | null;
-    linqChatLookupKey?: string | null;
-    outreachId?: string;
-    phoneNumberLookupKey?: string | null;
-    revokedAt?: Date | null;
-    runtimeSuspendedAt?: Date | null;
-  }) {
-    return {
-      groupJoinOutreach: {
-        id: input?.outreachId ?? "hgrpjoa_opaque",
-        offer: {
-          group: {
-            id: "hgrp_opaque",
-            joinCode: input?.joinCode ?? "join_opaque",
-            runtimeMember: {
-              suspendedAt: input?.runtimeSuspendedAt ?? null,
-            },
-            runtimeMemberId: "hbm_runtime",
-          },
-          revokedAt: input?.revokedAt ?? null,
-        },
-      },
-      groupJoinOutreachId: input?.outreachId ?? "hgrpjoa_opaque",
-      id: `hld_${input?.outreachId ?? "opaque"}`,
-      linqChatLookupKey: input && "linqChatLookupKey" in input
-        ? input.linqChatLookupKey
-        : requireChatLookupKey("chat_direct_opaque"),
-      phoneNumberLookupKey: input && "phoneNumberLookupKey" in input
-        ? input.phoneNumberLookupKey
-        : createHostedPhoneLookupKey("+15550000000"),
-    };
-  }
-
-  function createReplyContextTx(input?: {
-    deliveries?: ReturnType<typeof createReplyDelivery>[];
-    existingMembership?: { id: string } | null;
-    liveSignupDelivery?: { id: string } | null;
-  }) {
-    const findMany = vi.fn(async () =>
-      input?.deliveries ?? [createReplyDelivery()]);
-    const findFirst = vi.fn(async () => input?.liveSignupDelivery ?? null);
-    const findMembership = vi.fn(
-      async () => input?.existingMembership ?? null,
-    );
-    return {
-      findFirst,
-      findMany,
-      findMembership,
-      tx: {
-        hostedGroupMember: {
-          findUnique: findMembership,
-        },
-        hostedLinqDelivery: {
-          findFirst,
-          findMany,
-        },
-      } as never,
-    };
-  }
-
-  it("reads the originating group from an accepted outreach delivery", async () => {
-    const { findMany, tx } = createReplyContextTx();
-
-    await expect(readHostedGroupJoinOutreachReplyContextTx({
-      linqChatId: "chat_direct_opaque",
-      participantPhoneNumber: "+15551234567",
-      recipientPhoneNumber: "+15550000000",
-      tx,
-    })).resolves.toEqual({
-      joinCode: "join_opaque",
-      outreachId: "hgrpjoa_opaque",
-    });
-
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({
-        groupJoinOutreachId: { not: null },
-        source: "hosted_group_join_outreach",
-        template: "group_join_outreach",
-      }),
-    }));
-  });
-
-  it("drops the group context when the resolved member already joined on the web", async () => {
-    const { findMembership, tx } = createReplyContextTx({
-      existingMembership: { id: "hgrpm_opaque" },
-    });
-
-    await expect(readHostedGroupJoinOutreachReplyContextTx({
-      linqChatId: "chat_direct_opaque",
-      participantMemberId: "hbm_participant",
-      participantPhoneNumber: "+15551234567",
-      recipientPhoneNumber: "+15550000000",
-      tx,
-    })).resolves.toBeNull();
-
-    expect(findMembership).toHaveBeenCalledWith({
-      where: {
-        groupId_memberId: {
-          groupId: "hgrp_opaque",
-          memberId: "hbm_participant",
-        },
-      },
-      select: { id: true },
-    });
-  });
-
-  it("keeps reply context unavailable while a group-aware signup delivery is live", async () => {
-    const { tx } = createReplyContextTx({
-      liveSignupDelivery: { id: "hld_live_signup" },
-    });
-
-    await expect(readHostedGroupJoinOutreachReplyContextTx({
-      linqChatId: "chat_direct_opaque",
-      participantPhoneNumber: "+15551234567",
-      recipientPhoneNumber: "+15550000000",
-      tx,
-    })).resolves.toBeNull();
-  });
-
-  it("keeps reply context available for the exact inbound retry", async () => {
-    const { findFirst, tx } = createReplyContextTx();
-    findFirst.mockResolvedValueOnce(null);
-
-    await expect(readHostedGroupJoinOutreachReplyContextTx({
-      linqChatId: "chat_direct_opaque",
-      participantPhoneNumber: "+15551234567",
-      recipientPhoneNumber: "+15550000000",
-      sourceEventId: "event-exact-retry",
-      tx,
-    })).resolves.toEqual({
-      joinCode: "join_opaque",
-      outreachId: "hgrpjoa_opaque",
-    });
-
-    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({
-        NOT: {
-          sourceRef: {
-            contains: expect.stringMatching(/^:e[0-9a-f]{32}$/),
-          },
-        },
-      }),
-    }));
-  });
-
-  it("prefers an exact chat over a newer sending-line fallback", async () => {
-    const { tx } = createReplyContextTx({
-      deliveries: [
-        createReplyDelivery({
-          joinCode: "join_fallback",
-          linqChatLookupKey: null,
-          outreachId: "hgrpjoa_fallback",
-        }),
-        createReplyDelivery({
-          joinCode: "join_exact",
-          linqChatLookupKey: requireChatLookupKey("chat_direct_opaque"),
-          outreachId: "hgrpjoa_exact",
-        }),
-      ],
-    });
-
-    await expect(readHostedGroupJoinOutreachReplyContextTx({
-      linqChatId: "chat_direct_opaque",
-      participantPhoneNumber: "+15551234567",
-      recipientPhoneNumber: "+15550000000",
-      tx,
-    })).resolves.toEqual({
-      joinCode: "join_exact",
-      outreachId: "hgrpjoa_exact",
-    });
+  it("chooses the first eligible outreach in one query across exact-chat and line matches", async () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec(`
+        CREATE TABLE hosted_linq_delivery (id, group_join_outreach_id, source, template, accepted_at,
+          delivered_at, status, linq_chat_lookup_key, phone_number_lookup_key, message_lookup_key, attempted_at, source_ref);
+        CREATE TABLE hosted_group_join_outreach (id, offer_id, participant_phone_lookup_key);
+        CREATE TABLE hosted_group_join_offer (id, group_id, revoked_at);
+        CREATE TABLE hosted_group (id, runtime_member_id, join_code);
+        CREATE TABLE hosted_member (id, suspended_at);
+        CREATE TABLE hosted_group_member (group_id, member_id);
+      `);
+      const chat = requireChatLookupKey("room-copper");
+      const phone = createHostedPhoneLookupKey("+15550000042")!;
+      for (const [id, chatKey, attemptedAt] of [
+        ["maple", null, 8], ["birch", chat, 2], ["cedar", chat, 2],
+      ] as const) {
+        database.prepare("INSERT INTO hosted_member VALUES (?, NULL)").run(id);
+        database.prepare("INSERT INTO hosted_group VALUES (?, ?, ?)").run(id, id, id);
+        database.prepare("INSERT INTO hosted_group_join_offer VALUES (?, ?, NULL)").run(id, id);
+        database.prepare("INSERT INTO hosted_group_join_outreach VALUES (?, ?, ?)").run(id, id, phone);
+        database.prepare(`INSERT INTO hosted_linq_delivery VALUES (?, ?, 'hosted_group_join_outreach',
+          'group_join_outreach', NULL, NULL, 'accepted', ?, ?, NULL, ?, NULL)`).run(id, id, chatKey, phone, attemptedAt);
+      }
+      const executedSql: string[] = [];
+      const query = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const compiled = Prisma.sql(strings, ...values);
+        executedSql.push(compiled.sql);
+        const args = compiled.values;
+        if (!args.every((value): value is string => typeof value === "string")) throw new Error("Expected text parameters");
+        return database.prepare(compiled.sql).all(...args);
+      });
+      const read = (sourceEventId?: string) => readHostedGroupJoinOutreachReplyContextTx({
+        linqChatId: "room-copper", participantMemberId: "reader", participantPhoneNumber: "+15550000042",
+        recipientPhoneNumber: "+15550000042", sourceEventId, tx: { $queryRaw: query } as never,
+      });
+      await expect(read()).resolves.toEqual({ joinCode: "cedar", outreachId: "cedar" });
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(executedSql[0]).toMatch(/LIMIT 1/);
+      database.exec("INSERT INTO hosted_group_member VALUES ('cedar', 'reader')");
+      await expect(read()).resolves.toMatchObject({ outreachId: "birch" });
+      database.prepare(`INSERT INTO hosted_linq_delivery (group_join_outreach_id, template, status, source_ref)
+        VALUES ('birch', 'invite_signup', 'attempted', ?)`).run(":e" + sha256Hex("copper-event").slice(0, 32));
+      await expect(read()).resolves.toMatchObject({ outreachId: "maple" });
+      await expect(read("copper-event")).resolves.toMatchObject({ outreachId: "birch" });
+      database.exec(`INSERT INTO hosted_linq_delivery (group_join_outreach_id, template, status, source_ref)
+        VALUES ('birch', 'invite_signup', 'accepted', NULL)`);
+      await expect(read("copper-event")).resolves.toMatchObject({ outreachId: "maple" });
+      database.exec("UPDATE hosted_member SET suspended_at = 1 WHERE id = 'birch'");
+      database.exec("UPDATE hosted_group_join_offer SET revoked_at = 1 WHERE id = 'maple'");
+      await expect(read("copper-event")).resolves.toBeNull();
+    } finally {
+      database.close();
+    }
   });
 
   it.each([

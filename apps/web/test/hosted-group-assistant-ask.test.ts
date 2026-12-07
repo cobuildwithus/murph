@@ -317,6 +317,8 @@ describe("Hosted group Assistant Ask admission", () => {
         inserted: true,
         item: {
           id: input.envelope.eventId,
+          lane: "system",
+          laneSeq: "6",
           userId: input.envelope.userId,
         },
       }),
@@ -328,6 +330,8 @@ describe("Hosted group Assistant Ask admission", () => {
         inserted: true,
         item: {
           id: input.envelope.eventId,
+          lane: "system",
+          laneSeq: "6",
           userId: input.envelope.userId,
         },
       }),
@@ -375,6 +379,7 @@ describe("Hosted group Assistant Ask admission", () => {
       mailboxWake: {
         expectedUserId: TARGET_RUNTIME_MEMBER_ID,
         mailboxItemId: requestId,
+        knownCheckpoint: { lane: "system", laneSeq: "6", userId: TARGET_RUNTIME_MEMBER_ID, ensureWorkspace: true },
       },
       result: { status: "accepted", targetLabel: "100 Club" },
     });
@@ -756,6 +761,8 @@ describe("Hosted private-to-group context handoff admission", () => {
         inserted: true,
         item: {
           id: input.envelope.eventId,
+          lane: "system",
+          laneSeq: "6",
           userId: input.envelope.userId,
         },
       }),
@@ -781,6 +788,7 @@ describe("Hosted private-to-group context handoff admission", () => {
       mailboxWake: {
         expectedUserId: TARGET_RUNTIME_MEMBER_ID,
         mailboxItemId: eventId,
+        knownCheckpoint: { lane: "system", laneSeq: "6", userId: TARGET_RUNTIME_MEMBER_ID, ensureWorkspace: true },
       },
       result: { status: "accepted", targetLabel: "100 Club" },
     });
@@ -1258,7 +1266,7 @@ describe("Hosted private-to-group context handoff admission", () => {
       now: new Date(NOW.getTime() + 60_000),
     });
 
-    expect(replay).toEqual(first);
+    expect(first).toMatchObject(replay);
     expect(replay).toEqual({
       mailboxWake: {
         expectedUserId: TARGET_RUNTIME_MEMBER_ID,

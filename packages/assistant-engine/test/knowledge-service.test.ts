@@ -1,10 +1,11 @@
 import { mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import * as knowledgeQuery from '@murphai/query'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { brotliCompressSync, gzipSync } from 'node:zlib'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   DERIVED_KNOWLEDGE_LOG_PATH,
@@ -204,6 +205,8 @@ describe('knowledge service helpers', () => {
       }),
     )
 
+    const validationReads = vi.spyOn(knowledgeQuery, 'readDerivedKnowledgeGraphWithIssues')
+    const rebuildReads = vi.spyOn(knowledgeQuery, 'readDerivedKnowledgeGraph')
     const result = await upsertKnowledgePage(
       {
         body: 'Hydration supports recovery and references [[sleep]].',
@@ -220,6 +223,10 @@ describe('knowledge service helpers', () => {
       },
     )
 
+    expect(validationReads).toHaveBeenCalledTimes(2)
+    expect(rebuildReads).toHaveBeenCalledTimes(1)
+    validationReads.mockRestore()
+    rebuildReads.mockRestore()
     expect(result).toMatchObject({
       bodyLength: 'Hydration supports recovery and references [[sleep]].'.length,
       indexPath: 'derived/knowledge/index.md',

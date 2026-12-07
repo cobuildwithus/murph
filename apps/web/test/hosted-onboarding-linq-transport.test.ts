@@ -234,12 +234,16 @@ const usageHostedLinqProviderEvent = {
   findMany: vi.fn().mockResolvedValue([]),
 };
 const usageTransactionPrisma = {
+  $executeRaw: vi.fn().mockResolvedValue(0),
+  $queryRaw: vi.fn().mockResolvedValue([]),
   hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
   hostedLinqDelivery: usageHostedLinqDelivery,
   hostedLinqDeliveryMessage: usageHostedLinqDeliveryMessage,
   hostedLinqProviderEvent: usageHostedLinqProviderEvent,
 };
 const usagePrisma = {
+  $executeRaw: vi.fn().mockResolvedValue(0),
+  $queryRaw: vi.fn().mockResolvedValue([]),
   $transaction: vi.fn(async (
     operation: (prisma: typeof usageTransactionPrisma) => Promise<unknown>,
   ) => operation(usageTransactionPrisma)),
