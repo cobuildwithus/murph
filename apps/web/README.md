@@ -1626,9 +1626,10 @@ with a compatible build. No production activation or rollback is implied by a PR
   to every type in `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
   (`packages/hosted-execution/src/provider-webhook-events.ts`), the same list the
   local `stripe listen --events` listener forwards. A static test fails when
-  code handles a type the list omits. The minute Stripe cron compares the live
-  endpoint with the list once an hour and emails the operator about any missing
-  type, and it pulls a usage-credit purchase's missed payment or Checkout event
+  code handles a type the list omits. The five-minute alert cron compares the
+  live endpoint, the Linq subscription and the Telegram webhook with their
+  code-owned lists and opens one operator incident naming every gap. The minute
+  Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
   from Stripe after a two-minute grace, emailing that the webhook was missed.
   In live mode the same cron also lists every handled type Stripe created
   between 60 and 5 minutes ago (the last three days once an hour, at UTC

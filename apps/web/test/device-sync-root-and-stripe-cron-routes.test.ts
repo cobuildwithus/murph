@@ -10,7 +10,6 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   drainGameChatLifecycle: vi.fn(),
   dispatchDueHostedStripeEvents: vi.fn(),
-  checkHostedStripeWebhookSubscription: vi.fn(),
   backfillMissedHostedStripeEvents: vi.fn(),
   recoverMissedHostedUsageCreditStripeEvents: vi.fn(),
   releaseUnboundHostedUsageCreditReservations: vi.fn(),
@@ -44,9 +43,6 @@ vi.mock("@/src/lib/hosted-onboarding/stripe-event-backfill", () => ({
 vi.mock("@/src/lib/hosted-onboarding/usage-credit-stripe-event-recovery", () => ({
   recoverMissedHostedUsageCreditStripeEvents:
     mocks.recoverMissedHostedUsageCreditStripeEvents,
-}));
-vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-subscription-check", () => ({
-  checkHostedStripeWebhookSubscription: mocks.checkHostedStripeWebhookSubscription,
 }));
 vi.mock("@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion", () => ({
   releaseUnboundHostedUsageCreditReservations:
@@ -203,7 +199,6 @@ describe("hosted onboarding Stripe cron route", () => {
       checked: 0,
       recoveredEventIds: [],
     });
-    mocks.checkHostedStripeWebhookSubscription.mockResolvedValue({ kind: "skipped" });
     mocks.backfillMissedHostedStripeEvents.mockResolvedValue({ kind: "skipped" });
     mocks.releaseUnboundHostedUsageCreditReservations.mockResolvedValue({
       attempted: 1,
@@ -239,9 +234,6 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.recoverMissedHostedUsageCreditStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
-    expect(mocks.checkHostedStripeWebhookSubscription).toHaveBeenCalledWith({
-      readStripe: expect.any(Function),
-    });
     expect(mocks.backfillMissedHostedStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
       readStripe: expect.any(Function),
@@ -267,7 +259,6 @@ describe("hosted onboarding Stripe cron route", () => {
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
       usageCreditEventRecovery: { checked: 0, recoveredEventIds: [] },
       stripeEventBackfill: { kind: "skipped" },
-      stripeWebhookSubscription: { kind: "skipped" },
     });
   });
 
@@ -369,7 +360,6 @@ describe("hosted onboarding Stripe cron route", () => {
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
       usageCreditEventRecovery: { checked: 0, recoveredEventIds: [] },
       stripeEventBackfill: { kind: "skipped" },
-      stripeWebhookSubscription: { kind: "skipped" },
     });
   });
 
@@ -396,7 +386,6 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.drainHostedGroupJoinOutreachSweep).not.toHaveBeenCalled();
     expect(mocks.dispatchDueHostedStripeEvents).not.toHaveBeenCalled();
     expect(mocks.recoverMissedHostedUsageCreditStripeEvents).not.toHaveBeenCalled();
-    expect(mocks.checkHostedStripeWebhookSubscription).not.toHaveBeenCalled();
     expect(mocks.backfillMissedHostedStripeEvents).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
       error: {
