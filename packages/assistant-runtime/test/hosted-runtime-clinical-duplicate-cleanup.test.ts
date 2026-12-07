@@ -496,9 +496,10 @@ describe("hosted runtime clinical duplicate raw cleanup — ReviewGPT P1 restore
           fatalCalled = true;
         },
       }),
-    ).resolves.toMatchObject({ status: "applied", stoppedEarly: true, deletedRuns: 0, completed: false });
+    ).rejects.toThrow("pre-commit abort");
     expect(fatalCalled).toBe(false);
     await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot))).rejects.toThrow();
+    await expect(stat(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot))).rejects.toThrow();
 
     // 2. Abort during commit (after onCommitStart): FATAL!
     const commitAbort = new AbortController();
@@ -576,7 +577,7 @@ describe("hosted runtime clinical duplicate raw cleanup — ReviewGPT P1 restore
       },
       async () => {
         const res = await executeClinicalDuplicateRunCleanup({ vaultRoot, run: eligibleGen2 });
-        expect(res.deleted).toBe(true);
+        expect(res.deletedFileCount).toBe(eligibleGen2.fileCount);
       },
     );
     expect(capturedReceipt).not.toBeNull();

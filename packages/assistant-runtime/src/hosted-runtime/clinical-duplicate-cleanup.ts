@@ -18,6 +18,8 @@ import {
   classifyClinicalDuplicateRuns,
   countClinicalRecordsRuntimeSubdirs,
   executeClinicalDuplicateRunCleanup,
+  recheckClinicalDuplicateRunsUnderLocks,
+  withClinicalDuplicateCleanupLocks,
   pruneEmptyClinicalDuplicateBatchDirectories,
   type ClinicalDuplicateCleanupClassification,
   type ClinicalDuplicateExternalDeferrals,
@@ -146,10 +148,6 @@ function isMissingFileError(error: unknown): boolean {
 
 function isCheckpointWakeInterruptionError(error: unknown): boolean {
   return error instanceof Error && error.name === "HostedRuntimeCheckpointInterruptedByWakeError";
-}
-
-function isAbortOrYieldError(error: unknown, signal?: AbortSignal | null): boolean {
-  return error instanceof ClinicalDuplicateCleanupYieldedError || signal?.aborted === true;
 }
 
 function readSafeErrorNameAndCode(error: unknown): { errorName: string; errorCode: string | null } {
@@ -432,6 +430,12 @@ async function writeCompletionMarker(vaultRoot: string, cutoffIso: string): Prom
   await clearAttemptMarkerBestEffort(vaultRoot);
 }
 
+interface CleanupPassProgress {
+  publishingPreCleanupSnapshot: boolean;
+  preCleanupSnapshotPublished: boolean;
+  deletedRuns: number;
+}
+
 async function checkCleanupFastSkips(
   input: RunHostedClinicalDuplicateCleanupInput,
   mode: HostedClinicalDuplicateCleanupMode,
@@ -469,7 +473,11 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
 ): Promise<HostedClinicalDuplicateCleanupOutcome> {
   const mode = input.mode ?? HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE;
   const now = input.now ?? Date.now;
-  const progress = { preCleanupSnapshotPublished: false, deletedRuns: 0 };
+  const progress: CleanupPassProgress = {
+    publishingPreCleanupSnapshot: false,
+    preCleanupSnapshotPublished: false,
+    deletedRuns: 0,
+  };
 
   try {
     const skipped = await checkCleanupFastSkips(input, mode, now());
@@ -525,6 +533,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       isFatalClinicalCleanupError(error)
       || isCheckpointWakeInterruptionError(error)
       || input.signal?.aborted === true
+      || progress.publishingPreCleanupSnapshot
     ) {
       throw error;
     }
@@ -603,29 +612,19 @@ async function executeOneEligibleRun(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   runExecutor: typeof executeClinicalDuplicateRunCleanup;
   run: ClinicalDuplicateCleanupClassification["eligibleRuns"][number];
-}): Promise<
-  | { kind: "deleted"; fileCount: number; byteCount: number }
-  | { kind: "recheck_skipped" }
-  | { kind: "aborted" }
-> {
+}): Promise<{ deletedFileCount: number; deletedByteCount: number }> {
   const { input, runExecutor, run } = params;
   let commitStarted = false;
   try {
-    const result = await input.persistCanonicalCleanupRun(() =>
+    return await input.persistCanonicalCleanupRun(() =>
       runExecutor({
         vaultRoot: input.vaultRoot,
         run,
-        readExternalDeferrals: readHostedClinicalDuplicateExternalDeferrals,
         onCommitStart: () => {
           commitStarted = true;
         },
-        signal: input.signal,
-        shouldYield: input.shouldYield,
       }),
     );
-    return result.deleted
-      ? { kind: "deleted", fileCount: result.deletedFileCount, byteCount: result.deletedByteCount }
-      : { kind: "recheck_skipped" };
   } catch (error) {
     if (commitStarted) {
       await input.onFatalBeforeThrow?.();
@@ -634,9 +633,6 @@ async function executeOneEligibleRun(params: {
         "Hosted clinical duplicate raw cleanup failed after destructive commit started.",
         { cause: error },
       );
-    }
-    if (isAbortOrYieldError(error, input.signal)) {
-      return { kind: "aborted" };
     }
     throw error;
   }
@@ -648,16 +644,18 @@ async function applyEligibleClinicalDuplicateRuns(params: {
   now: () => number;
   classification: ClinicalDuplicateCleanupClassification;
   runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
-  progress: { preCleanupSnapshotPublished: boolean; deletedRuns: number };
+  progress: CleanupPassProgress;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" | "yielded" }>> {
   const { input, cutoffIso, now, classification, runtimeOtherSubdirFileCounts, progress } = params;
-  if (input.signal?.aborted || input.shouldYield?.()) {
-    return { status: "yielded" };
-  }
+  input.signal?.throwIfAborted();
+  if (input.shouldYield?.()) return { status: "yielded" };
 
   // Disposition 1: publish and acknowledge the pre-cleanup snapshot before any
   // destructive delete so terminal enrichment/index state survives cold restore.
+  // Its failures keep normal checkpoint semantics (see the pass's catch).
+  progress.publishingPreCleanupSnapshot = true;
   await input.publishPreCleanupSnapshot();
+  progress.publishingPreCleanupSnapshot = false;
   progress.preCleanupSnapshotPublished = true;
 
   const runExecutor = input.executeRunCleanup ?? executeClinicalDuplicateRunCleanup;
@@ -667,23 +665,30 @@ async function applyEligibleClinicalDuplicateRuns(params: {
   let recheckSkipped = 0;
   let stoppedEarly = false;
 
-  for (const run of classification.eligibleRuns) {
-    if (now() >= deadlineAt || input.signal?.aborted || input.shouldYield?.()) {
-      stoppedEarly = true;
-      break;
-    }
-    const step = await executeOneEligibleRun({ input, runExecutor, run });
-    if (step.kind === "deleted") {
+  // One lock hold covers the recheck and every delete, so the recheck stays true for the whole loop.
+  await withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
+    const skipped = await recheckClinicalDuplicateRunsUnderLocks({
+      vaultRoot: input.vaultRoot,
+      classification,
+      readExternalDeferrals: readHostedClinicalDuplicateExternalDeferrals,
+      signal: input.signal,
+      shouldYield: input.shouldYield,
+    });
+    recheckSkipped = skipped.size;
+    for (const run of classification.eligibleRuns) {
+      if (skipped.has(run.runRef)) continue;
+      // The deadline applies from the second delete, so every pass that reaches here makes progress.
+      const pastDeadline = progress.deletedRuns > 0 && now() >= deadlineAt;
+      if (pastDeadline || input.signal?.aborted || input.shouldYield?.()) {
+        stoppedEarly = true;
+        break;
+      }
+      const deleted = await executeOneEligibleRun({ input, runExecutor, run });
       progress.deletedRuns += 1;
-      deletedFiles += step.fileCount;
-      deletedBytes += step.byteCount;
-    } else if (step.kind === "recheck_skipped") {
-      recheckSkipped += 1;
-    } else {
-      stoppedEarly = true;
-      break;
+      deletedFiles += deleted.deletedFileCount;
+      deletedBytes += deleted.deletedByteCount;
     }
-  }
+  });
 
   await pruneEmptyClinicalDuplicateBatchDirectories(input.vaultRoot);
   const completed = !stoppedEarly && classification.deferredRuns.length === 0 && recheckSkipped === 0;

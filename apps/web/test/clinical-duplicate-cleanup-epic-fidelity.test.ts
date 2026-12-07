@@ -30,6 +30,8 @@ import {
 import {
   classifyClinicalDuplicateRuns,
   executeClinicalDuplicateRunCleanup,
+  pruneEmptyClinicalDuplicateBatchDirectories,
+  recheckClinicalDuplicateRunsUnderLocks,
 } from "@murphai/vault-usecases/clinical-duplicate-cleanup";
 import {
   enqueueClinicalEnrichment,
@@ -440,13 +442,15 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
       "conn_epic_beta_run_gen_6",
     ]);
 
+    expect(await recheckClinicalDuplicateRunsUnderLocks({ vaultRoot, classification })).toEqual(new Map());
     for (const run of classification.eligibleRuns) {
       const cleaned = await executeClinicalDuplicateRunCleanup({
         vaultRoot,
         run,
       });
-      expect(cleaned.deleted).toBe(true);
+      expect(cleaned.deletedFileCount).toBe(run.fileCount);
     }
+    await pruneEmptyClinicalDuplicateBatchDirectories(vaultRoot);
 
     // Gen 1 & Gen 7 survive on both connections; gens 2..6 raw dirs & shards are gone
     for (const conn of connections) {

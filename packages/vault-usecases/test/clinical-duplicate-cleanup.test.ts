@@ -34,6 +34,7 @@ import {
   countClinicalRecordsRuntimeSubdirs,
   executeClinicalDuplicateRunCleanup,
   pruneEmptyClinicalDuplicateBatchDirectories,
+  recheckClinicalDuplicateRunsUnderLocks,
 } from "../src/clinical-duplicate-cleanup.ts";
 import {
   checkRepeatedClinicalPage,
@@ -529,9 +530,9 @@ describe("clinical duplicate raw cleanup — core retire, parity, repeat-elision
         vaultRoot,
         run: eligible,
       });
-      expect(res.deleted).toBe(true);
       expect(res.deletedFileCount).toBe(eligible.fileCount);
     }
+    await pruneEmptyClinicalDuplicateBatchDirectories(vaultRoot);
 
     // Gen 2 and Gen 3 raw dirs and receipt shards are gone; Gen 1 and Gen 7 remain.
     const remainingDirs = (await readdir(path.join(vaultRoot, "raw/clinical/fhir", CONNECTION_1))).sort();
@@ -1176,7 +1177,7 @@ describe("member-deletion fixture extended through duplicate cleanup (Dispositio
     const cls = await classifyClinicalDuplicateRuns({ vaultRoot });
     expect(cls.eligibleRuns.map((r) => r.runId)).toEqual(["run_gen_2"]);
     const cleaned = await executeClinicalDuplicateRunCleanup({ vaultRoot, run: cls.eligibleRuns[0]! });
-    expect(cleaned.deleted).toBe(true);
+    expect(cleaned.deletedFileCount).toBe(cls.eligibleRuns[0]!.fileCount);
     expect((await validateVault({ vaultRoot })).valid).toBe(true);
 
     // Documented Disposition 2 trade-off: with Gen 2's shard deleted, offline re-import of archived Gen 2
@@ -1248,7 +1249,7 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
     expect(yieldedPagesRead.length).toBe(1);
   });
 
-  it("rechecks a classified run under locks in O(run) without re-reading keeper pages or attachments while still enforcing pins, deferrals, and preimage hashes", async () => {
+  it("rechecks classified runs once under the locks without re-reading keeper pages or attachments while still enforcing pins, deferrals, and preimage hashes", async () => {
     const vaultRoot = await createVault();
     const lab = labObservation();
     const doc = documentReference("doc-recheck-1", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
@@ -1290,22 +1291,41 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
       };
     };
 
-    // 1. Newly enqueued pending enrichment job on gen 2 is caught by fast recheck with 0 keeper reads.
+    // 1. A paused retrieval on another known connection defers only that connection.
+    await importBatchedRun({
+      vaultRoot,
+      connectionId: "conn_synthetic_b",
+      runId: "run_other_connection",
+      generation: 1,
+      fetchedAt: "2026-12-01T02:00:00.000Z",
+      pages: [{ slice: OBS_SLICE_WHOLE, content: searchBundle([lab]) }],
+    });
+    const otherPrefix = path.join(
+      vaultRoot,
+      ".runtime/operations/clinical-records/retrieval-resume",
+      createHash("sha256").update("conn_synthetic_b").digest("hex"),
+      "prefix",
+    );
+    await mkdir(otherPrefix, { recursive: true });
+    await writeFile(path.join(otherPrefix, "page-0001.json"), "{}");
+    trackKeeperReads();
+    expect(await recheckClinicalDuplicateRunsUnderLocks({ vaultRoot, classification })).toEqual(new Map());
+    expect(keeperArtifactReads).toEqual([]);
+
+    // 2. A newly enqueued pending enrichment job on gen 2 is caught by the recheck with 0 keeper reads.
     await clinicalEnrichment.enqueueClinicalEnrichment({
       vaultRoot,
       manifestPath: gen2[1]!.manifestPath,
       manifestSha256: gen2[1]!.manifestSha256,
     });
     trackKeeperReads();
-    const deferredByJob = await executeClinicalDuplicateRunCleanup({
-      vaultRoot,
-      run: verifiedGen2,
-    });
-    expect(deferredByJob).toMatchObject({ deleted: false, skippedReason: "pending_enrichment_job" });
+    expect(await recheckClinicalDuplicateRunsUnderLocks({ vaultRoot, classification })).toEqual(
+      new Map([[verifiedGen2.runRef, "pending_enrichment_job"]]),
+    );
     expect(keeperArtifactReads).toEqual([]);
     await rm(path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment"), { recursive: true, force: true });
 
-    // 2. Mutated candidate page preimage is caught before onCommitStart with 0 keeper reads.
+    // 3. A mutated candidate page preimage is caught before onCommitStart with 0 keeper reads.
     const gen2PageRel = Object.keys(verifiedGen2.expectedSha256ByPath).find((rel) => rel.endsWith("/page-0001.json"))!;
     const gen2PageAbs = path.join(vaultRoot, gen2PageRel);
     const originalPageBytes = await readFile(gen2PageAbs);
@@ -1325,7 +1345,7 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
     expect(keeperArtifactReads).toEqual([]);
     await writeFile(gen2PageAbs, originalPageBytes);
 
-    // 3. Retiring both gen 2 and gen 3 from this pass's classification succeeds with ZERO keeper page/attachment reads.
+    // 4. Retiring both gen 2 and gen 3 from this pass's classification succeeds with 0 keeper page/attachment reads.
     trackKeeperReads();
     const res2 = await executeClinicalDuplicateRunCleanup({
       vaultRoot,
@@ -1335,8 +1355,8 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
       vaultRoot,
       run: verifiedGen3,
     });
-    expect(res2.deleted).toBe(true);
-    expect(res3.deleted).toBe(true);
+    expect(res2.deletedFileCount).toBe(verifiedGen2.fileCount);
+    expect(res3.deletedFileCount).toBe(verifiedGen3.fileCount);
     expect(keeperArtifactReads).toEqual([]);
     expect((await validateVault({ vaultRoot })).valid).toBe(true);
   });

@@ -100,6 +100,8 @@ export interface EligibleClinicalDuplicateRun {
   batchDirs: string[];
   expectedSha256ByPath: Record<string, string>;
   receiptRelativePath: string;
+  /** Receipt rows the coverage proof read; receipts are append-only, so a later count change means new rows. */
+  receiptRowCount: number;
   fileCount: number;
   byteCount: number;
 }
@@ -129,11 +131,11 @@ export interface ClinicalDuplicateCleanupClassification {
 }
 
 export interface ClinicalDuplicateRunCleanupResult {
-  deleted: boolean;
   deletedFileCount: number;
   deletedByteCount: number;
-  skippedReason?: ClinicalDuplicatePermanentVetoReason | ClinicalDuplicateDeferralReason;
 }
+
+export type ClinicalDuplicateRecheckReason = ClinicalDuplicatePermanentVetoReason | ClinicalDuplicateDeferralReason;
 
 export interface ClinicalRecordsRuntimeSubdirFileCounts {
   root: number;
@@ -1546,6 +1548,44 @@ function hasExternalDeferral(
   return false;
 }
 
+/** Reads every pin, deferral and receipt input once; shared by classification and the locked recheck. */
+async function collectCleanupVaultState(
+  vaultRoot: string,
+  cutoffMs: number,
+  readExternalDeferrals: ReadClinicalDuplicateExternalDeferrals | undefined,
+  checkInterrupt: InterruptCheck,
+) {
+  checkInterrupt();
+  const { runs, externalPredecessorPinnedDirs, knownConnections } = await collectRawRunGroups(
+    vaultRoot,
+    cutoffMs,
+    checkInterrupt,
+  );
+  const eventState = await collectEventPinnedDirs(vaultRoot, checkInterrupt);
+  const receiptState = await collectReceiptShards(vaultRoot, checkInterrupt);
+  const repeatState = await collectRepeatEvidence(vaultRoot, receiptState.maxGenerationByConnection, checkInterrupt);
+  const activeRetrieval = await collectRetrievalActiveState(
+    vaultRoot,
+    knownConnections,
+    receiptState.maxGenerationByConnection,
+    checkInterrupt,
+  );
+  const enrichmentState = await collectEnrichmentState(vaultRoot, checkInterrupt);
+  checkInterrupt();
+  const externalDeferrals = readExternalDeferrals ? await readExternalDeferrals(vaultRoot) : {};
+  return {
+    runs,
+    externalPredecessorPinnedDirs,
+    eventState,
+    receiptState,
+    repeatState,
+    activeRetrieval,
+    enrichmentState,
+    externalDeferrals,
+    globalUnreadable: eventState.unreadable || receiptState.unreadable || repeatState.unreadable,
+  };
+}
+
 export async function classifyClinicalDuplicateRuns(input: {
   vaultRoot: string;
   cutoffIso?: string;
@@ -1558,33 +1598,17 @@ export async function classifyClinicalDuplicateRuns(input: {
   if (!Number.isFinite(cutoffMs)) throw new Error("Invalid clinical duplicate cleanup cutoff timestamp.");
 
   const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
-  checkInterrupt();
-
-  const { runs, externalPredecessorPinnedDirs, knownConnections } = await collectRawRunGroups(
-    input.vaultRoot,
-    cutoffMs,
-    checkInterrupt,
-  );
-  const eventState = await collectEventPinnedDirs(input.vaultRoot, checkInterrupt);
-  const receiptState = await collectReceiptShards(input.vaultRoot, checkInterrupt);
-  const repeatState = await collectRepeatEvidence(
-    input.vaultRoot,
-    receiptState.maxGenerationByConnection,
-    checkInterrupt,
-  );
-  const activeRetrieval = await collectRetrievalActiveState(
-    input.vaultRoot,
-    knownConnections,
-    receiptState.maxGenerationByConnection,
-    checkInterrupt,
-  );
-  const enrichmentState = await collectEnrichmentState(input.vaultRoot, checkInterrupt);
-  checkInterrupt();
-  const externalDeferrals = input.readExternalDeferrals
-    ? await input.readExternalDeferrals(input.vaultRoot)
-    : {};
-
-  const globalUnreadable = eventState.unreadable || receiptState.unreadable || repeatState.unreadable;
+  const {
+    runs,
+    externalPredecessorPinnedDirs,
+    eventState,
+    receiptState,
+    repeatState,
+    activeRetrieval,
+    enrichmentState,
+    externalDeferrals,
+    globalUnreadable,
+  } = await collectCleanupVaultState(input.vaultRoot, cutoffMs, input.readExternalDeferrals, checkInterrupt);
   const permanentVetoes: ClinicalDuplicateVetoedRun[] = [];
   const deferredRuns: ClinicalDuplicateDeferredRun[] = [];
   const vetoCounts: Partial<Record<ClinicalDuplicatePermanentVetoReason, number>> = {};
@@ -1734,6 +1758,7 @@ async function evaluatePhase2Candidates(params: {
       batchDirs: candidate.batches.map((batch) => batch.directory),
       expectedSha256ByPath,
       receiptRelativePath: candidate.shard.relativePath,
+      receiptRowCount: candidate.shard.rowCount,
       fileCount,
       byteCount,
     });
@@ -1777,13 +1802,25 @@ async function evaluatePhase1Candidate(
   if (shard.hasDurableEffects || hasAnyDirIn(batches, state.createdEffectDirs)) {
     return { kind: "vetoed", reason: "durable_effects" };
   }
-  if (hasAnyDirIn(batches, state.eventPinnedDirs)) return { kind: "vetoed", reason: "event_raw_ref_pinned" };
-  if (hasAnyDirIn(batches, state.witnessPinnedDirs)) return { kind: "vetoed", reason: "witness_pinned" };
-  if (hasAnyDirIn(batches, state.locatorPinnedDirs)) return { kind: "vetoed", reason: "locator_pinned" };
-  if (hasAnyDirIn(batches, state.externalPredecessorPinnedDirs)) {
-    return { kind: "vetoed", reason: "external_predecessor_pinned" };
-  }
+  const pinned = findPinVeto(batches, state);
+  if (pinned !== null) return { kind: "vetoed", reason: pinned };
   return { kind: "ok", runRef, batches, shard };
+}
+
+function findPinVeto(
+  batches: readonly { directory: string }[],
+  pins: {
+    eventPinnedDirs: ReadonlySet<string>;
+    witnessPinnedDirs: ReadonlySet<string>;
+    locatorPinnedDirs: ReadonlySet<string>;
+    externalPredecessorPinnedDirs: ReadonlySet<string>;
+  },
+): ClinicalDuplicatePermanentVetoReason | null {
+  if (hasAnyDirIn(batches, pins.eventPinnedDirs)) return "event_raw_ref_pinned";
+  if (hasAnyDirIn(batches, pins.witnessPinnedDirs)) return "witness_pinned";
+  if (hasAnyDirIn(batches, pins.locatorPinnedDirs)) return "locator_pinned";
+  if (hasAnyDirIn(batches, pins.externalPredecessorPinnedDirs)) return "external_predecessor_pinned";
+  return null;
 }
 
 function evaluateTemporaryDeferral(
@@ -1853,160 +1890,111 @@ function validateVerifiedRunReceipt(
   });
   return validateCandidateReceipt(verifiedRun, batches, shard)
     && !shard.hasDurableEffects
-    && shard.generation === verifiedRun.generation;
+    && shard.generation === verifiedRun.generation
+    && shard.rowCount === verifiedRun.receiptRowCount;
 }
 
-async function hasExternalPredecessorIntoRun(
-  vaultRoot: string,
-  verifiedRun: EligibleClinicalDuplicateRun,
-  checkInterrupt: InterruptCheck,
-): Promise<boolean> {
-  const ownDirs = new Set(verifiedRun.batchDirs);
-  const base = await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir");
-  let connections;
-  try {
-    connections = await readdir(base.absolutePath, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFileError(error)) return false;
-    throw error;
-  }
-  for (const conn of connections) {
-    checkInterrupt();
-    if (!conn.isDirectory() || conn.isSymbolicLink()) continue;
-    const connPath = await resolveVaultPathOnDisk(vaultRoot, `raw/clinical/fhir/${conn.name}`);
-    const dirs = await readdir(connPath.absolutePath, { withFileTypes: true });
-    for (const dir of dirs) {
-      checkInterrupt();
-      if (!dir.isDirectory() || dir.isSymbolicLink()) continue;
-      const relDir = `raw/clinical/fhir/${conn.name}/${dir.name}`;
-      if (ownDirs.has(relDir)) continue;
-      try {
-        const bytes = await readBoundedFile(vaultRoot, `${relDir}/manifest.json`, CLINICAL_RAW_MANIFEST_MAX_BYTES);
-        const prevPath = extractRawPreviousManifestPath(JSON.parse(bytes.toString("utf8")));
-        const targetDir = prevPath ? clinicalSnapshotDirectory(prevPath) : null;
-        if (targetDir && ownDirs.has(targetDir)) return true;
-      } catch {
-        // Ignore missing/unreadable unrelated manifests; only explicit predecessor links pin this run.
-      }
-    }
-  }
-  return false;
+const CLINICAL_DUPLICATE_CLEANUP_LOCK_RESOURCE = { key: "clinical-enrichment", label: "Clinical document enrichment" };
+
+/**
+ * Holds the clinical-enrichment resource lock and the canonical write lock. Both are re-entrant,
+ * so the hosted apply loop holds them once around its recheck and every delete.
+ */
+export async function withClinicalDuplicateCleanupLocks<T>(vaultRoot: string, run: () => Promise<T>): Promise<T> {
+  return withCanonicalResourceLocks({
+    vaultRoot,
+    resources: [CLINICAL_DUPLICATE_CLEANUP_LOCK_RESOURCE],
+    run: () => withCanonicalWriteLock(vaultRoot, run),
+  });
 }
 
 /**
- * Cheap per-run locked recheck used after this pass's classification already proved
- * semantic equivalence against immutable keepers. Never opens keeper pages or attachments.
+ * Rereads the mutable state once, under the cleanup locks, for every run this pass classified
+ * eligible: pins, deferrals and the receipt shard. Evidence equivalence is not re-proved: raw files
+ * are immutable, keepers are never cleanup targets, and each delete re-hashes its preimages.
+ * Returns the runs that can no longer be retired, keyed by runRef.
  */
-async function recheckVerifiedRunUnderLocks(
-  vaultRoot: string,
-  verifiedRun: EligibleClinicalDuplicateRun,
-  readExternalDeferrals: ReadClinicalDuplicateExternalDeferrals | undefined,
-  checkInterrupt: InterruptCheck,
-): Promise<ClinicalDuplicatePermanentVetoReason | ClinicalDuplicateDeferralReason | null> {
-  const eventState = await collectEventPinnedDirs(vaultRoot, checkInterrupt);
-  const receiptState = await collectReceiptShards(vaultRoot, checkInterrupt);
-  const repeatState = await collectRepeatEvidence(vaultRoot, receiptState.maxGenerationByConnection, checkInterrupt);
-  if (eventState.unreadable || receiptState.unreadable || repeatState.unreadable) {
-    return "unreadable_runtime_state";
-  }
+export async function recheckClinicalDuplicateRunsUnderLocks(input: {
+  vaultRoot: string;
+  classification: Pick<ClinicalDuplicateCleanupClassification, "cutoffIso" | "eligibleRuns">;
+  readExternalDeferrals?: ReadClinicalDuplicateExternalDeferrals;
+  signal?: AbortSignal | null;
+  shouldYield?: () => boolean;
+}): Promise<Map<string, ClinicalDuplicateRecheckReason>> {
+  return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
+    const state = await collectCleanupVaultState(
+      input.vaultRoot,
+      Date.parse(input.classification.cutoffIso),
+      input.readExternalDeferrals,
+      createInterruptCheck(input.signal, input.shouldYield),
+    );
+    const skipped = new Map<string, ClinicalDuplicateRecheckReason>();
+    for (const run of input.classification.eligibleRuns) {
+      const reason = recheckEligibleRun(run, state);
+      if (reason !== null) skipped.set(run.runRef, reason);
+    }
+    return skipped;
+  });
+}
 
-  const shard = receiptState.shardsByRunRef.get(verifiedRun.runRef);
-  if (!validateVerifiedRunReceipt(verifiedRun, shard)) {
+function recheckEligibleRun(
+  run: EligibleClinicalDuplicateRun,
+  state: Awaited<ReturnType<typeof collectCleanupVaultState>>,
+): ClinicalDuplicateRecheckReason | null {
+  if (state.globalUnreadable) return "unreadable_runtime_state";
+  const shard = state.receiptState.shardsByRunRef.get(run.runRef);
+  if (!validateVerifiedRunReceipt(run, shard)) {
     return shard?.hasDurableEffects ? "durable_effects" : "missing_or_invalid_receipt";
   }
-
-  const batchEntries = verifiedRun.batchDirs.map((directory) => ({ directory }));
-  if (hasAnyDirIn(batchEntries, eventState.pinnedDirs)) return "event_raw_ref_pinned";
-  if (hasAnyDirIn(batchEntries, receiptState.witnessPinnedDirs)) return "witness_pinned";
-  if (hasAnyDirIn(batchEntries, repeatState.locatorPinnedDirs)) return "locator_pinned";
-  if (await hasExternalPredecessorIntoRun(vaultRoot, verifiedRun, checkInterrupt)) {
-    return "external_predecessor_pinned";
-  }
-
-  const activeRetrieval = await collectRetrievalActiveState(
-    vaultRoot,
-    new Set([verifiedRun.connectionId]),
-    receiptState.maxGenerationByConnection,
-    checkInterrupt,
-  );
-  const enrichmentState = await collectEnrichmentState(vaultRoot, checkInterrupt);
-  if (hasAnyDirIn(batchEntries, enrichmentState.createdEffectDirs)) return "durable_effects";
-  checkInterrupt();
-  const externalDeferrals = readExternalDeferrals ? await readExternalDeferrals(vaultRoot) : {};
-
+  const batches = run.batchDirs.map((directory) => ({ directory }));
+  if (hasAnyDirIn(batches, state.enrichmentState.createdEffectDirs)) return "durable_effects";
+  const pinned = findPinVeto(batches, {
+    eventPinnedDirs: state.eventState.pinnedDirs,
+    witnessPinnedDirs: state.receiptState.witnessPinnedDirs,
+    locatorPinnedDirs: state.repeatState.locatorPinnedDirs,
+    externalPredecessorPinnedDirs: state.externalPredecessorPinnedDirs,
+  });
+  if (pinned !== null) return pinned;
   return evaluateTemporaryDeferral(
-    { connectionId: verifiedRun.connectionId, runId: verifiedRun.runId, batches: batchEntries },
-    verifiedRun.runRef,
-    verifiedRun.generation,
+    { connectionId: run.connectionId, runId: run.runId, batches },
+    run.runRef,
+    run.generation,
     {
-      activeRetrieval,
-      enrichmentState,
-      externalDeferrals,
-      maxGenerationByConnection: receiptState.maxGenerationByConnection,
+      activeRetrieval: state.activeRetrieval,
+      enrichmentState: state.enrichmentState,
+      externalDeferrals: state.externalDeferrals,
+      maxGenerationByConnection: state.receiptState.maxGenerationByConnection,
     },
   );
 }
 
 /**
- * Retires one superseded zero-effect pre-#5685 SMART run in one guarded, audited
- * Core batch under the clinical-enrichment resource lock and canonical write lock.
+ * Retires one rechecked eligible run in one guarded, audited Core batch. Every file's sha256 must
+ * still match what classification attested. Empty batch directories are swept once per pass by
+ * pruneEmptyClinicalDuplicateBatchDirectories.
  */
 export async function executeClinicalDuplicateRunCleanup(input: {
   vaultRoot: string;
-  /** An eligible run from this pass's classification; only cheap mutable state is rechecked under the locks. */
   run: EligibleClinicalDuplicateRun;
-  readExternalDeferrals?: ReadClinicalDuplicateExternalDeferrals;
+  /** Fires after staging and validation, immediately before the first durable commit write. */
   onCommitStart?: () => void;
-  signal?: AbortSignal | null;
-  shouldYield?: () => boolean;
 }): Promise<ClinicalDuplicateRunCleanupResult> {
-  return withCanonicalResourceLocks({
-    vaultRoot: input.vaultRoot,
-    resources: [{ key: "clinical-enrichment", label: "Clinical document enrichment" }],
-    run: () =>
-      withCanonicalWriteLock(input.vaultRoot, async () => {
-        const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
-        checkInterrupt();
-        const eligible = input.run;
-        const skippedReason = await recheckVerifiedRunUnderLocks(
-          input.vaultRoot,
-          eligible,
-          input.readExternalDeferrals,
-          checkInterrupt,
-        );
-        if (skippedReason !== null) {
-          return { deleted: false, deletedFileCount: 0, deletedByteCount: 0, skippedReason };
-        }
-        const deletes = await buildGuardedDeleteList(input.vaultRoot, eligible);
-        const totalBytes = deletes.reduce((sum, entry) => sum + entry.expectedTargetReceipt.byteLength, 0);
-
-        checkInterrupt();
-        await applyCanonicalWriteBatch({
-          vaultRoot: input.vaultRoot,
-          operationType: "clinical_duplicate_raw_cleanup",
-          summary: "Retire superseded zero-effect clinical raw run",
-          audit: {
-            action: "vault_repair",
-            commandName: "vault-usecases.executeClinicalDuplicateRunCleanup",
-            summary: `Retired superseded zero-effect clinical raw run (files=${deletes.length}, bytes=${totalBytes}).`,
-          },
-          onBeforeCommit: () => {
-            checkInterrupt();
-            input.onCommitStart?.();
-          },
-          deletes,
-        });
-
-        for (const batchDir of [...eligible.batchDirs].reverse()) {
-          await pruneEmptyDirectoryTree(input.vaultRoot, batchDir);
-        }
-
-        return {
-          deleted: true,
-          deletedFileCount: deletes.length,
-          deletedByteCount: totalBytes,
-        };
-      }),
+  return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
+    const deletes = await buildGuardedDeleteList(input.vaultRoot, input.run);
+    const totalBytes = deletes.reduce((sum, entry) => sum + entry.expectedTargetReceipt.byteLength, 0);
+    await applyCanonicalWriteBatch({
+      vaultRoot: input.vaultRoot,
+      operationType: "clinical_duplicate_raw_cleanup",
+      summary: "Retire superseded zero-effect clinical raw run",
+      audit: {
+        action: "vault_repair",
+        commandName: "vault-usecases.executeClinicalDuplicateRunCleanup",
+        summary: `Retired superseded zero-effect clinical raw run (files=${deletes.length}, bytes=${totalBytes}).`,
+      },
+      onBeforeCommit: input.onCommitStart ?? null,
+      deletes,
+    });
+    return { deletedFileCount: deletes.length, deletedByteCount: totalBytes };
   });
 }
 
