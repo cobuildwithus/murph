@@ -370,11 +370,14 @@ export function clinicalMarkers(
     capFamily(added, keys, Math.max(0, mult * budget - used));
   }
   Object.assign(core, added);
-  // Each blood row made here reads the result this acquisition scored. Non-HDL keeps the reading its value came from.
+  return { egfrCreatinineYear, readings: rowReadings(Object.keys(added), readings) };
+}
+/** Each blood row made here reads the result this acquisition scored. Non-HDL keeps the reading its value came from. */
+function rowReadings(rows: string[], readings: Partial<Record<string, RowReading>>) {
   const read: Record<string, RowReading> = {};
-  for (const key of [...Object.keys(added), "lpa_molar", "omega_3_index"]) {
+  for (const key of [...rows, "lpa_molar", "omega_3_index"]) {
     const reading = readings[lookup(readingMarkers, key) ?? key];
     if (reading && key !== "non_hdl") read[key] = reading;
   }
-  return { egfrCreatinineYear, readings: read };
+  return read;
 }
