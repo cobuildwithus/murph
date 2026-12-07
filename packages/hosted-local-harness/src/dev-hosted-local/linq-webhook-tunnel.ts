@@ -2,6 +2,11 @@ import { createHmac } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import {
+  HOSTED_LINQ_WEBHOOK_EVENT_TYPES,
+  HOSTED_LINQ_WEBHOOK_PATH,
+  HOSTED_LINQ_WEBHOOK_VERSION,
+} from "@murphai/hosted-execution/provider-webhook-events";
 import { createLinqWebhookSubscription } from "@murphai/operator-config/linq-runtime";
 
 import {
@@ -10,17 +15,6 @@ import {
 } from "./constants.ts";
 import type { HostedLocalDevConfig } from "./types.ts";
 
-export const HOSTED_LOCAL_LINQ_WEBHOOK_PATH =
-  "/api/hosted-onboarding/linq/webhook";
-const HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS = [
-  "message.edited",
-  "message.sent",
-  "message.received",
-  "participant.added",
-  "participant.removed",
-  "reaction.added",
-  "reaction.removed",
-] as const;
 const DEFAULT_LINQ_API_BASE_URL = "https://api.linqapp.com/api/partner/v3";
 const LINQ_CONVERSATION_PHONE_NUMBERS_ENV =
   "HOSTED_ONBOARDING_LINQ_CONVERSATION_PHONE_NUMBERS";
@@ -187,7 +181,7 @@ export async function registerHostedLocalLinqWebhookSubscription(input: {
     env: registrationEnv,
     fetchImplementation: input.fetchImplementation ?? hostedLocalFetch,
     phoneNumbers: input.setup.phoneNumbers,
-    subscribedEvents: [...HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS],
+    subscribedEvents: [...HOSTED_LINQ_WEBHOOK_EVENT_TYPES],
     targetUrl: input.setup.targetUrl,
     webhookSecret: configuredWebhookSecret,
   });
@@ -306,7 +300,7 @@ export async function registerHostedLocalLinqWebhookSubscription(input: {
   const result = await createLinqWebhookSubscription(
     {
       phoneNumbers: input.setup.phoneNumbers,
-      subscribedEvents: [...HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS],
+      subscribedEvents: [...HOSTED_LINQ_WEBHOOK_EVENT_TYPES],
       targetUrl: input.setup.targetUrl,
     },
     {
@@ -364,16 +358,16 @@ export function normalizeLinqWebhookPublicUrl(value: string): {
     target.pathname === "" || target.pathname === "/";
 
   if (pathLooksOriginOnly) {
-    target.pathname = HOSTED_LOCAL_LINQ_WEBHOOK_PATH;
+    target.pathname = HOSTED_LINQ_WEBHOOK_PATH;
   } else {
-    if (target.pathname.replace(/\/+$/u, "") !== HOSTED_LOCAL_LINQ_WEBHOOK_PATH) {
+    if (target.pathname.replace(/\/+$/u, "") !== HOSTED_LINQ_WEBHOOK_PATH) {
       throw new Error(
-        `MURPH_DEV_LINQ_WEBHOOK_PUBLIC_URL must be an HTTPS origin or ${HOSTED_LOCAL_LINQ_WEBHOOK_PATH}.`,
+        `MURPH_DEV_LINQ_WEBHOOK_PUBLIC_URL must be an HTTPS origin or ${HOSTED_LINQ_WEBHOOK_PATH}.`,
       );
     }
-    target.pathname = HOSTED_LOCAL_LINQ_WEBHOOK_PATH;
+    target.pathname = HOSTED_LINQ_WEBHOOK_PATH;
   }
-  target.searchParams.set("version", "2026-02-03");
+  target.searchParams.set("version", HOSTED_LINQ_WEBHOOK_VERSION);
 
   return {
     publicBaseUrl: parsed.origin,
@@ -652,7 +646,7 @@ function createLinqWebhookRegistrationFingerprint(input: {
   webhookSecret: string;
 }): string {
   const payload = JSON.stringify({
-    events: normalizeStringSet(HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS),
+    events: normalizeStringSet(HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
     phoneNumbers: input.phoneNumbers === null
       ? null
       : normalizeStringSet(input.phoneNumbers),

@@ -5,7 +5,7 @@ import path from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { HOSTED_STRIPE_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/stripe-webhook-events";
+import { HOSTED_STRIPE_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/provider-webhook-events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {

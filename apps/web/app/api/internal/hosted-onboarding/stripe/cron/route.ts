@@ -8,7 +8,6 @@ import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/loggi
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
 import { requireHostedStripeApiMode } from "@/src/lib/hosted-onboarding/runtime";
 import { backfillMissedHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-backfill";
-import { checkHostedStripeWebhookSubscription } from "@/src/lib/hosted-onboarding/stripe-webhook-subscription-check";
 import { releaseUnboundHostedUsageCreditReservations } from "@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion";
 import { recoverMissedHostedUsageCreditStripeEvents } from "@/src/lib/hosted-onboarding/usage-credit-stripe-event-recovery";
 import { getPrisma } from "@/src/lib/prisma";
@@ -28,7 +27,6 @@ export const GET = withJsonError(async (request: Request) => {
     dispatchedStripeEventIds,
     usageCreditEventRecovery,
     stripeEventBackfill,
-    stripeWebhookSubscription,
     gameChatLifecycle,
   ] = await Promise.all([
     // Outreach shares this sweep, so its failure must not fail a
@@ -79,14 +77,6 @@ export const GET = withJsonError(async (request: Request) => {
       });
       return { kind: "failed" as const };
     }),
-    // Hourly: the production endpoint must subscribe to every handled type.
-    checkHostedStripeWebhookSubscription({ readStripe: requireHostedStripeApiMode }).catch((error: unknown) => {
-      logHostedOnboardingDiagnostic("hosted-onboarding.stripe-webhook-subscription-check", {
-        kind: "cron_failed",
-        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
-      });
-      return { kind: "failed" as const };
-    }),
     drainGameChatLifecycle({ prisma, signal: request.signal }).catch((error: unknown) => {
       logHostedOnboardingDiagnostic("game.chat-lifecycle-drain", {
         kind: "cron_failed",
@@ -103,7 +93,6 @@ export const GET = withJsonError(async (request: Request) => {
     dispatchedStripeEventIds,
     usageCreditEventRecovery,
     stripeEventBackfill,
-    stripeWebhookSubscription,
     gameChatLifecycle,
   });
 });

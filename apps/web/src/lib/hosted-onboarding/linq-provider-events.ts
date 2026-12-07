@@ -1,3 +1,7 @@
+import {
+  HOSTED_LINQ_WEBHOOK_EVENT_TYPES,
+  type HostedLinqWebhookEventType,
+} from "@murphai/hosted-execution/provider-webhook-events";
 import type { Prisma } from "@prisma/client";
 
 import {
@@ -30,22 +34,8 @@ import {
 import { normalizePhoneNumber } from "./phone";
 import { normalizeNullableString, sha256Hex } from "../primitives";
 
-export const HOSTED_LINQ_PROVIDER_EVENT_TYPES = [
-  "chat.group_icon_updated",
-  "chat.group_icon_update_failed",
-  "message.edited",
-  "message.received",
-  "message.sent",
-  "message.delivered",
-  "message.failed",
-  "participant.added",
-  "participant.removed",
-  "phone_number.status_updated",
-  "reaction.added",
-  "reaction.removed",
-] as const;
-
-export type HostedLinqProviderEventType = typeof HOSTED_LINQ_PROVIDER_EVENT_TYPES[number];
+/** Poll votes take the early poll path and never reach the provider-event ledger. */
+export type HostedLinqProviderEventType = Exclude<HostedLinqWebhookEventType, `poll.${string}`>;
 export type HostedLinqProviderEventPhoneRole = "line" | "participant" | "unknown";
 const HOSTED_LINQ_GROUP_ICON_FAILURE_CODES = new Set([3007, 5006, 5007]);
 type HostedLinqProviderWebhookEvent = HostedLinqWebhookEvent & {
@@ -403,7 +393,8 @@ function parseHostedLinqParticipantProviderEvent(input: {
 }
 
 export function isHostedLinqProviderEventType(value: string): value is HostedLinqProviderEventType {
-  return (HOSTED_LINQ_PROVIDER_EVENT_TYPES as readonly string[]).includes(value);
+  return !value.startsWith("poll.")
+    && (HOSTED_LINQ_WEBHOOK_EVENT_TYPES as readonly string[]).includes(value);
 }
 
 export function isHostedLinqAffirmativeReaction(input: {
