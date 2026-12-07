@@ -4,7 +4,8 @@ import { gameAreaCode } from "./area-code";
 import { readHostedMemberVerifiedPhoneNumbers } from "../hosted-onboarding/hosted-member-identity-store";
 import { isBothWinOfferDue, mergeStakeSlots } from "./rules";
 import { buildRecapFallback, gameResultCorrectionLine } from './recap-fallback';
-import { gameRecapEnvelopeSchema, recapStorageObjects, type GameRecapEnvelope, type RecapAsset, type RecapVideoIdentity } from '@murphai/contracts/recap-show';
+import { recapTimeVisible, type RecapTimeWindow } from '../health-time/friends';
+import { gameRecapEnvelopeSchema, type RecapTime, recapStorageObjects, type GameRecapEnvelope, type RecapAsset, type RecapVideoIdentity } from '@murphai/contracts/recap-show';
 import { recapGenerationId, readRecapGenerationObject } from './recap-media';
 import { recapPosterField, selectRecapVideo } from './recap-video';
 import { retainRecapAssetTx } from './recap-retirement';
@@ -3151,6 +3152,7 @@ export type GameRecapMaterial = {
   players: string[];
   entries: Array<{ entryId: string; kind: string; playerName: string; text: string | null; visibleToBoth: boolean }>;
   validation: {
+    timeWindows?: RecapTimeWindow[];
     earnedBothWinPrize?: string;
     group?: boolean;
     show?: boolean;
@@ -3160,6 +3162,20 @@ export type GameRecapMaterial = {
     result: Array<{ memberId: string; name: string; score: number }>;
   };
 };
+
+function recapGameCalendar(state: RuleState, row: Pick<Game, "settledAt" | "devClockOffsetMs">) {
+  const anyDays = state.game.seats === 2 && "count" in currentTerms(state.game.terms).schedule;
+  const settled = row.settledAt && gameNow(row.settledAt, row);
+  const playedDays = anyDays && settled ? Math.min(state.game.lengthDays,
+    Math.max(...state.players.map(player => (dayIndexAt(player, settled) ?? -1) + 1))) : state.game.lengthDays;
+  if (!settled || !isPairRecapShowEnabled(state.game.seats)) return { anyDays, playedDays };
+  const lastPlayable = lastCheckInDay(state);
+  const timeWindows = state.players.flatMap(player => {
+    const end = Math.min(dayIndexAt(player, settled) ?? -1, lastPlayable);
+    return player.dayOne && end >= 0 ? [{ memberId: player.memberId, from: player.dayOne, to: addDays(player.dayOne, end) }] : [];
+  });
+  return { anyDays, playedDays, timeWindows };
+}
 
 /** Finished shared projection for the bound recap turn; omit eventId only before publication, when nothing has been exposed. */
 export async function readGameRecapMaterial(gameId: string, containerMemberId: string, expectedPlayers: readonly string[], eventId?: string, audience?: GameChatAudience): Promise<GameRecapMaterial | null> {
@@ -3197,14 +3213,12 @@ export async function readGameRecapMaterial(gameId: string, containerMemberId: s
     text: plain[entryOffset + index * 2] ?? null,
     visibleToBoth: true,
   }));
-  const terms = termsView(toRuleState(row, rowEntries), words);
   const state = toRuleState(row, rowEntries);
+  const terms = termsView(state, words);
   const result = parseStoredResult(row.result);
   const scores = result.scores.filter(score => row.maxPlayers !== 10 || memberIds.includes(score.memberId));
   const doubtedBy = await readRecapDoubters(prisma, gameId, names, row.maxPlayers === 10);
-  const anyDays = row.maxPlayers === 2 && "count" in currentTerms(state.game.terms).schedule;
-  const playedDays = anyDays && row.settledAt ? Math.min(row.lengthDays,
-    Math.max(...state.players.map(player => (dayIndexAt(player, gameNow(row.settledAt!, row)) ?? -1) + 1))) : row.lengthDays;
+  const { anyDays, playedDays, timeWindows } = recapGameCalendar(state, row);
   const postsByDay = Array.from({ length: playedDays }, (_, dayIndex) => ({
     dayNumber: dayIndex + 1,
     dates: Object.fromEntries(recapPlayers.map((player) => [names.get(player.memberId) ?? "", player.dayOne ? addDays(fromDbDate(player.dayOne)!, dayIndex) : null])),
@@ -3219,7 +3233,7 @@ export async function readGameRecapMaterial(gameId: string, containerMemberId: s
   }));
   return {
     players: recapPlayers.map((player) => names.get(player.memberId) ?? ""), entries,
-    validation: { earnedBothWinPrize: terms.stakes.filter(stake => stake.kind === "both_get" && scores.every(score => score.misses === 0)).map(stake => stake.item)[0], group: row.maxPlayers === 10, show: isPairRecapShowEnabled(row.maxPlayers), startedAt: row.startedAt ?? row.createdAt, settledAt: row.settledAt,
+    validation: { timeWindows, earnedBothWinPrize: terms.stakes.filter(stake => stake.kind === "both_get" && scores.every(score => score.misses === 0)).map(stake => stake.item)[0], group: row.maxPlayers === 10, show: isPairRecapShowEnabled(row.maxPlayers), startedAt: row.startedAt ?? row.createdAt, settledAt: row.settledAt,
       playerNamesByMemberId: recapPlayers.map((player) => ({ memberId: player.memberId, name: names.get(player.memberId) ?? "" })),
       result: scores.filter(score => score.eligible !== false).map((score) => ({ memberId: score.memberId, name: names.get(score.memberId) ?? "", score: score.score })) },
     game: { id: row.id, ...(isPairRecapShowEnabled(row.maxPlayers) ? { recapShow: true } : {}),
@@ -3243,6 +3257,7 @@ type SealGameRecapInput = {
   playerMemberIds: readonly string[];
   recap: HostedGameRecap | null;
   assets?: RecapAsset[];
+  time?: RecapTime;
   /** A candidate only, as the request carried it: it is validated, measured and checked here, and left off when it fails. */
   video?: { draft: unknown; material: GameRecapMaterial };
 };
@@ -3296,7 +3311,7 @@ async function selectedRecapEnvelope(row: Game, input: SealGameRecapInput) {
   const generationId = recapGenerationId(input.eventId), ownerMemberId = row.wordsOwnerMemberId;
   const video = input.video && await selectRecapVideo({ ...input.video, gameId: row.id, eventId: input.eventId, generationId, ownerMemberId, assets: input.assets });
   const generation = gameRecapEnvelopeSchema.parse({ version: 1,
-    generationId, story: input.recap, assets: input.assets, ...(video ? { video } : {}), acceptedAt: new Date().toISOString(),
+    generationId, story: input.recap, time: input.time, assets: input.assets, ...(video ? { video } : {}), acceptedAt: new Date().toISOString(),
     preview: { token: randomBytes(32).toString('base64url'), expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() } });
   for (const asset of generation.assets) {
     if (!await readRecapGenerationObject({ generationId, ownerMemberId, object: asset })) throw new Error('Selected media is unavailable.');
@@ -3767,7 +3782,7 @@ export async function readHome(memberId: string, multiplayer = false, auth?: Hos
   for (const ticket of kept) if (!hydrationGames.has(ticket.gameId)) hydrationGames.set(ticket.gameId,
     { row: ticket.game, entries: [], state: toRuleState(ticket.game, []) });
   const [inputs, blocked, groupInvitations] = await Promise.all([
-    buildViewInputs([...hydrationGames.values()], memberId, current.clock, blocks, { multiplayer, home: true }), readBlockedPeople(memberId),
+    buildViewInputs([...hydrationGames.values()], memberId, current.clock, blocks, { multiplayer, homeGameIds: new Set(games.map(game => game.row.id)) }), readBlockedPeople(memberId),
     multiplayer ? homeGroupInvitationLinks(current.games, invitationIds, invitations.keys, memberId, timeZone, current.clock, blocks) : [],
   ]);
   const inputsById = new Map(inputs.map(input => [input.state.game.id, input]));
@@ -4328,9 +4343,11 @@ async function buildViewInputs(
   viewerId: string,
   clock: Date,
   knownBlocks?: GameBlocks,
-  options: { history?: boolean; multiplayer?: boolean; home?: boolean } = {},
+  options: { history?: boolean; multiplayer?: boolean; homeGameIds?: ReadonlySet<string> } = {},
 ): Promise<GameViewInput[]> {
-  const { history = false, multiplayer = false, home = false } = options;
+  const { history = false, multiplayer = false, homeGameIds } = options;
+  const home = homeGameIds !== undefined;
+  const presentsRecap = (game: LoadedGame) => !history && (!homeGameIds || homeGameIds.has(game.row.id));
   if (games.length === 0) return [];
   const prisma = getPrisma();
   const memberIds = [...new Set([viewerId, ...games.flatMap((game) => gameMemberIds(game.row.players))])];
@@ -4340,7 +4357,7 @@ async function buildViewInputs(
   const pairGames = history ? [] : games.filter(game => game.row.maxPlayers === 2);
   const pairEntryIds = pairGames.flatMap(game => game.entries.map(entry => entry.id));
   const pairPeers = pairEntryIds.length ? [...new Set(pairGames.flatMap(game => gameMemberIds(game.row.players)))].filter(id => id !== viewerId) : [];
-  const recapCandidates = games.filter(game => !history && game.row.recapEncrypted && game.entries.some(entry => entry.withdrawnReason === "removed"));
+  const recapCandidates = games.filter(game => presentsRecap(game) && game.row.recapEncrypted && game.entries.some(entry => entry.withdrawnReason === "removed"));
   const [profiles, labels, tickets, pendingViews, blocks, reported, challenges, talkViews, replies, replyReported, recapsWatched, storyWitnesses] = await Promise.all([
     prisma.gameProfile.findMany({ where: { memberId: { in: labelSubjects } } }),
     prisma.gameContactLabel.findMany({ where: { ownerMemberId: viewerId, subjectMemberId: { in: labelSubjects } } }),
@@ -4354,7 +4371,7 @@ async function buildViewInputs(
     readTalkDeliveryViews(games.filter(game => game.row.status === "negotiating").map(game => game.row.id), viewerId, history),
     pairEntryIds.length ? prisma.gameReply.findMany({ where: { entryId: { in: pairEntryIds } }, select: replyMetadataSelect }) : [],
     readReplyReportedMembers(prisma, viewerId, pairPeers),
-    readRecapsWatched(games.filter(game => game.row.status === "settled").map(game => game.row.id), viewerId, history),
+    readRecapsWatched(games.filter(game => presentsRecap(game) && game.row.status === "settled").map(game => game.row.id), viewerId),
     recapCandidates.length ? readGameRecapStoryWitnesses(prisma, recapCandidates.map(game => game.row.id)) : new Map<string, readonly string[] | null>(),
   ]);
   // The row was read first; a replacement since then would pair its clean witness with older words.
@@ -4377,7 +4394,7 @@ async function buildViewInputs(
     return requests.length - 1;
   };
   const wordsAt = games.map((game) => ask(gameTarget(game.row, "terms_words"), game.row.termsWordsEncrypted));
-  const recapAt = games.map((game, index) => !history && game.row.recapEncrypted && !recapSuppressed[index]
+  const recapAt = games.map((game, index) => presentsRecap(game) && game.row.recapEncrypted && !recapSuppressed[index]
     ? ask(gameTarget(game.row, "recap"), game.row.recapEncrypted)
     : null);
   // Deleted seats expose only the current viewer's own sealed name.
@@ -4452,7 +4469,18 @@ async function buildViewInputs(
   const entryWords = new Map([...entryAt].map(([entryId, at]) => [entryId, {
     text: plain[at.text], data: parseStoredGameEntryData(at.kind, plain[at.payload]),
   }]));
-  const inputs: GameViewInput[] = games.map((game, index) => {
+  // The viewer is fixed for this request, so the other seat identifies the pair.
+  const visibilityByPeer = new Map<string, Promise<boolean>>();
+  const sharedTimeVisible = (game: LoadedGame, time?: RecapTime) => {
+    if (!time || game.row.status !== "settled" || !time.memberIds.includes(viewerId)
+      || !sameGamePlayers(gameMemberIds(game.row.players.filter(player => !player.leftAt)), time.memberIds)) return false;
+    const peer = time.memberIds[0] === viewerId ? time.memberIds[1] : time.memberIds[0];
+    const check = visibilityByPeer.get(peer) ?? recapTimeVisible([viewerId, peer]);
+    visibilityByPeer.set(peer, check);
+    return check;
+  };
+  const inputs = await Promise.all(games.map(async (game, index): Promise<GameViewInput> => {
+    const stored = recapAt[index] === null ? null : storedGameRecapSchema.parse(JSON.parse(plain[recapAt[index]!] ?? "null"));
     const invite = inviteAt[index];
     const tokenIndex = tokenAt[index];
     const result: StoredResult | null = game.row.result ? parseStoredResult(game.row.result) : null;
@@ -4485,10 +4513,10 @@ async function buildViewInputs(
       hiddenMemberIds,
       now: gameNow(clock, game.row),
       result,
-      recap: recapAt[index] === null
-        ? unwrittenRecapPresentation(game.row, result, names, clock, history)
+      recap: !stored
+        ? unwrittenRecapPresentation(game.row, result, names, clock, presentsRecap(game))
         : presentGameRecap({
-        stored: storedGameRecapSchema.parse(JSON.parse(plain[recapAt[index]!] ?? "null")),
+        stored, timeVisible: "version" in stored && await sharedTimeVisible(game, stored.time),
         mediaVisible: isRecapMediaVisible(),
         permittedPhotoIds: new Set(game.entries.filter(entry => entry.kind === "photo" && !hiddenEntryIds.has(entry.id) && !hiddenMemberIds.has(entry.memberId)).map(entry => entry.id)),
         mediaUrl: (slot, generationId) => `/api/game/v1/games/${encodeURIComponent(game.row.id)}/recap-assets/${encodeURIComponent(slot)}?generation=${encodeURIComponent(generationId)}`,
@@ -4501,7 +4529,7 @@ async function buildViewInputs(
       viewerId,
       words: parseTermWords(plain[wordsAt[index]] ?? ""),
     };
-  });
+  }));
   const verifiedPhones = await ticketRecipientPhones(inputs, prisma);
   return inputs.map(input => ({ ...input, verifiedPhones }));
 }
@@ -4560,8 +4588,8 @@ async function readPendingChangeViews(rows: readonly Pick<Game, "id" | "wordsOwn
 }
 
 /** The settled games whose recap the viewer finished, on any phone. */
-async function readRecapsWatched(gameIds: readonly string[], viewerId: string, history: boolean): Promise<Set<string>> {
-  if (history || !gameIds.length) return new Set();
+async function readRecapsWatched(gameIds: readonly string[], viewerId: string): Promise<Set<string>> {
+  if (!gameIds.length) return new Set();
   const events = await getPrisma().gameEvent.findMany({ where: { gameId: { in: [...gameIds] }, actor: viewerId, type: "recap_watched" },
     select: { gameId: true }, take: gameIds.length });
   return new Set(events.map(event => event.gameId));
@@ -4590,8 +4618,8 @@ async function readTalkDeliveryViews(gameIds: readonly string[], viewerId: strin
 }
 
 function unwrittenRecapPresentation(game: Game & { players: { leftAt: Date | null }[] }, result: StoredResult | null,
-  names: ReadonlyMap<string, string>, clock: Date, history: boolean) {
-  if (history || !isPairRecapShowEnabled(game.maxPlayers) || game.status !== 'settled' || game.recapEncrypted
+  names: ReadonlyMap<string, string>, clock: Date, present: boolean) {
+  if (!present || !isPairRecapShowEnabled(game.maxPlayers) || game.status !== 'settled' || game.recapEncrypted
     || !result || game.players.some(player => player.leftAt) || !game.settledAt
     || clock.getTime() - game.settledAt.getTime() < GAME_RECAP_UI_WAIT_MS) return null;
   return presentGameRecap({ stored: buildRecapFallback(result.scores.map(player => ({ name: names.get(player.memberId) ?? 'Player', score: player.score })), result.scores.every(player => player.misses === 0) && currentTerms(parseStoredTerms(game.terms)).stakes.some(stake => stake.kind === 'both_get') ? 'your prize' : undefined), permittedPhotoIds: new Set(), mediaUrl: () => '' });

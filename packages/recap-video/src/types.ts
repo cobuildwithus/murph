@@ -23,6 +23,9 @@ export interface RecapVideoPage {
   /** Where the generated picture sits among `blocks`. */
   imageIndex?: number;
   fallback?: { kind: "photo" | "text"; entryIds: string[] };
+  amount?: number;
+  memberIds?: [string, string];
+  text?: string;
   card?: { memberId: string; title: string; line: string };
   /** When this page's music starts in the score. Every page but the result has one. */
   cueMs?: number;

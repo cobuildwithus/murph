@@ -4,7 +4,7 @@ import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promi
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { RecapAsset } from '@murphai/contracts/recap-show'
+import type { RecapAsset, RecapTime } from '@murphai/contracts/recap-show'
 import type { RecapVideoChildRequest } from '@murphai/recap-video'
 import { handOverRecapVideo, recapVideoParts, recapVideoScratchRoot, renderRecapShowVideo } from '../src/assistant/recap-video-render.js'
 
@@ -99,6 +99,18 @@ describe('recap video render step', () => {
     await rendered.dispose()
     await expect(access(path.dirname(rendered.file))).rejects.toThrow()
     expect(await workDirectories()).toEqual(before)
+  })
+
+  it('gives the renderer the same authorized time page and score cue as the app', async () => {
+    const { childPath, seen } = await fakeChild("say({ ok: false, code: 'unsupported_text' })")
+    const time: RecapTime = { amount: 100800, memberIds: ['player-a', 'player-b'] }
+    await render(childPath, { material: { ...material(), time },
+      assets: assets.map(asset => asset.slot === 'song' ? { ...asset, durationMs: 35000, songStartMs: 14800,
+        wordsTimestamps: asset.wordsTimestamps!.map(word => ({ ...word, startMs: word.startMs + 5000, endMs: word.endMs + 5000 })) } : asset) })
+    const { input } = JSON.parse(await readFile(seen, 'utf8')) as RecapVideoChildRequest
+    expect(input.show.pages.map(page => page.kind)).toEqual(['cover', 'print', 'time', 'song', 'result'])
+    expect(input.show.pages[2]).toEqual({ id: 'time', kind: 'time', background: 'paper', blocks: [], ...time, text: 'more life together', cueMs: 10000 })
+    expect(input.show.pages[3]?.cueMs).toBe(15000)
   })
 
   it.each([
