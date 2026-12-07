@@ -40,7 +40,7 @@ function requirePage(page: RecapVideoPage): void {
   if (page.kind === "cover" && (kinds.filter(kind => kind === "headline").length !== 1 || kinds.some(kind => kind !== "headline" && kind !== "kicker"))) {
     refuse("The cover holds one title.");
   }
-  if (["superlative", "song", "result"].includes(page.kind) && kinds.length > 0) refuse(`A ${page.kind} page holds no blocks.`);
+  if (["superlative", "time", "song", "result"].includes(page.kind) && kinds.length > 0) refuse(`A ${page.kind} page holds no blocks.`);
 }
 
 /**
@@ -56,8 +56,8 @@ export function requireShape(input: RecapVideoInput): void {
   }
   if (title !== undefined && title.trim() === "") throw new RecapVideoRefusal("unsupported_stake", "The game's stake has no words.");
   pages.forEach(requirePage);
-  for (const kind of ["song", "result"]) {
-    if (pages.filter(page => page.kind === kind).length > 1) refuse("A show has one song and one result.");
+  for (const kind of ["time", "song", "result"]) {
+    if (pages.filter(page => page.kind === kind).length > 1) refuse(`A show has at most one ${kind} page.`);
   }
   for (const page of pages) {
     if (page.song) requireSong(page.song, input.score.songMs);

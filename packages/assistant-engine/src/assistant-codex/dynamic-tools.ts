@@ -8918,7 +8918,7 @@ async function executeSongToolRequest(input: ExecuteMurphDynamicToolRequestInput
     try {
       const args = input.request.args
       if (!('draftPath' in args) || !input.hostedToolContext?.readGameRecapDraft) return toolTextResult(false, 'Use the draft path and voice to generate recap music.', 'invalid_input')
-      const result = await executeGenerateRecapSongFile({ draft: await input.hostedToolContext.readGameRecapDraft(args.draftPath), voice: args.voice,
+      const result = await executeGenerateRecapSongFile({ hasTime: !!input.hostedToolContext.currentRecapTime?.(), draft: await input.hostedToolContext.readGameRecapDraft(args.draftPath), voice: args.voice,
         env: input.env, abortSignal: input.abortSignal, fileRuntime: await prepare({ kind: 'song', args }, input.fetchImpl) })
       return { ...toolTextResult(result.rpcSuccess, result.rpcText), ...toolFailureMetadata(result) }
     } catch (error) {

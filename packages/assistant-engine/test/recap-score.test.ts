@@ -34,6 +34,17 @@ test('the score uses the fixed cues, and voice only in the sung chunk', () => {
   expect(buildRecapScorePlan({ ...story, pages: [story.pages[0]!], superlatives: [] }, 'Voice')[0]?.text).toContain('[Pre-Chorus]')
 })
 
+test('time gets one instrumental chunk and binds the signature only when the page fits', () => {
+  const plan = buildRecapScorePlan(story, 'Voice', true)
+  expect(plan).toEqual(buildRecapScorePlan(story, 'Voice', true))
+  expect(plan.length).toBe(buildRecapScorePlan(story, 'Voice').length + 1)
+  expect(plan.at(-2)).toMatchObject({ durationMs: 5000, text: expect.stringContaining('[Pre-Chorus]') })
+  expect(recapScoreSignature(story, true)).not.toBe(recapScoreSignature(story))
+  const full = { ...story, pages: [...story.pages, textPage('Six'), textPage('Seven')] }
+  expect(buildRecapScorePlan(full, 'Voice', true)).toEqual(buildRecapScorePlan(full, 'Voice'))
+  expect(recapScoreSignature(full, true)).toBe(recapScoreSignature(full))
+})
+
 test('only the music kind sequence, style and lyrics bind the generated file', () => {
   const signature = recapScoreSignature(story)
   const changed = (edit: (draft: GameRecapStory) => void) => { const draft = structuredClone(story); edit(draft); return recapScoreSignature(draft) }

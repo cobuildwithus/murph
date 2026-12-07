@@ -1,3 +1,4 @@
+import { Path2D } from "@napi-rs/canvas";
 import {
   BOARD, COLOR, blockHeight, castShadow, displayLine, drawCover, drawLines, fitText, grow, onNight, requireDrawable, roundedRect, setShadow, textWidth, wrapText,
   type Ctx, type Image, type PictureLoader, type Rect, type Shadow, type TextStyle,
@@ -510,6 +511,48 @@ async function face(input: RecapVideoInput, memberId: string, load: PictureLoade
   };
 }
 
+export function formatRecapTime(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)}d${hours % 24 ? ` ${hours % 24}h` : ""}`;
+  if (hours) return `${hours}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
+  return `${minutes}m`;
+}
+
+async function buildTime(page: RecapVideoPage, input: RecapVideoInput, load: PictureLoader): Promise<BuiltPage> {
+  const { amount, memberIds, text } = page;
+  if (!amount || !Number.isSafeInteger(amount) || amount <= 0 || text !== "more life together"
+    || memberIds?.length !== 2 || memberIds[0] === memberIds[1]) {
+    throw new RecapVideoRefusal("unsupported_page", "A time page needs both players and a positive combined amount.");
+  }
+  const [first, second] = await Promise.all([face(input, memberIds[0], load), face(input, memberIds[1], load)]);
+  const ink = inkFor("paper"), width = BOARD.width - 48, middle = BOARD.width / 2;
+  const number = stat(formatRecapTime(amount), text, ink, width, 1);
+  const top = (BOARD.height - number.height - 132) / 2;
+  return { ground: COLOR.ground, light: true, pieces: [
+    { name: "faces", arriveAt: BEAT.setup, bounds: { x: middle - 68, y: top, width: 136, height: 72 }, paint: ctx => {
+      first(ctx, middle - 68, top, 72);
+      second(ctx, middle - 4, top, 72);
+    } },
+    { name: "half-sun", arriveAt: BEAT.picture, bounds: { x: middle - 21, y: top + 83, width: 42, height: 40 }, paint: ctx => {
+      // The app's progress-time glyph on paper, in its original 14 by 13 coordinates.
+      ctx.save();
+      ctx.translate(middle - 21, top + 83);
+      ctx.scale(3, 3);
+      ctx.fillStyle = ctx.strokeStyle = "#B8923F";
+      ctx.fill(new Path2D("M2.7 10a4.3 4.3 0 0 1 8.6 0z"));
+      ctx.lineCap = "round";
+      ctx.lineWidth = 1.4;
+      ctx.stroke(new Path2D("M1 12.1h12"));
+      ctx.lineWidth = 1.3;
+      ctx.stroke(new Path2D("M7 4.1V2.3M2.97 5.97L1.77 4.77M11.03 5.97l1.2-1.2"));
+      ctx.restore();
+    } },
+    { name: "stat", arriveAt: BEAT.second, bounds: grow({ x: 24, y: top + 132, width, height: number.height }, 4),
+      paint: ctx => number.paint(ctx, 24, top + 132, width) },
+  ] };
+}
+
 // MARK: Most likely to
 
 async function buildLikely(page: RecapVideoPage, input: RecapVideoInput, load: PictureLoader): Promise<BuiltPage> {
@@ -570,6 +613,7 @@ async function buildLikely(page: RecapVideoPage, input: RecapVideoInput, load: P
 
 export async function buildStoryPage(entry: RecapVideoEntry, input: RecapVideoInput, load: PictureLoader): Promise<BuiltPage> {
   if (entry.kind === "cover") return buildCover(entry.page, input, load);
+  if (entry.kind === "time") return buildTime(entry.page, input, load);
   if (entry.kind === "superlative") return buildLikely(entry.page, input, load);
   return buildStory(entry.page, input, load);
 }

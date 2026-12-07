@@ -1,8 +1,9 @@
+import { gameRecapEnvelopeSchema } from "@murphai/contracts/recap-show";
 import { RequestInputError } from "@murphai/hosted-execution/request-input";
 import { jsonError } from "@/src/lib/hosted-onboarding/http";
 import { cleanupGameFixtures } from "./support/game-fixture-cleanup";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -351,6 +352,39 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     expect((await readHome(debtor)).wallet.owed).toHaveLength(open.length);
     await ok(holder, { type: "redeem", ticketId: open[0].id });
     expect((await readHome(holder)).wallet.held).toHaveLength(open.length - 1);
+  });
+
+  it("checks Time once per presented pair and skips wallet-only recaps", async () => {
+    const { runWithPrismaOperationTimings } = await import("../src/lib/prisma-operation-timing");
+    const viewer = await member("Viewer", "UTC"), peer = await member("Peer", "UTC"), older = await member("Earlier", "UTC");
+    const db = getPrisma();
+    const envelope = gameRecapEnvelopeSchema.parse(JSON.parse(await readFile(new URL("../../../packages/contracts/fixtures/recap-show/envelope-video.json", import.meta.url), "utf8")));
+    const games: Array<{ gameId: string; encrypted: string | null }> = [];
+    for (const [index, other] of [older, peer, peer, peer].entries()) {
+      const { gameId } = await seedSettledGame({ challenger: viewer, opponent: other, settledAt: new Date(Date.now() - (4 - index) * 60000) });
+      const memberIds = index % 2 ? [viewer, other] : [other, viewer];
+      const encrypted = await sealGameText({ table: "game", field: "recap", rowId: gameId, memberId: viewer },
+        JSON.stringify({ ...envelope, time: { memberIds, amount: 9000 } }));
+      games.push({ gameId, encrypted });
+    }
+    const oldest = games[0]!;
+    await db.gameTicket.create({ data: { id: randomUUID(), gameId: oldest.gameId, stakeKey: "prize", owedBySeats: [1], owedToSeats: [0] } });
+    const audienceQueries = async () => {
+      const ops: import("../src/lib/prisma-operation-timing").PrismaOperationTiming[] = [];
+      const home = await runWithPrismaOperationTimings(ops, () => readHome(viewer));
+      expect(home.games.map(game => game.id).sort()).toEqual(games.slice(1).map(game => game.gameId).sort());
+      expect(home.wallet.held).toHaveLength(1);
+      // Each Friends audience snapshot queries the latest departure once.
+      return ops.filter(op => op.key === "GamePlayer.findFirst").length;
+    };
+    const baseline = await audienceQueries();
+    await db.game.update({ where: { id: oldest.gameId }, data: { recapEncrypted: oldest.encrypted } });
+    expect(await audienceQueries()).toBe(baseline);
+    for (const { gameId, encrypted } of games.slice(1)) {
+      await db.game.update({ where: { id: gameId }, data: { recapEncrypted: encrypted } });
+    }
+    expect(await audienceQueries()).toBe(baseline + 1);
+    expect(await audienceQueries()).toBe(baseline + 1);
   });
 
   it("batch reads distinct verified ticket debtors once for Home and skips the read with no eligible tickets", async () => {
