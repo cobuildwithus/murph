@@ -44,6 +44,7 @@ import {
   describeProviderWebhookError,
   describeProviderWebhookProblem,
   PROVIDER_WEBHOOK_ADAPTERS,
+  repairProviderWebhookSubscription,
   type ProviderWebhookAdapter,
   type ProviderWebhookEnv,
   type ProviderWebhookProvider,
@@ -229,6 +230,18 @@ describe("Linq adapter", () => {
     expect(mocks.linqUpdate.mock.calls.map(([id, body]) => [id, "target_url" in body])).toEqual([["sub_murph", true], ["sub_second", false]]);
   });
 
+  it("sync sends nothing for a complete subscription whose URL cannot move, so a repeat pass never writes", async () => {
+    mocks.linqList.mockResolvedValue({
+      subscriptions: [subscription({ target_url: TARGET }), subscription({ id: "sub_old", is_active: false })],
+    });
+    await expect(sync("Linq")).resolves.toBe(
+      `1 kept an unpinned URL because another Linq subscription already uses ${TARGET}?version=2026-02-03, and Linq allows a URL once per account; delete that one or pin this one by hand.`,
+    );
+    mocks.linqList.mockResolvedValue({ subscriptions: [subscription()] });
+    await expect(sync("Linq")).resolves.toBe("Every subscription already has the code-owned types and version; nothing sent.");
+    expect(mocks.linqUpdate).not.toHaveBeenCalled();
+  });
+
   it("sync leaves a pinned subscription's URL alone and skips a complete one", async () => {
     const lacking = ["chat.typing_indicator.started", ...HOSTED_LINQ_WEBHOOK_EVENT_TYPES.filter((type) => type !== "message.edited")];
     mocks.linqList.mockResolvedValue({
@@ -316,6 +329,13 @@ describe("Telegram adapter", () => {
     const sent = mocks.callHostedTelegramApi.mock.lastCall?.[0] as { body: { allowed_updates: string[] }; method: string };
     expect(sent.method).toBe("setWebhook");
     expect([...sent.body.allowed_updates].sort()).toEqual([...HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES].sort());
+  });
+
+  it("sync sends nothing when the webhook already has every listed type", async () => {
+    info({ allowed_updates: [...HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES] });
+    await expect(sync("Telegram")).resolves.toBe("The webhook already has every code-owned update type; nothing sent.");
+    expect(mocks.callHostedTelegramApi).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ method: "getWebhookInfo" }));
+    expect(probe).not.toHaveBeenCalled();
   });
 
   it("sync sends nothing when the live webhook rejects the secret, points elsewhere, or a credential is missing", async () => {
@@ -406,6 +426,69 @@ describe("checkProviderWebhookSubscription", () => {
       "Stripe: the webhook lacks 1 type Murph acts on: payment_intent.succeeded.",
       "Linq: the webhook URL pins payload version (none), not 2026-02-03, the version Murph parses.",
     ]);
+  });
+});
+
+describe("repairProviderWebhookSubscription", () => {
+  const MISSING = [{ kind: "missing_types", provider: "Stripe", types: ["payment_intent.succeeded"] }] as const;
+  const fake = (check: ProviderWebhookAdapter["check"], sync: ProviderWebhookAdapter["sync"]): ProviderWebhookAdapter =>
+    ({ check, provider: "Stripe", sync });
+
+  it("adds what is missing, reads again, and reports nothing left", async () => {
+    const checkSpy = vi.fn<ProviderWebhookAdapter["check"]>().mockResolvedValueOnce([...MISSING]).mockResolvedValueOnce([]);
+    const syncSpy = vi.fn(async () => "Added the missing code-owned event types to 1 endpoint(s).");
+    await expect(repairProviderWebhookSubscription(fake(checkSpy, syncSpy), { env: ENV })).resolves.toEqual({
+      problems: [],
+      repair: "Added the missing code-owned event types to 1 endpoint(s).",
+    });
+    expect(syncSpy).toHaveBeenCalledExactlyOnceWith({ env: ENV });
+    expect(mocks.logHostedOnboardingDiagnostic).toHaveBeenCalledExactlyOnceWith(
+      "hosted-operational-alert.provider-webhook-subscription",
+      { kind: "repaired", provider: "Stripe" },
+    );
+  });
+
+  it("leaves a missing endpoint and an unconfigured or healthy provider alone", async () => {
+    const syncSpy = vi.fn(async () => "unused");
+    const noEndpoint = [{ kind: "no_endpoint", provider: "Stripe", target: "/api/hosted-onboarding/stripe/webhook" }] as const;
+    await expect(repairProviderWebhookSubscription(fake(async () => [...noEndpoint], syncSpy), { env: ENV }))
+      .resolves.toEqual({ problems: noEndpoint, repair: null });
+    await expect(repairProviderWebhookSubscription(fake(async () => [], syncSpy), { env: ENV }))
+      .resolves.toEqual({ problems: [], repair: null });
+    await expect(repairProviderWebhookSubscription(fake(async () => null, syncSpy), { env: ENV })).resolves.toBeNull();
+    expect(syncSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the problem and names a failed write by its status, never its message", async () => {
+    const failing = fake(async () => [...MISSING], async () => {
+      throw Object.assign(new Error("This API key lacks webhook endpoint write access."), { name: "StripePermissionError", statusCode: 403 });
+    });
+    await expect(repairProviderWebhookSubscription(failing, { env: ENV })).resolves.toEqual({
+      problems: MISSING,
+      repair: "Adding them failed: StripePermissionError (HTTP 403).",
+    });
+    expect(mocks.logHostedOnboardingDiagnostic).toHaveBeenCalledExactlyOnceWith(
+      "hosted-operational-alert.provider-webhook-subscription",
+      { kind: "repair_incomplete", provider: "Stripe" },
+    );
+  });
+
+  it("brings the live Linq subscription from Dec 7 in sync in one pass", async () => {
+    const TARGET = "https://app.example.test/api/hosted-onboarding/linq/webhook";
+    const lacking = HOSTED_LINQ_WEBHOOK_EVENT_TYPES.filter((type) => !type.startsWith("poll.") && !type.startsWith("chat.group_icon"));
+    const live = { id: "sub_murph", is_active: true, subscribed_events: lacking, target_url: TARGET };
+    mocks.linqList
+      .mockResolvedValueOnce({ subscriptions: [live] })
+      .mockResolvedValueOnce({ subscriptions: [live] })
+      .mockResolvedValueOnce({ subscriptions: [{ ...live, subscribed_events: [...HOSTED_LINQ_WEBHOOK_EVENT_TYPES], target_url: `${TARGET}?version=2026-02-03` }] });
+    await expect(repairProviderWebhookSubscription(adapter("Linq"), { env: ENV })).resolves.toEqual({
+      problems: [],
+      repair: "Added the missing code-owned event types and payload version 2026-02-03 to 1 subscription(s).",
+    });
+    expect(mocks.linqUpdate).toHaveBeenCalledExactlyOnceWith("sub_murph", {
+      subscribed_events: withListed(lacking, HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
+      target_url: `${TARGET}?version=2026-02-03`,
+    });
   });
 });
 

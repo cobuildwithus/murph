@@ -30,9 +30,6 @@ const PROVIDER_READ_RETRY_DELAY_MS = 2_000;
 /** The listed types Telegram sends only when `allowed_updates` names them. */
 const TELEGRAM_OPT_IN_UPDATE_TYPES: readonly HostedTelegramWebhookUpdateType[] = ["message_reaction", "message_reaction_count"];
 
-/** Prints each provider's gaps; `--apply` adds the missing code-owned types. */
-export const PROVIDER_WEBHOOK_SYNC_COMMAND = "pnpm --dir apps/web provider-webhooks:sync";
-
 export type ProviderWebhookProvider = "Linq" | "Stripe" | "Telegram";
 
 /** One way a live subscription makes Murph miss webhooks it acts on. */
@@ -49,9 +46,10 @@ export type ProviderWebhookEnv = Readonly<Record<string, string | undefined>>;
  * One provider's live subscription against its code-owned list. `check`
  * returns null when `env` has no credential for the provider and throws when
  * the read fails. `sync` only adds missing listed types to Murph's existing
- * subscription and never creates an endpoint, and says what it did or why it
- * did nothing. It never removes a type the subscription names; a Telegram
- * webhook on Telegram's unnamed default set gets the listed types instead.
+ * subscription and never creates an endpoint, sends nothing when there is
+ * nothing to change, and says what it did or why it did nothing. It never
+ * removes a type the subscription names; a Telegram webhook on Telegram's
+ * unnamed default set gets the listed types instead.
  */
 export type ProviderWebhookAdapter = {
   check(input: { env: ProviderWebhookEnv; signal?: AbortSignal }): Promise<ProviderWebhookProblem[] | null>;
@@ -144,23 +142,23 @@ const linqAdapter: ProviderWebhookAdapter = {
     let unmoved = 0;
     for (const subscription of subscriptions.murph) {
       const pinned = readLinqVersion(subscription) === HOSTED_LINQ_WEBHOOK_VERSION;
-      if (pinned && listMissingProviderWebhookTypes(HOSTED_LINQ_WEBHOOK_EVENT_TYPES, subscription.subscribed_events).length === 0) {
-        continue;
-      }
       // Only an unpinned subscription moves, and only while no subscription holds the pinned URL.
       const move = !pinned && !pinnedUrlTaken;
+      unmoved += pinned || move ? 0 : 1;
+      if (!move && listMissingProviderWebhookTypes(HOSTED_LINQ_WEBHOOK_EVENT_TYPES, subscription.subscribed_events).length === 0) {
+        continue;
+      }
       await subscriptions.run((client) => client.webhookSubscriptions.update(subscription.id, {
         subscribed_events: withListedTypes(subscription.subscribed_events, HOSTED_LINQ_WEBHOOK_EVENT_TYPES),
         ...(move ? { target_url: targetUrl } : {}),
       }));
       pinnedUrlTaken ||= move;
-      unmoved += pinned || move ? 0 : 1;
       updated += 1;
     }
     return [
-      `Added the missing code-owned event types and payload version ${HOSTED_LINQ_WEBHOOK_VERSION} to ${updated} subscription(s).`,
+      ...(updated === 0 ? [] : [`Added the missing code-owned event types and payload version ${HOSTED_LINQ_WEBHOOK_VERSION} to ${updated} subscription(s).`]),
       ...(unmoved === 0 ? [] : [`${unmoved} kept an unpinned URL because another Linq subscription already uses ${targetUrl}, and Linq allows a URL once per account; delete that one or pin this one by hand.`]),
-    ].join(" ");
+    ].join(" ") || "Every subscription already has the code-owned types and version; nothing sent.";
   },
 };
 
@@ -221,6 +219,10 @@ const telegramAdapter: ProviderWebhookAdapter = {
     if (!isWebhookUrl(info.url, access.target)) {
       return `The webhook is not at ${access.target}; set it by hand. Nothing sent.`;
     }
+    const subscribed = readTelegramSubscribedTypes(info.allowed_updates);
+    if (listMissingProviderWebhookTypes(HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES, subscribed).length === 0) {
+      return "The webhook already has every code-owned update type; nothing sent.";
+    }
     // setWebhook also resends the secret; a wrong one would lock Telegram out.
     const status = await probeTelegramWebhookSecret({ secret, timeoutMs: PROVIDER_REQUEST_TIMEOUT_MS, url: info.url });
     if (status !== 400) {
@@ -230,7 +232,7 @@ const telegramAdapter: ProviderWebhookAdapter = {
       body: {
         // On Telegram's unnamed default set this names the listed types only, so
         // default types Murph does not handle (edits, channel posts) stop.
-        allowed_updates: withListedTypes(readTelegramSubscribedTypes(info.allowed_updates), HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES),
+        allowed_updates: withListedTypes(subscribed, HOSTED_TELEGRAM_WEBHOOK_UPDATE_TYPES),
         ...(info.max_connections ? { max_connections: info.max_connections } : {}),
         secret_token: secret,
         url: info.url,
@@ -270,6 +272,35 @@ export async function checkProviderWebhookSubscription(
       return [{ kind: "unavailable", provider: adapter.provider }];
     }
   }
+}
+
+/**
+ * One provider's problems after Murph fixes what it safely can, null when
+ * unconfigured. Missing listed types and Linq's payload version are added to
+ * the existing subscription, then read again; a missing endpoint or a failed
+ * read is left to a person. `repair` says what the attempt did, or null when
+ * none was made.
+ */
+export async function repairProviderWebhookSubscription(
+  adapter: ProviderWebhookAdapter,
+  input: { env: ProviderWebhookEnv; signal?: AbortSignal },
+): Promise<{ problems: ProviderWebhookProblem[]; repair: string | null } | null> {
+  const problems = await checkProviderWebhookSubscription(adapter, input);
+  if (!problems?.length || !problems.every((problem) => problem.kind === "missing_types" || problem.kind === "wrong_version")) {
+    return problems && { problems, repair: null };
+  }
+  let repair: string;
+  try {
+    repair = await adapter.sync({ env: input.env });
+  } catch (error) {
+    repair = `Adding them failed: ${describeProviderWebhookError(error)}.`;
+  }
+  const remaining = await checkProviderWebhookSubscription(adapter, input) ?? [];
+  logHostedOnboardingDiagnostic("hosted-operational-alert.provider-webhook-subscription", {
+    kind: remaining.length === 0 ? "repaired" : "repair_incomplete",
+    provider: adapter.provider,
+  });
+  return { problems: remaining, repair };
 }
 
 /** Why a provider call failed, without its message: an error code, or the error's name and HTTP status. */

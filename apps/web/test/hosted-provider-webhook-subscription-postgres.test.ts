@@ -29,11 +29,15 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
   let linqProblems: ProviderWebhookProblem[] = [];
   let stripeProblems: ProviderWebhookProblem[] = [];
   let telegramCheck: ProviderWebhookAdapter["check"] = async () => [];
-  const sync = async () => "unused";
+  let linqSync: ProviderWebhookAdapter["sync"] = async () => "unused";
+  // Stripe's key cannot write webhook endpoints, so its gap stays for a person.
+  const stripeSync = vi.fn<ProviderWebhookAdapter["sync"]>(async () => {
+    throw Object.assign(new Error("Synthetic missing write access."), { name: "StripePermissionError", statusCode: 403 });
+  });
   const adapters: ProviderWebhookAdapter[] = [
-    { provider: "Linq", check: async () => linqProblems, sync },
-    { provider: "Stripe", check: async () => stripeProblems, sync },
-    { provider: "Telegram", check: (input) => telegramCheck(input), sync },
+    { provider: "Linq", check: async () => linqProblems, sync: (input) => linqSync(input) },
+    { provider: "Stripe", check: async () => stripeProblems, sync: stripeSync },
+    { provider: "Telegram", check: (input) => telegramCheck(input), sync: async () => "unused" },
   ];
 
   beforeAll(async () => {
@@ -68,7 +72,7 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
     expect(stripeAlert?.text.split("\n")).toEqual([
       "Murph may be missing Stripe webhooks it acts on.",
       "Stripe: the webhook lacks 4 types Murph acts on: payment_intent.canceled, payment_intent.payment_failed, payment_intent.processing, payment_intent.succeeded.",
-      "Run `pnpm --dir apps/web provider-webhooks:sync` with production credentials to see the diff, then add --apply to add the missing types.",
+      "Murph tried to fix this itself: Adding them failed: StripePermissionError (HTTP 403).",
       `Checked ${NOW.toISOString()}.`,
     ]);
     expect(sent().find((message) => message.subject.includes("Telegram"))?.text)
@@ -98,5 +102,24 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
     const states = await prisma.hostedLinqAlert.findMany({ where: { id: { in: STATE_IDS } } });
     expect(states.map((state) => state.status)).toEqual(Array(3).fill("provider_webhooks_healthy"));
     expect(sendAlert).toHaveBeenCalledTimes(4);
+  });
+
+  it("adds a newly listed type itself and stays quiet, as after a deploy that lists one", async () => {
+    stripeProblems = [];
+    telegramCheck = async () => [];
+    linqProblems = [{ kind: "missing_types", provider: "Linq", types: ["poll.vote.added", "poll.vote.removed"] }];
+    linqSync = async () => {
+      linqProblems = [];
+      return "Added the missing code-owned event types and payload version 2026-02-03 to 1 subscription(s).";
+    };
+    const sendAlert = vi.fn<HostedOperationalAlertSend>(async () => ({ providerMessageId: "synthetic-message" }));
+
+    await expect(runHostedProviderWebhookSubscriptionAlertMonitor({ adapters, env: ALERT_ENV, now: NOW, prisma, sendAlert }))
+      .resolves.toMatchObject({ configured: true, providers: {
+        Linq: { health: { anomalous: false, problems: [] }, outcome: "healthy" },
+      } });
+    expect(sendAlert).not.toHaveBeenCalled();
+    const linq = await prisma.hostedLinqAlert.findUnique({ where: { id: STATE_IDS[0] } });
+    expect(linq?.status).toBe("provider_webhooks_healthy");
   });
 });

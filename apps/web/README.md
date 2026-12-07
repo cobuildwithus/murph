@@ -1631,20 +1631,21 @@ with a compatible build. No production activation or rollback is implied by a PR
   code handles a type the list omits. The five-minute alert cron compares the
   live endpoint, the Linq subscription and the Telegram webhook with their
   code-owned lists, with one operator incident per provider, so a second
-  provider's gap is never hidden behind an open first one. To fix a gap, run
-  `pnpm --dir apps/web provider-webhooks:sync` with production
-  `STRIPE_SECRET_KEY`, `LINQ_API_TOKEN`, `TELEGRAM_BOT_TOKEN`,
-  `TELEGRAM_WEBHOOK_SECRET` and `HOSTED_ONBOARDING_PUBLIC_BASE_URL` in the
-  environment. It only reads and prints each provider's diff; add `--apply` to
-  add the missing types to Murph's existing subscriptions (Stripe
-  `enabled_events`, the Linq subscription's events and version, Telegram
-  `allowed_updates`). It never removes a type a subscription names and never
-  creates an endpoint, because a new one has a new signing secret. A Telegram
-  webhook left on Telegram's default set gets exactly the listed types, so
-  default types Murph does not handle, such as edits, stop arriving. Telegram's `setWebhook` also
-  resends the secret, which Telegram cannot show, so apply first proves the
-  secret against the live webhook and leaves a webhook at another URL to a
-  person. The minute
+  provider's gap is never hidden behind an open first one. When a list names a
+  type the live subscription lacks, or the Linq URL does not pin the payload
+  version Murph parses, the cron adds it to Murph's existing subscription
+  itself (Stripe `enabled_events`, the Linq subscription's events and version,
+  Telegram `allowed_updates`) with the production credentials it already has,
+  reads again, and emails only what remains, with what it tried. A deploy that
+  lists a new type is therefore subscribed within one pass, with no manual
+  step. It never removes a type a subscription names, sends nothing when
+  nothing is missing, and never creates an endpoint or points one elsewhere,
+  because a new one has a new signing secret; a missing endpoint or a failed
+  read emails for a person. A Telegram webhook left on Telegram's default set
+  gets exactly the listed types, so default types Murph does not handle, such
+  as edits, stop arriving. Telegram's `setWebhook` also resends the secret,
+  which Telegram cannot show, so the cron first proves the secret against the
+  live webhook and leaves a webhook at another URL to a person. The minute
   Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
   from Stripe after a two-minute grace, emailing that the webhook was missed.
   In live mode the same cron also lists every handled type Stripe created
