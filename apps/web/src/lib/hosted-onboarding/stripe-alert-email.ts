@@ -274,6 +274,74 @@ export async function sendHostedStripeMissedWebhookAlert(input: {
   return "sent";
 }
 
+export function scheduleHostedStripeMissedWebhookBatchAlert(input: {
+  events: ReadonlyArray<{ id: string; type: string }>;
+  livemode: boolean;
+}): void {
+  scheduleHostedStripeAlert(async () => {
+    try {
+      await sendHostedStripeMissedWebhookBatchAlert(input);
+    } catch (error) {
+      logHostedStripeAlertDeliveryFailure({
+        alertKind: "missed-webhook",
+        error,
+        stripeType: null,
+      });
+    }
+  });
+}
+
+const HOSTED_STRIPE_MISSED_WEBHOOK_BATCH_LISTED_EVENTS = 20;
+
+/** One email for every event a single backfill pass pulled. */
+export async function sendHostedStripeMissedWebhookBatchAlert(input: {
+  env?: Readonly<Record<string, string | undefined>>;
+  events: ReadonlyArray<{ id: string; type: string }>;
+  livemode: boolean;
+  sendEmail?: HostedStripeAlertEmailSend;
+}): Promise<HostedStripeAlertEmailOutcome> {
+  const emailConfig = readHostedOperationalAlertEmailConfig(
+    input.env ?? process.env,
+  );
+  if (!emailConfig) {
+    return "not_configured";
+  }
+
+  const counts = new Map<string, number>();
+  for (const event of input.events) {
+    const type = readHostedStripeAlertToken(event.type) ?? "unknown";
+    counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  const eventIds = input.events.map((event) => readHostedStripeAlertEventId(event.id) ?? "unavailable");
+
+  await (input.sendEmail ?? sendHostedResendPlainTextEmail)({
+    config: emailConfig.resend,
+    idempotencyKey: buildHostedStripeAlertEmailIdempotencyKey({
+      category: "missed-webhook",
+      identity: `batch\n${[...eventIds].sort().join("\n")}`,
+    }),
+    subject: `Murph pulled ${input.events.length} Stripe event${input.events.length === 1 ? "" : "s"} its webhook missed`,
+    text: [
+      "These Stripe events never reached Murph's webhook, so Murph pulled them from Stripe and is processing them now.",
+      "",
+      `mode: ${input.livemode ? "live" : "test"}`,
+      "event types:",
+      ...[...counts].sort(([left], [right]) => left.localeCompare(right))
+        .map(([type, count]) => `- ${type}: ${count}`),
+      "Stripe event ids:",
+      ...eventIds.slice(0, HOSTED_STRIPE_MISSED_WEBHOOK_BATCH_LISTED_EVENTS).map((id) => `- ${id}`),
+      ...(eventIds.length > HOSTED_STRIPE_MISSED_WEBHOOK_BATCH_LISTED_EVENTS
+        ? [`- and ${eventIds.length - HOSTED_STRIPE_MISSED_WEBHOOK_BATCH_LISTED_EVENTS} more`]
+        : []),
+      "",
+      "Check the Stripe webhook endpoint's subscribed types, signing secret and recent deliveries. No member identity, contact detail, or raw provider payload is included.",
+    ].join("\n"),
+    to: emailConfig.recipients,
+  });
+
+  return "sent";
+}
+
 export function scheduleHostedStripeWebhookSubscriptionAlert(input: {
   checkedOn: string;
   endpointFound: boolean;

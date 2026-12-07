@@ -428,11 +428,12 @@ export async function planHostedOnboardingTelegramWebhook(input: {
 
   let directTelegramRouteChanged = false;
   if (summary.isDirect) {
+    let lockedRoute: Awaited<ReturnType<typeof revalidatePreparedDirectTelegramRouteTx>> | undefined;
     if (preparedDirectAuthority) {
       if (!preparedDirectAuthority.preparedControlRoot) {
         throw hostedDirectTelegramPreparationRequired("control_root");
       }
-      await revalidatePreparedDirectTelegramRouteTx({
+      lockedRoute = await revalidatePreparedDirectTelegramRouteTx({
         memberId: existingMember.id,
         preparation: preparedDirectAuthority,
         tx: input.prisma,
@@ -441,6 +442,7 @@ export async function planHostedOnboardingTelegramWebhook(input: {
     try {
       const routeWrite = await runWithHostedDomainRootProviderCallsDisabled(() =>
         upsertHostedMemberTelegramRoutingBindingTx({
+          lockedRoute,
           memberId: existingMember.id,
           prisma: input.prisma,
           telegramThreadId: telegramMessage.threadId,
@@ -752,9 +754,11 @@ async function revalidatePreparedDirectTelegramRouteTx(input: {
   memberId: string;
   preparation: HostedDirectTelegramMemberRoutingPreparation;
   tx: Prisma.TransactionClient;
-}): Promise<void> {
+}) {
   const routing = await input.tx.hostedMemberRouting.findUnique({
     select: {
+      memberId: true,
+      telegramUserLookupKey: true,
       telegramUserIdEncrypted: true,
     },
     where: {
@@ -773,9 +777,7 @@ async function revalidatePreparedDirectTelegramRouteTx(input: {
   } catch {
     throw hostedDirectTelegramPreparationRequired("sender_route");
   }
-  // Direct routing upserts reseal the same authenticated sender with a fresh
-  // nonce. The locked sender lookup above owns semantic identity; this check
-  // only binds the current seal to a root that preflight actually prepared.
+  // Bind the locked route to a root that preflight actually prepared.
   if (
     (
       !rootReference
@@ -791,6 +793,7 @@ async function revalidatePreparedDirectTelegramRouteTx(input: {
   ) {
     throw hostedDirectTelegramPreparationRequired("sender_route");
   }
+  return { row: routing, currentRoot: !!rootReference && rootReference.rootKeyId === input.preparation.preparedControlRoot?.rootKeyId };
 }
 
 async function revalidatePreparedDirectTelegramControlRootTx(input: {

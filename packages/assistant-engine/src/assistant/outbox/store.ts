@@ -25,7 +25,6 @@ import {
   hasAssistantOutboxDeliveryEvidence,
   isAssistantGeneratedImageResponseMedia,
 } from '../response-media.js'
-import { ensureAssistantState } from '../store/persistence.js'
 import { resolveAssistantStatePaths } from '../store.js'
 import {
   compareAssistantTimestampsAscending,
@@ -49,7 +48,7 @@ const ASSISTANT_TERMINAL_OUTBOX_RETENTION_LIMIT = 100
 const ASSISTANT_TERMINAL_OUTBOX_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
 const ASSISTANT_OUTBOX_READ_CONCURRENCY = 4
 const ASSISTANT_OUTBOX_DEDUPE_DATABASE_NAME = 'outbox-dedupe.sqlite'
-const ASSISTANT_OUTBOX_DEDUPE_DATABASE_VERSION = 1
+const ASSISTANT_OUTBOX_DEDUPE_DATABASE_VERSION = 2
 const ASSISTANT_OUTBOX_LEGACY_DEDUPE_FALLBACK_LIMIT = 100
 const ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT = 100
 const ASSISTANT_OUTBOX_FOREGROUND_PROVIDER_MESSAGE_LIMIT = 50
@@ -95,15 +94,19 @@ export interface AssistantOutboxPrivateCompletionRouteQuery {
   vault: string
 }
 
+export async function ensureAssistantOutboxDirectories(paths: AssistantStatePaths): Promise<void> {
+  await Promise.all([
+    ensureAssistantStateDirectory(paths.outboxDirectory),
+    ensureAssistantStateDirectory(paths.stateDirectory),
+  ])
+}
+
 export async function readAssistantOutboxIntent(
   vault: string,
   intentId: string,
 ): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(vault)
-  await Promise.all([
-    ensureAssistantStateDirectory(paths.outboxDirectory),
-    ensureAssistantStateDirectory(paths.stateDirectory),
-  ])
+  await ensureAssistantOutboxDirectories(paths)
 
   return readAssistantOutboxIntentAtPath(
     resolveAssistantOutboxIntentPath(paths.outboxDirectory, intentId),
@@ -116,7 +119,7 @@ export async function saveAssistantOutboxIntent(
   intent: AssistantOutboxIntent,
 ): Promise<AssistantOutboxIntent> {
   return withAssistantRuntimeWriteLock(vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const parsed = assistantOutboxIntentSchema.parse(
       sanitizeAssistantOutboxIntentForPersistence(intent),
     )
@@ -165,10 +168,7 @@ export async function listAssistantOutboxIntentsLocal(
   onScan?: (metrics: AssistantOutboxInventoryScanMetrics) => void,
 ): Promise<AssistantOutboxIntent[]> {
   const paths = resolveAssistantStatePaths(vault)
-  await Promise.all([
-    ensureAssistantStateDirectory(paths.outboxDirectory),
-    ensureAssistantStateDirectory(paths.stateDirectory),
-  ])
+  await ensureAssistantOutboxDirectories(paths)
   const entries = await readdir(paths.outboxDirectory, {
     withFileTypes: true,
   })
@@ -209,10 +209,7 @@ export async function listAssistantOutboxIntentsLocal(
 
   onScan?.({ bytesRead, filesRead })
 
-  return intents.sort((left, right) =>
-    compareAssistantTimestampsAscending(left.createdAt, right.createdAt) ||
-    compareAssistantOutboxDeliverySequenceOrder(left, right),
-  )
+  return sortAssistantOutboxIntents(intents)
 }
 
 export async function pruneAssistantTerminalOutboxIntents(input: {
@@ -220,7 +217,7 @@ export async function pruneAssistantTerminalOutboxIntents(input: {
   paths: AssistantStatePaths
   vault: string
 }): Promise<number> {
-  await ensureAssistantState(input.paths)
+  await ensureAssistantOutboxDirectories(input.paths)
   const entries = await readdir(input.paths.outboxDirectory, {
     withFileTypes: true,
   })
@@ -314,10 +311,7 @@ export async function findAssistantOutboxIntentByDedupeIdentity(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await Promise.all([
-    ensureAssistantStateDirectory(paths.outboxDirectory),
-    ensureAssistantStateDirectory(paths.stateDirectory),
-  ])
+  await ensureAssistantOutboxDirectories(paths)
   const dedupeToken = normalizeNullableString(input.dedupeToken)
   const deliveryIdempotencyKey = normalizeNullableString(
     input.deliveryIdempotencyKey,
@@ -374,14 +368,41 @@ export async function findAssistantOutboxIntentByDedupeIdentity(input: {
   })
 }
 
+export async function listAssistantOutboxIntentsForTurns(
+  vault: string,
+  preferredIntentIds: readonly string[],
+): Promise<AssistantOutboxIntent[]> {
+  if (preferredIntentIds.length === 0) return []
+  const paths = resolveAssistantStatePaths(vault)
+  await ensureAssistantOutboxDirectories(paths)
+  const preferred = await readAssistantOutboxProjectedIntents({
+    paths, vault, intentIds: [...new Set(preferredIntentIds)],
+  })
+  const turnIds = new Set(preferred.map((intent) => intent.turnId))
+  if (turnIds.size === 0) return []
+  const intentIds = await withAssistantOutboxDedupeDatabase(paths, (database) =>
+    readAssistantOutboxForegroundTagIntentIds({
+      database,
+      tagDigests: [...turnIds].map((turnId) => resolveAssistantOutboxForegroundTagDigest('turn', { turnId })),
+      newestFirst: false,
+      limit: -1, // All siblings participate in ordering, even terminal or parked ones.
+    }),
+  )
+  const seen = new Set(preferred.map((intent) => intent.intentId))
+  const siblings = await readAssistantOutboxProjectedIntents({
+    paths, vault, intentIds: intentIds.filter((id) => !seen.has(id)),
+  })
+  return sortAssistantOutboxIntents([
+    ...preferred,
+    ...siblings.filter((intent) => turnIds.has(intent.turnId)),
+  ])
+}
+
 export async function listAssistantOutboxIntentsForAutoReplyRoute(
   input: AssistantOutboxAutoReplyRouteQuery,
 ): Promise<AssistantOutboxIntent[]> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await Promise.all([
-    ensureAssistantStateDirectory(paths.outboxDirectory),
-    ensureAssistantStateDirectory(paths.stateDirectory),
-  ])
+  await ensureAssistantOutboxDirectories(paths)
   const routeTags = resolveAssistantOutboxAutoReplyQueryTags(input)
   const providerTags = [...new Set(
     (input.providerMessageIds ?? [])
@@ -393,29 +414,19 @@ export async function listAssistantOutboxIntentsForAutoReplyRoute(
         'auto-provider-message',
         { providerMessageId },
       ))
-  const providerIntentIds: string[] = []
-  for (const providerTag of providerTags) {
-    providerIntentIds.push(
-      ...await readAssistantOutboxForegroundProviderIntentIds({
-        // One route-local match resolves an exact native-reply anchor; two
-        // prove ambiguity for that provider message id.
-        limit: 2,
-        paths,
-        providerTag,
-        routeTags,
+  const intentIds = await withAssistantOutboxDedupeDatabase(paths, (database) => {
+    const providerIntentIds = providerTags.flatMap((providerTag) =>
+      readAssistantOutboxForegroundProviderIntentIds({
+        database, limit: 2, providerTag, routeTags,
       }),
     )
-  }
-  const routeIntentIds = await readAssistantOutboxForegroundTagIntentIds({
-    limit: ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT,
-    newestFirst: true,
-    paths,
-    tagDigests: routeTags,
+    const routeIntentIds = readAssistantOutboxForegroundTagIntentIds({
+      database, limit: ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT,
+      newestFirst: true, tagDigests: routeTags,
+    })
+    return [...new Set([...providerIntentIds, ...routeIntentIds])]
+      .slice(0, ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT)
   })
-  const intentIds = [...new Set([
-    ...providerIntentIds,
-    ...routeIntentIds,
-  ])].slice(0, ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT)
   return await readAssistantOutboxProjectedIntents({
     intentIds,
     paths,
@@ -427,10 +438,7 @@ export async function listAssistantOutboxIntentsForPrivateCompletionRoute(
   input: AssistantOutboxPrivateCompletionRouteQuery,
 ): Promise<AssistantOutboxIntent[]> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await Promise.all([
-    ensureAssistantStateDirectory(paths.outboxDirectory),
-    ensureAssistantStateDirectory(paths.stateDirectory),
-  ])
+  await ensureAssistantOutboxDirectories(paths)
   const tagDigest = resolveAssistantOutboxForegroundTagDigest(
     'private-completion-route',
     {
@@ -442,12 +450,14 @@ export async function listAssistantOutboxIntentsForPrivateCompletionRoute(
       threadId: input.threadId,
     },
   )
-  const intentIds = await readAssistantOutboxForegroundTagIntentIds({
-    limit: ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT + 1,
-    newestFirst: false,
-    paths,
-    tagDigests: [tagDigest],
-  })
+  const intentIds = await withAssistantOutboxDedupeDatabase(paths, (database) =>
+    readAssistantOutboxForegroundTagIntentIds({
+      limit: ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT + 1,
+      newestFirst: false,
+      database,
+      tagDigests: [tagDigest],
+    }),
+  )
   if (intentIds.length > ASSISTANT_OUTBOX_FOREGROUND_ROUTE_LIMIT) {
     throw new VaultCliError(
       'ASSISTANT_PRIVATE_COMPLETION_ROUTE_BOUND_EXCEEDED',
@@ -638,81 +648,77 @@ async function readAssistantOutboxDedupeRoutes(
   }
 }
 
-async function readAssistantOutboxForegroundTagIntentIds(input: {
+function readAssistantOutboxForegroundTagIntentIds(input: {
   limit: number
   newestFirst: boolean
-  paths: AssistantStatePaths
+  database: AssistantOutboxDedupeDatabase
   tagDigests: readonly string[]
-}): Promise<string[]> {
+}): string[] {
   const tagDigests = [...new Set(input.tagDigests)]
   if (tagDigests.length === 0) {
     return []
   }
-  return await withAssistantOutboxDedupeDatabase(input.paths, (database) => {
-    const placeholders = tagDigests.map(() => '?').join(', ')
-    const rows = database.prepare(`
-      SELECT intent_id AS intentId
-      FROM assistant_outbox_foreground_tags
-      WHERE tag_digest IN (${placeholders})
-      GROUP BY intent_id
-      ORDER BY
-        ${input.newestFirst ? 'max' : 'min'}(created_at_ms)
-          ${input.newestFirst ? 'DESC' : 'ASC'},
-        intent_id ${input.newestFirst ? 'DESC' : 'ASC'}
-      LIMIT ?
-    `).all(...tagDigests, input.limit) as Array<{ intentId?: unknown }>
-    return rows.map((row) => {
-      try {
-        return assistantOutboxIntentIdSchema.parse(row.intentId)
-      } catch (error) {
-        throw new AssistantOutboxDedupeDatabaseValidationError(
-          'Assistant outbox dedupe database contains an invalid foreground route intent id.',
-          { cause: error },
-        )
-      }
-    })
+  const placeholders = tagDigests.map(() => '?').join(', ')
+  const rows = input.database.prepare(`
+    SELECT intent_id AS intentId
+    FROM assistant_outbox_foreground_tags
+    WHERE tag_digest IN (${placeholders})
+    GROUP BY intent_id
+    ORDER BY
+      ${input.newestFirst ? 'max' : 'min'}(created_at_ms)
+        ${input.newestFirst ? 'DESC' : 'ASC'},
+      intent_id ${input.newestFirst ? 'DESC' : 'ASC'}
+    LIMIT ?
+  `).all(...tagDigests, input.limit) as Array<{ intentId?: unknown }>
+  return rows.map((row) => {
+    try {
+      return assistantOutboxIntentIdSchema.parse(row.intentId)
+    } catch (error) {
+      throw new AssistantOutboxDedupeDatabaseValidationError(
+        'Assistant outbox dedupe database contains an invalid foreground route intent id.',
+        { cause: error },
+      )
+    }
   })
 }
 
-async function readAssistantOutboxForegroundProviderIntentIds(input: {
+function readAssistantOutboxForegroundProviderIntentIds(input: {
   limit: number
-  paths: AssistantStatePaths
+  database: AssistantOutboxDedupeDatabase
   providerTag: string
   routeTags: readonly string[]
-}): Promise<string[]> {
+}): string[] {
   const routeTags = [...new Set(input.routeTags)]
   if (routeTags.length === 0) {
     return []
   }
-  return await withAssistantOutboxDedupeDatabase(input.paths, (database) => {
-    const routePlaceholders = routeTags.map(() => '?').join(', ')
-    const rows = database.prepare(`
-      SELECT provider.intent_id AS intentId
-      FROM assistant_outbox_foreground_tags AS provider
-      WHERE provider.tag_digest = ?
-        AND EXISTS (
-          SELECT 1
-          FROM assistant_outbox_foreground_tags AS route
-          WHERE route.intent_id = provider.intent_id
-            AND route.tag_digest IN (${routePlaceholders})
-        )
-      ORDER BY provider.created_at_ms DESC, provider.intent_id DESC
-      LIMIT ?
-    `).all(
-      input.providerTag,
-      ...routeTags,
-      input.limit,
-    ) as Array<{ intentId?: unknown }>
-    return rows.map((row) => {
-      try {
-        return assistantOutboxIntentIdSchema.parse(row.intentId)
-      } catch (error) {
-        throw new AssistantOutboxDedupeDatabaseValidationError(
-          'Assistant outbox dedupe database contains an invalid provider route intent id.',
-          { cause: error },
-        )
-      }
-    })
+  const routePlaceholders = routeTags.map(() => '?').join(', ')
+  const rows = input.database.prepare(`
+    SELECT provider.intent_id AS intentId
+    FROM assistant_outbox_foreground_tags AS provider
+    WHERE provider.tag_digest = ?
+      AND EXISTS (
+        SELECT 1
+        FROM assistant_outbox_foreground_tags AS route
+        WHERE route.intent_id = provider.intent_id
+          AND route.tag_digest IN (${routePlaceholders})
+      )
+    ORDER BY provider.created_at_ms DESC, provider.intent_id DESC
+    LIMIT ?
+  `).all(
+    input.providerTag,
+    ...routeTags,
+    input.limit,
+  ) as Array<{ intentId?: unknown }>
+  return rows.map((row) => {
+    try {
+      return assistantOutboxIntentIdSchema.parse(row.intentId)
+    } catch (error) {
+      throw new AssistantOutboxDedupeDatabaseValidationError(
+        'Assistant outbox dedupe database contains an invalid provider route intent id.',
+        { cause: error },
+      )
+    }
   })
 }
 
@@ -745,6 +751,12 @@ async function readAssistantOutboxProjectedIntents(input: {
       await removeAssistantOutboxDedupeProjectionIntent(input.paths, batch[batchIndex]!)
     }
   }
+  return sortAssistantOutboxIntents(intents)
+}
+
+function sortAssistantOutboxIntents(
+  intents: AssistantOutboxIntent[],
+): AssistantOutboxIntent[] {
   return intents.sort((left, right) =>
     compareAssistantTimestampsAscending(left.createdAt, right.createdAt) ||
     compareAssistantOutboxDeliverySequenceOrder(left, right),
@@ -1023,7 +1035,7 @@ function resolveAssistantOutboxDedupeRoutes(
 function resolveAssistantOutboxForegroundTagDigests(
   intent: AssistantOutboxIntent,
 ): string[] {
-  const tags = new Set<string>()
+  const tags = new Set([resolveAssistantOutboxForegroundTagDigest('turn', { turnId: intent.turnId })])
   const bindingDelivery = intent.bindingDelivery
   if (
     isActiveAssistantOutboxIntent(intent) &&
@@ -1512,10 +1524,7 @@ async function collectAssistantOutboxIntentsForDedupeRebuild(
       })
     }
   }
-  return intents.sort((left, right) =>
-    compareAssistantTimestampsAscending(left.createdAt, right.createdAt) ||
-    compareAssistantOutboxDeliverySequenceOrder(left, right),
-  )
+  return sortAssistantOutboxIntents(intents)
 }
 
 function initializeAssistantOutboxDedupeDatabase(

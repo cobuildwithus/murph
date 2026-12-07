@@ -1,6 +1,7 @@
 import { ATHENA_PREVIEW_ENTRY } from "@/src/lib/clinical-records/athena-integration";
 import { buildAthenaRetrievalPlan } from "@/src/lib/clinical-records/athena-policy";
 import * as clinicalErrors from "@/src/lib/clinical-records/errors";
+import { getHostedDomainRootUnwrapCache } from "../src/lib/hosted-crypto/domain-root-unwrap-cache";
 import * as clinicalDocuments from "@/src/lib/clinical-records/documents";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -104,6 +105,37 @@ describe("Clinical Records retrieval control plane", () => {
     expect(result.status).toBe(approved ? "page" : "unavailable");
     expect(fetchImpl).toHaveBeenCalledTimes(approved ? 1 : 0);
     if (!approved) expect(result).toEqual({ status: "unavailable", errorCode: "hospital-approval-required", retryable: false });
+  });
+
+  it("shares one request-scoped root across all ticket seals on a page", async () => {
+    const harness = createHarness(["DocumentReference"]);
+    const plan = buildEpicBetaRetrievalPlan({ hospitalApprovedImports: true,
+      frozenAt: new Date("2026-09-15T12:00:00Z"), pageCount: "100", resourceTypes: ["DocumentReference"] });
+    harness.state.run.retrievalPlanJson = plan;
+    harness.state.run.grantedScopesJson = ["patient/DocumentReference.s", "patient/Binary.r"];
+    const slice = plan.slices.find((entry) => entry.queryScopeId === "document-references-imaging")!;
+    vi.stubEnv("EPIC_SMART_HOSPITAL_APPROVED_PROVIDER_IDS", "epic-test");
+    const caches = new Set<ReturnType<typeof getHostedDomainRootUnwrapCache>>();
+    mocks.sealClinicalDocumentTicket.mockImplementation(async () => {
+      caches.add(getHostedDomainRootUnwrapCache());
+      return "opaque-test-ticket";
+    });
+    const content = Array.from({ length: 12 }, (_, index) => ({
+      attachment: { url: `Binary/scan-${index}`, contentType: "text/plain", size: 8 },
+    }));
+    const fetchImpl = vi.fn(async () => fhirResponse({ resourceType: "Bundle", entry: [{ resource: {
+      resourceType: "DocumentReference", id: "batch-scan", status: "current",
+      meta: { lastUpdated: "2026-09-15T12:00:00Z" }, subject: { reference: "Patient/patient-1" }, content,
+    } }] }));
+    const page = await fetchClinicalRetrievalPage({ memberId: MEMBER_ID, fetchImpl, request: {
+      cursor: null, generation: 1, requestId: "restricted-document", resourceType: "DocumentReference", runId: RUN_ID,
+      retrievalProtocol: "query-slices-v2", queryScopeId: slice.queryScopeId, queryFingerprint: slice.queryFingerprint, sliceId: slice.sliceId,
+    } });
+    expect(page.status === "page" && page.documents?.length).toBe(12);
+    expect(mocks.sealClinicalDocumentTicket).toHaveBeenCalledTimes(12);
+    expect(caches.size).toBe(1);
+    expect(caches.has(undefined)).toBe(false);
+    expect(getHostedDomainRootUnwrapCache()).toBeUndefined();
   });
 
   it("revokes an issued restricted document ticket when the provider flag is removed", async () => {

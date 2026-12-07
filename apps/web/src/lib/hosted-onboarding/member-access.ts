@@ -885,7 +885,7 @@ export async function hasAnyActiveHostedThreadContainerParticipant(input: {
 export async function assertActiveHostedMemberAccessAllowed(input: {
   memberId: string;
   prisma?: HostedOnboardingReadClient;
-}): Promise<void> {
+}) {
   const prisma = input.prisma ?? getPrisma();
   const member = await prisma.hostedMember.findUnique({
     select: hostedMemberAccessSelect,
@@ -900,7 +900,7 @@ export async function assertActiveHostedMemberAccessAllowed(input: {
       ? await hasHostedMemberActivationProof({ memberId: input.memberId, prisma })
       : false;
     if (hasActiveHostedMemberAccess({ ...member, activationProof })) {
-      return;
+      return member;
     }
   }
 

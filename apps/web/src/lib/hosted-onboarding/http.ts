@@ -1,3 +1,4 @@
+import { withPublicApiCryptoScope } from "../hosted-web/request-crypto-scope";
 import { RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import { Prisma } from "@prisma/client";
 
@@ -451,4 +452,6 @@ const hostedOnboardingJsonRouteHelpers = createJsonRouteHelpers({
 
 export const jsonOk = hostedOnboardingJsonRouteHelpers.jsonOk;
 export const jsonError = hostedOnboardingJsonRouteHelpers.jsonError;
-export const withJsonError = hostedOnboardingJsonRouteHelpers.withJsonError;
+export function withJsonError<TArgs extends unknown[]>(handler: (...args: TArgs) => Promise<Response>) {
+  return hostedOnboardingJsonRouteHelpers.withJsonError(withPublicApiCryptoScope(handler));
+}

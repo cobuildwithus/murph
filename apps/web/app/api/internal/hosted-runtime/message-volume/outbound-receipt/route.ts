@@ -1,5 +1,5 @@
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
   hostedOnboardingError,
@@ -13,19 +13,19 @@ import {
   recordHostedOutboundMessageVolumeReceipt,
   type HostedOutboundMessageVolumeChannel,
 } from "@/src/lib/hosted-ops/outbound-message-volume";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 
 const HOSTED_OUTBOUND_MESSAGE_VOLUME_RECEIPT_BODY_LIMIT_BYTES = 1024;
 const ASSISTANT_OUTBOX_DEDUPE_KEY_PATTERN = /^[0-9a-f]{40}$/u;
 
 export const POST = withJsonError(async (request: Request) => {
-  const authenticatedUserId = await requireHostedCloudflareCallbackRequest(
+  const { payload, userId: authenticatedUserId } = await requireHostedCloudflareCallbackJsonRequest(
     request,
     {
       maxBodyBytes: HOSTED_OUTBOUND_MESSAGE_VOLUME_RECEIPT_BODY_LIMIT_BYTES,
     },
   );
-  const body = await readOptionalJsonObject(request);
+  const body = requireJsonObject(payload);
   const channel = parseHostedOutboundMessageVolumeChannel(body.channel);
   const dedupeKey = parseAssistantOutboxDedupeKey(body.dedupeKey);
   const receipt = await recordHostedOutboundMessageVolumeReceipt({

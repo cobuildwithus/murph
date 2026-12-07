@@ -409,11 +409,11 @@ export class HostedDeviceSyncPublicIngressService {
     userId: string;
   }): Promise<void> {
     const resource = buildHostedCompanionHrvRmssdDirtyResource(input.observation);
-    const connections = await this.context.store.listConnectionsForUser(input.userId);
+    const connections = await this.context.store.listMemberConnectionStatuses({
+      userId: input.userId, provider: "junction", status: "all",
+    });
     const receipt = await this.context.store.inspectCompanionHrvNightReceipt({
-      connectionIds: connections
-        .filter((connection) => connection.provider === "junction")
-        .map((connection) => connection.id),
+      connectionIds: connections.map(connection => connection.id),
       nightDate: input.observation.nightDate,
       now: input.acceptedAt,
       resource,
@@ -438,7 +438,7 @@ export class HostedDeviceSyncPublicIngressService {
     // explicit sign-in-token flow owns that lifecycle transition; queued
     // observations after disconnect fail closed here.
     const account = await resolveCompanionHrvRmssdConnection({
-      connections,
+      connections: connections.map(connection => ({ ...connection, provider: "junction" })),
       memberId: input.userId,
       store: this.context.store,
     });

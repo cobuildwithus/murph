@@ -634,7 +634,7 @@ async function maybeHandleHostedDataApiRequest(input: {
     providerKind: "murph_data_api",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createHostedDataApiUpstreamUrl(input.url, upstreamBaseUrl),
       headers,
@@ -1220,7 +1220,7 @@ async function maybeHandleOpenAiRequest(input: {
   });
   if (imageDenied) return imageDenied;
 
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1369,7 +1369,7 @@ async function maybeHandleElevenLabsRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("xi-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1549,7 +1549,7 @@ async function maybeHandleGeminiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("x-goog-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     input.url,
     headers,
@@ -1727,7 +1727,7 @@ async function maybeHandleXaiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("authorization", `Bearer ${token}`);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1946,7 +1946,7 @@ async function maybeHandleMapboxRequest(input: {
     providerKind: "mapbox",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2013,7 +2013,7 @@ async function maybeHandleLinqRequest(input: {
     providerOperation,
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createProviderUpstreamUrl(input.url, pathMatch),
       headers,
@@ -2112,7 +2112,7 @@ async function handleTelegramTokenRewrite(
     providerKind: "telegram",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2626,18 +2626,19 @@ function createHostedRunnerOpenInternetPassthroughRequest(source: Request): Requ
   });
 }
 
-async function createHostedRunnerUpstreamRequest(
+function createHostedRunnerUpstreamRequest(
   source: Request,
   url: URL,
   headers: Headers,
   options: {
     body?: BodyInit | null;
   } = {},
-): Promise<Request> {
+): Request {
   return new Request(url, {
+    ...{ duplex: "half" as const },
     body: source.method === "GET" || source.method === "HEAD"
       ? null
-      : options.body ?? await source.arrayBuffer(),
+      : options.body ?? source.body,
     headers,
     method: source.method,
     signal: source.signal,

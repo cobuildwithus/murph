@@ -320,7 +320,9 @@ test('failed transcript collection is unavailable rather than a proven empty win
     lastTurnAt: '2026-06-29T21:00:00.000Z',
     sessionId,
   }))
-  await mkdir(resolveAssistantTranscriptPath(resolveAssistantStatePaths(vaultRoot), sessionId))
+  await mkdir(resolveAssistantTranscriptPath(resolveAssistantStatePaths(vaultRoot), sessionId), {
+    recursive: true,
+  })
   const result = await readAssistantMaintenanceConversationEvidence({
     now: new Date('2026-06-30T03:00:00.000Z'),
     vault: vaultRoot,

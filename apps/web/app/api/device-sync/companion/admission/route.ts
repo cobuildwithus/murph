@@ -1,7 +1,9 @@
 import {
   COMPANION_ADMISSION_BODY_LIMIT_BYTES,
   parseCompanionAdmissionV1RequestBody,
+  companionAdmissionVersion,
   type CompanionAdmissionV1Response,
+  type CompanionAdmissionV2Response,
 } from "@/src/lib/device-sync/companion";
 import { jsonOk, withJsonError } from "@/src/lib/device-sync/settings-http";
 import { readOptionalJsonObject } from "@/src/lib/http";
@@ -22,6 +24,7 @@ import { getPrisma } from "@/src/lib/prisma";
 // invoking device-sync public ingress, so signing in cannot create, resume, or
 // reactivate a Junction connection.
 export const POST = withJsonError(async (request: Request) => {
+  const version = companionAdmissionVersion(request.headers);
   const admission = parseCompanionAdmissionV1RequestBody(
     await readOptionalJsonObject(request, {
       limitBytes: COMPANION_ADMISSION_BODY_LIMIT_BYTES,
@@ -31,11 +34,17 @@ export const POST = withJsonError(async (request: Request) => {
     ?? readHostedSignupTimeZoneFromHeaders(request.headers);
 
   try {
-    await requireHostedCompanionMemberIdFromRequest({
-      prisma: getPrisma(),
+    const prisma = getPrisma();
+    const memberId = await requireHostedCompanionMemberIdFromRequest({
+      prisma,
       request,
       ...(timeZone ? { timeZone } : {}),
     });
+    if (version === 2) {
+      const { readCompanionMessagingProjection } = await import("@/src/lib/hosted-onboarding/companion-messaging-projection");
+      const { messagingSetupRequired, contactAction } = await readCompanionMessagingProjection({ memberId, prisma });
+      return jsonOk({ ok: true, messagingSetupRequired, contactAction } satisfies CompanionAdmissionV2Response);
+    }
   } catch (error) {
     throw normalizeCompanionAdmissionError(error);
   }

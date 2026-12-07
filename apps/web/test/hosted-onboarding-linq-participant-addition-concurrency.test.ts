@@ -991,13 +991,30 @@ function pauseHostedMemberRoutingDemotionAfterWrite(input: {
   release: Deferred<void>;
   tx: Prisma.TransactionClient;
 }): Prisma.TransactionClient {
+  let paused = false;
+  const pauseOnce = async () => {
+    if (paused) return;
+    paused = true;
+    input.demoted.resolve();
+    await input.release.promise;
+  };
   const hostedMemberRouting = new Proxy(input.tx.hostedMemberRouting, {
     get(target, property) {
+      if (property === "findMany") {
+        return async (args?: Prisma.HostedMemberRoutingFindManyArgs) => {
+          const result = await target.findMany(args);
+          const isGroupChatLookup = Array.isArray(args?.where?.OR)
+            && args.where.OR.some((clause) => "linqChatLookupKey" in clause);
+          if (isGroupChatLookup && result.length === 0) {
+            await pauseOnce();
+          }
+          return result;
+        };
+      }
       if (property === "updateMany") {
         return async (args: Prisma.HostedMemberRoutingUpdateManyArgs) => {
           const result = await target.updateMany(args);
-          input.demoted.resolve();
-          await input.release.promise;
+          await pauseOnce();
           return result;
         };
       }

@@ -3810,6 +3810,7 @@ function createSnapshotArchiveBuilder(): HostedWorkspaceSnapshotArchiveBuilder {
         compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
         encryptedByteSize: 18,
         encryptedFilePath,
+        encryptedMd5: createHash("md5").update("encrypted snapshot").digest("hex"),
         encryptedObjectSha256: "a".repeat(64),
         fileCount: input.archiveEntries.length,
         plaintextArchiveSha256: "b".repeat(64),

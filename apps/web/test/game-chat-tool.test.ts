@@ -311,9 +311,11 @@ describe("game chat tool authority", () => {
     expect(m.game.mock.calls[0][0].where).toMatchObject({ id: "game_synthetic" });
     expect(m.game.mock.calls[0][0].where).not.toHaveProperty("chatContainerMemberId");
     const tx = { game: { findFirst: m.game } };
+    m.wake.mockClear();
     expect((await bridge.authorize(tx, origin.assistantInputId)).actor).toBe(actor);
+    expect(m.wake).toHaveBeenCalledTimes(1);
     m.players.mockResolvedValue([actor, "new_person"]);
-    expect((await bridge.authorize(tx, origin.assistantInputId)).actor).toBeNull();
+    expect(await bridge.authorize(tx, origin.assistantInputId)).toBeNull();
   });
   it.each(["update_game", "game_photo"] as const)("keeps the complete fresh audience after %s", async action => {
     const initial = { memberIds: [actor, "other_synthetic"], threadId: "chat_synthetic", contacts: [{ kind: "email", value: "a@example.test" }, { kind: "email", value: "b@example.test" }], keys: { current: "key-old", candidates: ["key-old"] } };

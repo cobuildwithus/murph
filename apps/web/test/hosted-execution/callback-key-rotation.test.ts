@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
+import { readHostedCloudflareCallbackKeyring } from "../../src/lib/hosted-execution/environment";
 
 import {
   createHostedWebCallbackSignatureHeaders,
@@ -61,6 +62,15 @@ it.each(["v1", "v2"] as const)("rejects signatures from %s under the other key's
   await expect(requireHostedCloudflareSystemCallbackRequest(request, options)).rejects.toMatchObject({ httpStatus: 401 });
   expect(verify).toHaveBeenCalledOnce();
   expect(options.nonceStore.consumeHostedCallbackRequestNonce).not.toHaveBeenCalled();
+});
+
+it("reuses parsed keys until the verification configuration changes", () => {
+  const first = readHostedCloudflareCallbackKeyring();
+  expect(readHostedCloudflareCallbackKeyring()).toBe(first);
+  vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", JSON.stringify({ v2: keyring.v2 }));
+  const rotated = readHostedCloudflareCallbackKeyring();
+  expect(rotated).not.toBe(first);
+  expect(rotated.has("v1")).toBe(false);
 });
 
 it("rejects a key id absent from the trusted keyring", async () => {

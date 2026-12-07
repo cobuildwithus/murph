@@ -1106,7 +1106,10 @@ checkpoints can advance or disappear independently.
 
 Each run that publishes evidence adds a private ledger file. A published batch
 can add an empty change row. A proved repeat that reuses existing evidence adds
-no row or shard. Published receipts remain available by their original run ID.
+no row or shard. Published receipts remain available by their original run ID,
+except that a superseded zero-effect pre-repeat-elision SMART run retired by
+the one-time duplicate clinical raw cleanup reads like a proved repeat, loses
+run-ID lookup, and loses replay protection for re-supplied input.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before
 the batch can proceed. Deploy Core

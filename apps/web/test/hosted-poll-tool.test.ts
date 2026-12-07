@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getHostedDomainRootUnwrapCache } from "../src/lib/hosted-crypto/domain-root-unwrap-cache";
+import * as secureBox from "../src/lib/hosted-crypto/secure-box";
 import { createHash } from "node:crypto";
 import type { HostedConversationPoll } from "@prisma/client";
 const m = vi.hoisted(() => ({
@@ -69,6 +71,27 @@ describe("hosted poll effects", () => {
     });
     m.linq.mockImplementation(async ({ pollRef }: { pollRef: string }) => created(pollRef, "linq"));
   });
+  it("shares a control-root scope across a poll page and releases it after each listing", async () => {
+    await call(create, "poll-batch-first");
+    await call(create, "poll-batch-second");
+    const caches = new Set<ReturnType<typeof getHostedDomainRootUnwrapCache>>();
+    const open = vi.spyOn(secureBox, "openHostedUserSecureBoxString").mockImplementation(async (input) => {
+      caches.add(getHostedDomainRootUnwrapCache());
+      return input.value ?? null;
+    });
+    try {
+      expect((await call({ action: "list" })).polls).toHaveLength(2);
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(caches.size).toBe(1);
+      expect(caches.has(undefined)).toBe(false);
+      await call({ action: "list" });
+      expect(caches.size).toBe(2);
+      expect(getHostedDomainRootUnwrapCache()).toBeUndefined();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("creates once and reads the same result on replay without another provider effect", async () => {
     const first = await call(create); const second = await call(create);
     expect(first.status).toBe("sent"); expect(second).toEqual(first);

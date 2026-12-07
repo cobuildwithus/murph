@@ -16,7 +16,6 @@ import {
   HOSTED_EXECUTION_LINQ_GROUP_REACTION_CONTEXT_MAX_CHARS,
 } from '@murphai/hosted-execution/contracts'
 import { isMissingFileError, normalizeNullableString } from './shared.js'
-import { ensureAssistantState } from './store/persistence.js'
 import { resolveAssistantStatePaths } from './store/paths.js'
 import { withAssistantRuntimeWriteLock } from './runtime-write-lock.js'
 
@@ -55,7 +54,6 @@ export async function recordHostedMailboxAssistantInputItem(input: {
   const paths = resolveAssistantStatePaths(input.vault)
   await withAssistantRuntimeWriteLock(input.vault, async () => {
     const item = normalizeHostedMailboxAssistantInputItem(input)
-    await ensureAssistantState(paths)
     await writeHostedMailboxAssistantInputItemAtPaths(paths, item)
   })
 }
