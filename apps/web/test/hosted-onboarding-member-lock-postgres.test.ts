@@ -118,7 +118,7 @@ const runtimeSignals = vi.hoisted(() => ({
 // Loading the original module here can initialize cyclic activation consumers.
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
   signalHostedMailboxAppendRuntime: runtimeSignals.mailboxAppend,
-  signalHostedRuntimeRecheckRuntime: runtimeSignals.recheck,
+  signalHostedAllowanceRuntimeRecheck: runtimeSignals.recheck,
 }));
 
 const companionBoundaries = vi.hoisted(() => ({

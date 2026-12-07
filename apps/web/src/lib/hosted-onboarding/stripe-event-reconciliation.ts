@@ -140,7 +140,7 @@ import {
   isHostedUsageCreditStripeRetryableError,
   reconcileHostedUsageCreditStripeEvent,
 } from "./usage-credit-stripe-reconciliation";
-import { signalHostedRuntimeRecheckRuntime } from "../hosted-orchestration/signal-runtime";
+import { signalHostedAllowanceRuntimeRecheck } from "../hosted-orchestration/signal-runtime";
 
 // Top-up reads use no SDK retries, hard per-request/KMS bounds, an aggregate
 // read-only preparation deadline, and a request-count ceiling. Keep the receipt
@@ -1940,7 +1940,7 @@ async function signalHostedBillingRuntimeRecheckIgnoringInactive(input: {
       deadlineMs: createHostedPostCommitDeadline(
         HOSTED_USAGE_CREDIT_RUNTIME_RECHECK_TIMEOUT_MS,
       ),
-      operation: (abortSignal) => signalHostedRuntimeRecheckRuntime({
+      operation: (abortSignal) => signalHostedAllowanceRuntimeRecheck({
         abortSignal,
         prisma: input.prisma,
         userId: input.userId,

@@ -15,7 +15,7 @@ import {
 } from "../legal/consent";
 import { getPrisma } from "../prisma";
 import { gameOnWhere, isGameEnabled } from "../game/access";
-import { GAME_CHAT_SETTLED_ACCESS_MS, readGameChatFundingRooms } from "../game/chat-access";
+import { GAME_CHAT_SETTLED_ACCESS_MS, readGameChatFundedRooms, readGameChatFundingRooms } from "../game/chat-access";
 import { renderUserFacingMessage } from "../hosted-messages/user-facing-messages";
 import {
   assertHostedMemberNotSuspended,
@@ -421,10 +421,31 @@ export async function readGameChatAllowanceBeneficiary(input: {
   const now = input.now ?? new Date();
   const ownAccess = await input.prisma.hostedMember.findUnique({
     select: { id: true },
-    where: { ...activeHostedMemberAccessWithParticipantsWhere(now, false), id: input.memberId, threadContainer: { isNot: null } },
+    where: { ...roomOwnAllowanceWhere(now), id: input.memberId },
   });
   if (ownAccess) return null;
   return (await readGameChatFundingRooms({ memberIds: [input.memberId], now, prisma: input.prisma })).get(input.memberId) ?? null;
+}
+
+/** The inverse of `readGameChatAllowanceBeneficiary`: the other rooms that
+ * currently borrow this member's balance. */
+export async function readGameChatAllowanceBorrowers(input: {
+  beneficiaryMemberId: string;
+  now?: Date;
+  prisma: Pick<Prisma.TransactionClient, "hostedMember" | "$queryRaw">;
+}): Promise<string[]> {
+  const now = input.now ?? new Date();
+  const funded = await readGameChatFundedRooms({ fundingMemberId: input.beneficiaryMemberId, now, prisma: input.prisma });
+  if (funded.length === 0) return [];
+  const ownAccess = new Set((await input.prisma.hostedMember.findMany({
+    select: { id: true },
+    where: { ...roomOwnAllowanceWhere(now), id: { in: funded } },
+  })).map(({ id }) => id));
+  return funded.filter(memberId => !ownAccess.has(memberId));
+}
+
+function roomOwnAllowanceWhere(now: Date): Prisma.HostedMemberWhereInput {
+  return { ...activeHostedMemberAccessWithParticipantsWhere(now, false), threadContainer: { isNot: null } };
 }
 
 /** Sponsored members already have access, so this read stays off the mailbox fetch path. */
