@@ -169,15 +169,6 @@ export async function writeAssistantSession(
   await ensureAssistantStateDirectory(path.dirname(secretsPath))
   await writeJsonFileAtomic(sessionPath, persisted)
   await rm(secretsPath, { force: true })
-  await appendAssistantRuntimeEventAtPaths(paths, {
-    at: normalized.updatedAt,
-    component: 'state',
-    entityId: normalized.sessionId,
-    entityType: 'session',
-    kind: 'session.upserted',
-    level: 'info',
-    message: `Assistant session ${normalized.sessionId} was persisted.`,
-  }).catch(() => undefined)
 }
 
 export async function readAssistantTranscriptEntries(
@@ -237,7 +228,8 @@ export async function readAssistantTranscriptTailEntries(
       return []
     }
     const buffer = Buffer.alloc(readBytes)
-    await handle.read(buffer, 0, readBytes, size - readBytes)
+    const { bytesRead } = await handle.read(buffer, 0, readBytes, size - readBytes)
+    if (bytesRead !== readBytes) throw new Error('Incomplete assistant transcript tail read.')
     let raw = buffer.toString('utf8')
     if (readBytes < size) {
       const firstNewlineIndex = raw.indexOf('\n')

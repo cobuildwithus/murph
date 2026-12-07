@@ -64,6 +64,7 @@ describe("runner meal-photo effects routes", () => {
     const staged = await store.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: await sha256Hex(bytes),
     });
     const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv());

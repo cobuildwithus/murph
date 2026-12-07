@@ -18,6 +18,10 @@ import {
 export async function upsertHostedMemberTelegramRoutingBindingTx(input: {
   memberId: string;
   prisma: Prisma.TransactionClient;
+  lockedRoute?: {
+    row: { memberId: string; telegramUserIdEncrypted: string | null; telegramUserLookupKey: string | null } | null;
+    currentRoot: boolean;
+  };
   telegramThreadId?: string | null;
   telegramUserId: string;
 }): Promise<{ effectiveRouteChanged: boolean }> {
@@ -27,19 +31,20 @@ export async function upsertHostedMemberTelegramRoutingBindingTx(input: {
     throw new ContractValidationError("Hosted Telegram routing requires a non-empty Telegram user id.");
   }
 
-  await lockHostedMemberRow(input.prisma, input.memberId);
+  if (!input.lockedRoute) await lockHostedMemberRow(input.prisma, input.memberId);
   await assertHostedMemberTelegramRoutingBindingAvailableTx({
     memberId: input.memberId,
     prisma: input.prisma,
     telegramUserId: input.telegramUserId,
   });
-  const existingRouting = await input.prisma.hostedMemberRouting.findUnique({
+  const existingRouting = input.lockedRoute ? input.lockedRoute.row : await input.prisma.hostedMemberRouting.findUnique({
     where: {
       memberId: input.memberId,
     },
     select: {
       memberId: true,
       telegramUserIdEncrypted: true,
+      telegramUserLookupKey: true,
     },
   });
   const existingTelegramRouting = existingRouting
@@ -58,6 +63,10 @@ export async function upsertHostedMemberTelegramRoutingBindingTx(input: {
     !existingTelegramRouting
     || existingTelegramRouting.telegramUserId !== input.telegramUserId
     || existingTelegramRouting.telegramThreadId !== effectiveTelegramThreadId;
+
+  if (!effectiveRouteChanged && input.lockedRoute?.currentRoot && existingRouting?.telegramUserLookupKey === telegramUserLookupKey) {
+    return { effectiveRouteChanged };
+  }
 
   const routingPrivateColumns = await buildHostedMemberRoutingPrivateColumns({
     linqChatId: null,

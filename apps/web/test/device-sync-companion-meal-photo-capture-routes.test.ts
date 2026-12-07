@@ -95,7 +95,8 @@ vi.mock("@/src/lib/hosted-execution/control", () => ({
     mocks.readHostedExecutionControlClientIfConfigured,
 }));
 
-vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", () => ({
+vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", async original => ({
+  ...await original<typeof import("@/src/lib/hosted-crypto/domain-root-unwrap-cache")>(),
   runWithHostedDomainRootProviderCallsDisabled:
     mocks.runWithHostedDomainRootProviderCallsDisabled,
   runWithFreshHostedDomainRootUnwrapCache:
@@ -527,6 +528,7 @@ describe("meal photo companion routes", () => {
     expect(mocks.stageMealPhoto).toHaveBeenCalledWith({
       bytes: JPEG,
       captureId: CAPTURE_ID,
+      contentType: "image/jpeg",
       sha256: "b".repeat(64),
       userId: MEMBER_ID,
     });

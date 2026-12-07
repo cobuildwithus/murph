@@ -292,7 +292,9 @@ import {
 } from './dynamic-tools/member-memory.js'
 import {
   readClinicalRecordsConnectLinkDynamicToolRequest,
+  readClinicalRecordsDirectorySearchDynamicToolRequest,
   type ClinicalRecordsConnectLinkDynamicToolRequest,
+  type ClinicalRecordsDirectorySearchDynamicToolRequest,
 } from './dynamic-tools/clinical-records.js'
 import {
   executeConnectedAppsDynamicTool,
@@ -1584,6 +1586,7 @@ export type MurphDynamicToolRequest =
   | PhoneCallDynamicToolRequest
   | PhysicalNoteDynamicToolRequest
   | ClinicalRecordsConnectLinkDynamicToolRequest
+  | ClinicalRecordsDirectorySearchDynamicToolRequest
   | NonNullable<ReturnType<typeof readMaterializeVaultMediaToolRequest>>
   | {
       kind: 'send-vault-file'
@@ -1823,6 +1826,7 @@ export function readMurphDynamicToolRequest(
     readPhoneCallDynamicToolRequest,
     readPhysicalNoteDynamicToolRequest,
     readClinicalRecordsConnectLinkDynamicToolRequest,
+    readClinicalRecordsDirectorySearchDynamicToolRequest,
   ]) {
     const parsed = readRequest(request)
     if (parsed) {
@@ -3182,18 +3186,9 @@ function resolveClinicalRecordsConnectLinkAuthority(
 
 async function executeClinicalRecordsConnectLinkDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
-  request: Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' }>,
+  hostedToolContext: AssistantHostedToolContext,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
 ): Promise<MurphDynamicToolExecutionResult> {
-  const hostedToolContext = input.hostedToolContext ?? null
-  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
-  if (!hostedToolContext || !connectLinkTool) {
-    return toolTextResult(
-      false,
-      'Clinical Records connection links are unavailable without hosted transport',
-      'unavailable',
-    )
-  }
-
   const authority = resolveClinicalRecordsConnectLinkAuthority(hostedToolContext)
   if (authority === null) {
     return toolTextResult(
@@ -3214,6 +3209,19 @@ async function executeClinicalRecordsConnectLinkDynamicTool(
     }))
   } catch (error) {
     return toolTextResult(false, 'Clinical Records connection link could not be created', 'handler_exception', error)
+  }
+}
+
+async function executeClinicalRecordsDirectorySearchDynamicTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: Extract<MurphDynamicToolRequest, { kind: 'search-clinical-records-directory' }>,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
+): Promise<MurphDynamicToolExecutionResult> {
+  try {
+    const { matches } = await connectLinkTool.searchDirectory({ query: request.query }, { signal: input.abortSignal ?? null })
+    return toolTextResult(true, safeToolPayloadText({ matches }))
+  } catch (error) {
+    return toolTextResult(false, 'the medical records directory search failed', 'handler_exception', error)
   }
 }
 
@@ -3732,6 +3740,25 @@ function isCurrentConversationToolRequest(request: MurphDynamicToolRequest): req
   return ['leave-group', 'game', 'poll', 'plan-usage', 'usage-diagnostics', 'imessage-contact'].includes(request.kind)
 }
 
+type ClinicalRecordsToolRequest = Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' | 'search-clinical-records-directory' }>
+function isClinicalRecordsToolRequest(request: MurphDynamicToolRequest): request is ClinicalRecordsToolRequest {
+  return ['create-clinical-records-connect-link', 'search-clinical-records-directory'].includes(request.kind)
+}
+
+async function executeClinicalRecordsTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: ClinicalRecordsToolRequest,
+): Promise<MurphDynamicToolExecutionResult> {
+  const hostedToolContext = input.hostedToolContext ?? null
+  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
+  if (!hostedToolContext || !connectLinkTool) {
+    return toolTextResult(false, 'Clinical Records connection links are unavailable without hosted transport', 'unavailable')
+  }
+  return request.kind === 'search-clinical-records-directory'
+    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request, connectLinkTool)
+    : executeClinicalRecordsConnectLinkDynamicTool(input, hostedToolContext, connectLinkTool)
+}
+
 async function dispatchMurphDynamicToolRequest(
   input: ExecuteMurphDynamicToolRequestInput,
 ): Promise<MurphDynamicToolExecutionResult> {
@@ -3762,6 +3789,7 @@ async function dispatchMurphDynamicToolRequest(
   }
 
   if (isCurrentConversationToolRequest(input.request)) return executeCurrentConversationTool(input, input.request)
+  if (isClinicalRecordsToolRequest(input.request)) return executeClinicalRecordsTool(input, input.request)
   switch (input.request.kind) {
     case 'invalid-automation-arguments':
       return executeInvalidAutomationArgumentsDynamicTool(input.request)
@@ -3885,8 +3913,6 @@ async function dispatchMurphDynamicToolRequest(
       return await executeGetPhoneCallStatusDynamicTool(input, input.request)
     case 'stop-phone-call':
       return await executeStopPhoneCallDynamicTool(input, input.request)
-    case 'create-clinical-records-connect-link':
-      return await executeClinicalRecordsConnectLinkDynamicTool(input, input.request)
     case 'submit-product-feedback':
       return await executeSubmitProductFeedbackTool({
         feedback: input.request.feedback,

@@ -20,7 +20,6 @@ import {
 import {
   createHostedMealPhotoStore,
   deleteHostedMealPhotoObject,
-  HOSTED_MEAL_PHOTO_CONTENT_TYPE,
 } from "../meal-photo-store.ts";
 import {
   matchHostedExecutionRunnerMealPhotoPath,
@@ -162,7 +161,7 @@ async function handleRunnerMealPhotoRequest(input: {
   return new Response(copyBytesToArrayBuffer(payload), {
     headers: {
       "cache-control": "no-store",
-      "content-type": HOSTED_MEAL_PHOTO_CONTENT_TYPE,
+      "content-type": "application/octet-stream",
       "x-content-type-options": "nosniff",
     },
     status: 200,

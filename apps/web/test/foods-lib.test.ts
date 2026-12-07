@@ -36,6 +36,7 @@ function createFoodsTestRouteHandlers(
   return createProductLabelsRouteHandlers({
     bareGtinQueryPriority: "upc",
     getById: queries.getFoodById,
+    getByIds: queries.getFoodByIds,
     getByUpc: queries.getFoodByUpc,
     numericExactIdPrefix: "fdc:",
     projectNutritionItem: toFoodNutritionSearchItem,
@@ -347,14 +348,14 @@ describe("foods query helpers", () => {
     {
       lookup: "qualified food ID",
       routeQuery: "fdc:private-exact-id",
-      primarySql: "id = $1",
+      primarySql: "id = ANY($1::text[])",
       failureStage: "search_rows" as const,
       failingQuery: 1,
     },
     {
       lookup: "qualified food ID",
       routeQuery: "fdc:private-exact-id",
-      primarySql: "id = $1",
+      primarySql: "id = ANY($1::text[])",
       failureStage: "contaminant_summary" as const,
       failingQuery: 2,
     },
@@ -535,7 +536,7 @@ describe("foods query helpers", () => {
       );
 
       expect(queryTexts).toHaveLength(2);
-      expect(queryTexts[0]).toContain("id = $1");
+      expect(queryTexts[0]).toContain("id = ANY($1::text[])");
       expect(isProductTestsQuery(queryTexts[1] ?? "")).toBe(true);
       expect(response.status).toBe(500);
       await expect(response.json()).resolves.toEqual({
@@ -1544,6 +1545,20 @@ describe("foods query helpers", () => {
     ).resolves.toBeNull();
   });
 
+  it("loads fifty exact food IDs and enriches all their contaminants in two queries", async () => {
+    const ids = Array.from({ length: 50 }, (_, index) => "fdc:" + (500 + index));
+    const calls: unknown[][] = [];
+    const queries = createFoodsQueries({ async query<T>(sql: string, values: unknown[]) {
+      calls.push(values);
+      if (isProductTestsQuery(sql)) return { rows: [] as T[] };
+      return { rows: ids.map(id => ({ id, dataOrigin: "usda_foundation", dataOriginId: id.slice(4),
+        name: "Fixture grain", brand: null, upc: null, offMarket: false, label: {} })) as T[] };
+    } });
+    const results = await queries.getFoodByIds({ ids: [...ids, ids[0]], includeOffMarket: false });
+    expect([...results.keys()]).toEqual(ids);
+    expect(calls).toEqual([[ids, false], [ids]]);
+  });
+
   it("fetches source-qualified food ids from the foods table", async () => {
     const calls: Array<{ text: string; values: unknown[] }> = [];
     const queries = createFoodsQueries({
@@ -1587,14 +1602,14 @@ describe("foods query helpers", () => {
     });
     expect(calls).toHaveLength(2);
     expect(calls[0]?.text).toContain("FROM foods");
-    expect(calls[0]?.text).toContain("id = $1");
+    expect(calls[0]?.text).toContain("id = ANY($1::text[])");
     expect(calls[0]?.text).toContain(productTestSourceDataOriginFilter);
     expect(calls[0]?.text).not.toContain(
       "murph_product_test_legacy_source_backed_origin",
     );
     expect(calls[0]?.text).not.toContain("FROM product_tests product_test_sources");
     expect(calls[0]?.text).not.toContain("FROM supplements");
-    expect(calls[0]?.values).toEqual(["fdc:123", false]);
+    expect(calls[0]?.values).toEqual([["fdc:123"], false]);
   });
 
   it("normalizes UPC digits and checks food leading-zero variants", async () => {

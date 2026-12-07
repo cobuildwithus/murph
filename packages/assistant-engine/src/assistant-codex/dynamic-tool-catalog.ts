@@ -110,6 +110,7 @@ import {
 } from './dynamic-tools/member-memory.js'
 import {
   MURPH_CREATE_CLINICAL_RECORDS_CONNECT_LINK_TOOL,
+  MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL,
 } from './dynamic-tools/clinical-records.js'
 import {
   MURPH_CONNECTED_APPS_EXECUTE_TOOL,
@@ -160,6 +161,7 @@ export {
 } from './dynamic-tools/member-memory.js'
 export {
   MURPH_CREATE_CLINICAL_RECORDS_CONNECT_LINK_TOOL,
+  MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL,
 } from './dynamic-tools/clinical-records.js'
 export {
   MURPH_RESOLVE_PHYSICAL_NOTE_TOOL,
@@ -1912,6 +1914,7 @@ const MURPH_BASE_DYNAMIC_TOOLS = [
   MURPH_SELECT_REPLY_TARGET_TOOL,
   MURPH_REACT_TO_MESSAGE_TOOL,
   MURPH_CREATE_CLINICAL_RECORDS_CONNECT_LINK_TOOL,
+  MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL,
   MURPH_GET_SENDER_CONTACT_TOOL,
   MURPH_CREATE_PHONE_CALL_TOOL,
   MURPH_GET_PHONE_CALL_STATUS_TOOL,
@@ -2091,6 +2094,9 @@ const TOOL_AVAILABILITY: ReadonlyMap<MurphDynamicTool, AvailabilityPredicate> =
     [MURPH_CONNECTED_APPS_SEARCH_TOOL, defaultOff((a) => a.connectedAppsAvailable)],
     [MURPH_CONNECTED_APPS_EXECUTE_TOOL, defaultOff((a) => a.connectedAppsAvailable)],
     [MURPH_CREATE_CLINICAL_RECORDS_CONNECT_LINK_TOOL, defaultOff((a) =>
+      a.clinicalRecordsConnectLinkAvailable)],
+    // The search ends in a records link, so it is offered exactly when the connect link is.
+    [MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL, defaultOff((a) =>
       a.clinicalRecordsConnectLinkAvailable)],
   ])
 

@@ -808,6 +808,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       },
       memberId,
       telegramUserIdEncrypted,
+      telegramUserLookupKey: createHostedTelegramUserLookupKey("456"),
     }));
     const prisma = withPrismaTransaction({
       hostedMemberRouting: {
@@ -830,7 +831,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     }
 
     expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(100);
-    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(700);
+    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(600);
     expect(
       mocks.rearmHostedPhoneCallResultNotificationRecovery,
     ).not.toHaveBeenCalled();
@@ -1321,13 +1322,13 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     expect(mocks.providerKmsWork).toHaveBeenCalledTimes(4);
   });
 
-  it("accepts randomized direct Telegram route ciphertext on the same prepared root", async () => {
+  it.each([true, false])("accepts randomized direct Telegram route ciphertext (current root: %s)", async (currentRoot) => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const member = buildTelegramRoutingCore("member_telegram_randomized_route");
     setHostedSecureBoxStringTestCodecForTests(null);
     try {
       mocks.preparedRootKeyIdsByDomain.set("control", [
-        "root_control_historical",
+        currentRoot ? "root_control_active" : "root_control_historical",
       ]);
       const firstRouting = await buildHostedMemberRoutingPrivateColumns({
         linqChatId: null,
@@ -1340,7 +1341,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         telegramUserId: "456",
       });
       mocks.preparedRootKeyIdsByDomain.set("control", [
-        "root_control_historical",
+        currentRoot ? "root_control_active" : "root_control_historical",
       ]);
       const secondRouting = await buildHostedMemberRoutingPrivateColumns({
         linqChatId: null,
@@ -1372,6 +1373,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         member,
         memberId: member.id,
         telegramUserIdEncrypted: secondRouting.telegramUserIdEncrypted,
+        telegramUserLookupKey: createHostedTelegramUserLookupKey("456"),
       };
       const hostedMemberRoutingFindUnique = vi.fn()
         .mockResolvedValueOnce(firstRecord)
@@ -1398,10 +1400,10 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
 
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(3);
-      expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(1);
+      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(2);
+      expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(currentRoot ? 0 : 1);
       expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledTimes(1);
-      expect(mocks.providerKmsWork).toHaveBeenCalledTimes(3);
+      expect(mocks.providerKmsWork).toHaveBeenCalledTimes(currentRoot ? 2 : 3);
       expect(mocks.providerKmsWork.mock.calls.every(
         ([call]) => call.transactionOpen === false,
       )).toBe(true);
@@ -1539,13 +1541,13 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
 
       expect(prisma.$transaction).toHaveBeenCalledTimes(2);
-      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(5);
+      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(4);
       expect(hostedMemberRoutingFindMany).toHaveBeenCalledTimes(7);
       expect(hostedMemberFindUnique).toHaveBeenCalledTimes(4);
       expect(hostedMemberRoutingFindUnique.mock.calls.filter(([query]) =>
         Object.keys(query.select ?? {}).length === 1
         && query.select?.telegramUserIdEncrypted === true
-      )).toHaveLength(4);
+      )).toHaveLength(2);
       expect(hostedMemberRoutingFindMany.mock.calls.every(([query]) =>
         query.select
         && query.select.telegramUserIdEncrypted !== true
@@ -4379,7 +4381,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
     }
 
-    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(cases.length * 7);
+    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(cases.length * 6);
   });
 
   it("rejects malformed Telegram message payloads before receipt persistence", async () => {

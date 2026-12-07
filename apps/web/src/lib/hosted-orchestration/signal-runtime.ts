@@ -71,11 +71,11 @@ export interface SignalHostedMailboxAppendInput {
   environment?: NodeJS.ProcessEnv;
   expectedUserId?: string | null;
   // Lane facts from the caller's own append row in the current request.
-  // Presence means the appending transaction already proved the mailbox row
-  // and the workspace row, so signaling needs no database rediscovery.
+  // Producers that proved only the mailbox row still require active workspace admission.
   // This pointer is a wake hint, not execution authority: mailbox fetch and
   // runtime admission retain their current access checks.
   knownCheckpoint?: {
+    ensureWorkspace?: true;
     lane: HostedMailboxLane;
     laneSeq: string;
     userId: string;
@@ -156,7 +156,7 @@ export async function signalHostedMailboxAppendRuntime(
     abortSignal: input.abortSignal,
     client: input.client,
     environment: input.environment,
-    ensureWorkspace: input.knownCheckpoint === undefined,
+    ensureWorkspace: !input.knownCheckpoint || input.knownCheckpoint.ensureWorkspace === true,
     onSignalStarted: input.onSignalStarted,
     prisma: input.prisma,
     signal: parseHostedRuntimeSignal({

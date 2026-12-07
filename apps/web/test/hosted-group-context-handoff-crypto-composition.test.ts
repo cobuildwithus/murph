@@ -353,7 +353,7 @@ function createPrismaStub(input: {
           row.userId === query.where?.userId
           && row.assistantInputLookupKey !== null
           && lookupKeys.has(row.assistantInputLookupKey)
-        ).map((row) => ({ id: row.id }));
+        );
       }),
       findUnique: vi.fn(async (query: {
         where?: {

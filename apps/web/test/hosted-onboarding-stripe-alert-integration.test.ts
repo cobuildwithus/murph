@@ -22,7 +22,7 @@ vi.mock("@/src/lib/hosted-onboarding/runtime", () => ({
   }),
 }));
 
-vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
+vi.mock("@/src/lib/hosted-onboarding/stripe-event-receipt", () => ({
   recordHostedStripeEvent: mocks.recordEvent,
 }));
 

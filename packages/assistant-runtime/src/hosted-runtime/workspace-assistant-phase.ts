@@ -514,6 +514,9 @@ function readHostedInitialAssistantInputIds(
     ?? [];
 }
 
+type HostedAssistantOperationEvent = Pick<AssistantInputEventRecord,
+  "inputId" | "conversation" | "replyTarget" | "sourceMetadata">;
+
 function createHostedAssistantAutomationOperationScope(
   input: HostedWorkspaceRuntimeAssistantPhaseInput,
 ): AssistantAutomationOperationScope {
@@ -521,6 +524,7 @@ function createHostedAssistantAutomationOperationScope(
     async runAutoReplyGroup<T>(scopeInput: {
       executionContext: AssistantExecutionContext;
       inputIds: readonly string[];
+      inputEvents?: readonly HostedAssistantOperationEvent[];
       operation(
         executionContext: AssistantExecutionContext,
         turnEnvironment: AssistantTurnEnvironment | null,
@@ -532,6 +536,7 @@ function createHostedAssistantAutomationOperationScope(
     }): Promise<T> {
       const durableContext = await resolveHostedAssistantInputIdsOperationContext({
         inputIds: scopeInput.inputIds,
+        inputEvents: scopeInput.inputEvents,
         memberId: input.request.userId,
         vaultRoot: input.restored.vaultRoot,
       });
@@ -571,6 +576,7 @@ function createHostedAssistantAutomationOperationScope(
 }
 
 async function resolveHostedAssistantInputIdsOperationContext(input: {
+  inputEvents?: readonly HostedAssistantOperationEvent[];
   inputIds: readonly string[];
   memberId: string;
   vaultRoot: string;
@@ -587,9 +593,10 @@ async function resolveHostedAssistantInputIdsOperationContext(input: {
   if (input.inputIds.length === 0) {
     return { linqDeliveryContexts, linqService: null, route: null, telegramSenderHandles };
   }
+  const events = new Map(input.inputEvents?.map((event) => [event.inputId, event]));
   for (const inputId of input.inputIds) {
     try {
-      const event = await readAssistantInputEvent({
+      const event = events.get(inputId) ?? await readAssistantInputEvent({
         inputId,
         vault: input.vaultRoot,
       });
@@ -647,7 +654,7 @@ async function resolveHostedAssistantInputIdsOperationContext(input: {
 }
 
 function readHostedAssistantInputUsageReferralLinqService(
-  event: AssistantInputEventRecord | null,
+  event: HostedAssistantOperationEvent | null,
 ): HostedUsageReferralLinqService | null {
   const sourceMetadata = event?.sourceMetadata;
   if (
@@ -684,7 +691,7 @@ function resolveUnambiguousHostedUsageReferralLinqService(
  * source channel agreeing with the reply target.
  */
 function readHostedAssistantInputTelegramGroupSenderHandle(
-  event: AssistantInputEventRecord | null,
+  event: HostedAssistantOperationEvent | null,
 ): string | null {
   const sourceMetadata = event?.sourceMetadata;
   if (
@@ -700,7 +707,7 @@ function readHostedAssistantInputTelegramGroupSenderHandle(
 }
 
 function readHostedAssistantInputLinqDeliveryContext(input: {
-  event: AssistantInputEventRecord | null;
+  event: HostedAssistantOperationEvent | null;
   mailboxItemId?: string | null;
   memberId: string;
 }): HostedAssistantLinqDeliveryContext | null {
@@ -6414,6 +6421,7 @@ async function runForegroundAssistantReplyPhase(input: {
       baseNextWake: deliveryBaseNextWake,
       checkpointReason: "outbox_receipt",
       canConsumeWorkspaceAssistantWake: true,
+      foregroundIntentIds: input.currentTurnDeliveryIntentIds,
       foregroundDeliveryPhaseStartedAtMonotonicMs:
         input.foregroundDeliveryPhaseStartedAtMonotonicMs,
       input: input.input,
@@ -6431,7 +6439,7 @@ async function runForegroundAssistantReplyPhase(input: {
       input.foregroundWorkspaceWake,
       input.skippedDeviceSyncWake,
       createHostedRuntimeWakeCandidate(
-        await resolveHostedAssistantOutboxNextWakeAt({ vaultRoot: input.input.restored.vaultRoot }),
+        await resolveHostedDeliveryWakeForPhase(input.input, input.currentTurnDeliveryIntentIds),
         HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
       ),
       input.systemMailboxWake,
@@ -6649,6 +6657,18 @@ async function drainHostedDeliveryAfterRequiredPublication(
   }));
 }
 
+function resolveHostedDeliveryWakeForPhase(input: HostedWorkspaceRuntimeAssistantPhaseInput, foregroundIntentIds?: readonly string[]) {
+  const workspace = input.workspace;
+  // Only a full recovery drain can consume an unrelated persisted delivery deadline.
+  const persistedWakeAt = foregroundIntentIds && workspace?.nextDefaultProcessingWakeReason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON
+    ? workspace.nextDefaultProcessingWakeAt
+    : foregroundIntentIds && workspace?.nextWakeReason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON
+      ? workspace.nextWakeAt : null;
+  return resolveHostedAssistantOutboxNextWakeAt({
+    preferredIntentIds: foregroundIntentIds, persistedWakeAt, vaultRoot: input.restored.vaultRoot,
+  });
+}
+
 async function resolveHostedPostDeliveryNextWake(
   input: Parameters<typeof drainHostedPostCheckpointDelivery>[0],
   outcomes: readonly HostedAssistantDeliveryOutcome[],
@@ -6656,9 +6676,7 @@ async function resolveHostedPostDeliveryNextWake(
 ): Promise<HostedRuntimeWakeCandidate> {
   const postDeliveryPendingAssistantInputWakeAt =
     await resolvePendingAssistantInputWakeAt(input.input, { inspectOnly: true });
-  const postOutboxWakeAt = await resolveHostedAssistantOutboxNextWakeAt({
-    vaultRoot: input.input.restored.vaultRoot,
-  });
+  const postOutboxWakeAt = await resolveHostedDeliveryWakeForPhase(input.input, input.foregroundIntentIds);
   const dropConsumedWorkspaceAssistantWake = (
     candidate: HostedRuntimeWakeCandidate | null,
   ): HostedRuntimeWakeCandidate | null =>
@@ -6740,6 +6758,7 @@ async function drainHostedPostCheckpointDelivery(request: {
   baseNextWake: HostedRuntimeWakeCandidate;
   checkpointReason: HostedWorkspaceRunnerAssistantPhasePostCheckpoint["checkpointReason"];
   canConsumeWorkspaceAssistantWake: boolean;
+  foregroundIntentIds?: readonly string[];
   /** Present only for foreground dispatch; attribution only. */
   foregroundDeliveryPhaseStartedAtMonotonicMs?: number | null;
   input: HostedWorkspaceRuntimeAssistantPhaseInput;
@@ -9135,12 +9154,11 @@ function resolveHostedDeviceToolConnectProvider(input: {
 function resolveHostedClinicalRecordsConnectLinkTool(
   port: HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["clinicalRecordsPort"],
 ): NonNullable<AssistantExecutionContext["hosted"]>["clinicalRecordsConnectLinkTool"] | undefined {
-  const createConnectLink = port?.createConnectLink?.bind(port);
-  if (!createConnectLink) {
+  if (!port?.createConnectLink) {
     return undefined;
   }
 
-  return { createConnectLink };
+  return { createConnectLink: port.createConnectLink.bind(port), searchDirectory: port.searchDirectory.bind(port) };
 }
 
 function shouldWriteHostedDeviceConnectContextLog(input: {

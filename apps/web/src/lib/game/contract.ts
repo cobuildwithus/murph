@@ -135,7 +135,10 @@ export interface SetPlayerPhotoBody {
   photoKey: string | null;
 }
 
+export type GameProfileCoverView = { kind: "photo"; url: string } | { kind: "art"; key: string };
+
 export interface GameProfileView {
+  cover?: GameProfileCoverView | null;
   notForMe: string[];
   memberId: string;
   firstName: string;

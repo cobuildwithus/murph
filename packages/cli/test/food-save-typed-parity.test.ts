@@ -941,7 +941,7 @@ test('food save payload builder omits status when the caller omits status', () =
   assert.equal('status' in payload, false)
 })
 
-test('food save writes its temporary payload file with 0o600 permissions', async () => {
+test('food save persists the typed payload without a temporary file', async () => {
   const { vaultRoot, food } = await createFoodVault()
 
   vi.mocked(writeFile).mockClear()
@@ -965,11 +965,7 @@ test('food save writes its temporary payload file with 0o600 permissions', async
       filePath.includes('murph-food-save-') &&
       filePath.endsWith('payload.json'),
   )
-  assert.ok(payloadWriteCall)
-
-  const options = payloadWriteCall[2]
-  assert.ok(typeof options === 'object' && options !== null)
-  assert.equal(Reflect.get(options, 'mode'), 0o600)
+  assert.equal(payloadWriteCall, undefined)
 })
 
 test('food save persists typed fields and can update an existing food id', async () => {

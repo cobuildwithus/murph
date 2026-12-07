@@ -1,4 +1,5 @@
 import "server-only";
+import { after } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { buildHostedVaultShareProjectionScopeKey } from "@murphai/hosted-execution/vault-share";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
@@ -80,7 +81,7 @@ export async function readFriendRooms(memberId: string, friendIds: readonly stri
 
 export async function shareWithFriends(input: {
   auth: HostedNativeMemberAuth; body: SetSharingBody; rooms: FriendRoom[];
-  audience: Friends["shareAudience"]; signal: AbortSignal;
+  audience: Friends["shareAudience"];
 }): Promise<SetSharingResponse> {
   const db = getPrisma(), memberId = input.auth.member.id;
   const sharedWith: SetSharingResponse["sharedWith"] = [];
@@ -93,7 +94,7 @@ export async function shareWithFriends(input: {
       if (input.body.share) {
         const result = await grantFriendRoom(input.auth, room, input.body);
         sharedWith.push({ ...person, metrics: input.body.metrics });
-        await finishHostedGroupJoin({ result, memberId, prisma: db, signal: input.signal });
+        after(async () => { await finishHostedGroupJoin({ result, memberId, prisma: db }); });
       } else {
         const metrics = input.body.metrics.filter(metric => room.shared.includes(metric));
         if (metrics.length) sharedWith.push({ ...person, metrics });

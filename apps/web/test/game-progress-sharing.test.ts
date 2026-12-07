@@ -4,8 +4,9 @@ vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
   roomGames: vi.fn(), groups: vi.fn(), containers: vi.fn(), shares: vi.fn(),
   transaction: vi.fn(), audience: vi.fn(), add: vi.fn(), current: vi.fn(), blocked: vi.fn(),
-  game: vi.fn(), route: vi.fn(), finish: vi.fn(), verified: vi.fn(),
+  after: vi.fn(), game: vi.fn(), route: vi.fn(), finish: vi.fn(), verified: vi.fn(),
 }));
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $transaction: mocks.transaction, game: { findMany: mocks.roomGames },
   hostedGroup: { findMany: mocks.groups }, hostedThreadContainer: { findMany: mocks.containers }, hostedVaultShare: { findMany: mocks.shares } }) }));
 vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "ava" } }),
@@ -31,7 +32,7 @@ const rooms: FriendRoom[] = people.map(person => ({ gameId: `game-${person.membe
 const request = new Request("https://example.test/progress/friends/sharing");
 async function run(overrides: Partial<Parameters<typeof shareWithFriends>[0]> = {}) {
   return shareWithFriends({ auth: await requireGameMemberAuth(request), body: { metrics: ["steps", "sleep"], share: true, audience: ["leo", "sam"] },
-    rooms, audience: people, signal: request.signal, ...overrides });
+    rooms, audience: people, ...overrides });
 }
 beforeEach(() => {
   vi.resetAllMocks();
@@ -52,6 +53,10 @@ it("checks every provider pair, commits additive grants and reports the exact au
   const revision = "a".repeat(64);
   expect(await run({ body: { share: true, metrics: ["steps", "sleep"], audience: ["leo", "sam"],
     expectedSharingRevisions: { leo: revision } } })).toEqual({ ok: true, sharedWith: people.map(person => ({ ...person, metrics: ["steps", "sleep"] })) });
+  expect(mocks.finish).not.toHaveBeenCalled();
+  expect(mocks.after).toHaveBeenCalledTimes(2);
+  for (const [wake] of mocks.after.mock.calls) await wake();
+  expect(mocks.finish).toHaveBeenCalledTimes(2);
   expect(mocks.audience).toHaveBeenCalledTimes(2);
   expect(mocks.current).toHaveBeenCalledTimes(2);
   expect(mocks.add).toHaveBeenCalledTimes(2);

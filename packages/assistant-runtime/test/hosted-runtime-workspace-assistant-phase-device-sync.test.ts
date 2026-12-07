@@ -1782,7 +1782,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     });
   }
 
-  it("exposes the existing Clinical Records link method to the hosted assistant context", async () => {
+  it("exposes the Clinical Records link and directory search methods to the hosted assistant context", async () => {
     const createConnectLink = vi.fn<
       NonNullable<RuntimeClinicalRecordsPort["createConnectLink"]>
     >(async () => ({
@@ -1791,8 +1791,12 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       expiresAt: "2026-07-16T12:15:00.000Z",
       ok: true,
     }));
+    const searchDirectory = vi.fn<RuntimeClinicalRecordsPort["searchDirectory"]>(
+      async () => ({ matches: [], ok: true }),
+    );
     const clinicalRecordsPort: RuntimeClinicalRecordsPort = {
       createConnectLink,
+      searchDirectory,
       async fetchPage() {
         throw new Error("Clinical Records link test should not fetch a page.");
       },
@@ -1816,6 +1820,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       }),
     ).resolves.toMatchObject({ ok: true });
     expect(createConnectLink).toHaveBeenCalledWith({ signal: controller.signal });
+    await expect(hydratedContext?.hosted?.clinicalRecordsConnectLinkTool?.searchDirectory(
+      { query: "Harbor Valley" }, { signal: controller.signal },
+    )).resolves.toEqual({ matches: [], ok: true });
+    expect(searchDirectory).toHaveBeenCalledWith({ query: "Harbor Valley" }, { signal: controller.signal });
   });
 
   it("injects active hosted device connection status as dynamic context for due cron lanes", async () => {

@@ -6,6 +6,7 @@ import {
 } from "@murphai/hosted-execution/connected-apps";
 import {
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,
@@ -170,6 +171,10 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
   clinicalRecordsConnectLink: defineHostedRunnerWebControlPostRoute(
     "clinical_records_connect_link",
     HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
+  ),
+  clinicalRecordsDirectorySearch: defineHostedRunnerWebControlPostRoute(
+    "clinical_records_directory_search",
+    HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
   ),
   clinicalRecordsFetchDocument: defineHostedRunnerWebControlPostRoute(
     "clinical_records_fetch_document",

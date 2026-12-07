@@ -8,7 +8,7 @@ import { readPrivateKickoffDeliveryAuthority } from "@/src/lib/game/private-kick
 import { HOSTED_EXECUTION_REVIEWED_ASSISTANT_ASK_COMPLETION_DELIVERY_KEY_PREFIX } from "@murphai/hosted-execution";
 import { parseHostedExecutionResolvedLinqDeliveryRoute } from "@murphai/hosted-execution/routes";
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
   assertHostedAssistantAskCompletionDeliveryAuthorityTx,
@@ -38,7 +38,7 @@ import {
   withJsonError,
 } from "@/src/lib/hosted-onboarding/http";
 import { getHostedOnboardingEnvironment } from "@/src/lib/hosted-onboarding/runtime";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import {
   isHostedLinqAckReactionCoveringCurrentBurst,
   readHostedLinqAckReactionOnMessage,
@@ -110,10 +110,10 @@ function clinicalProactiveKey(input: {
 }
 
 export const POST = withJsonError(async (request: Request) => {
-  const userId = await requireHostedCloudflareCallbackRequest(request, {
+  const { payload, userId } = await requireHostedCloudflareCallbackJsonRequest(request, {
     maxBodyBytes: HOSTED_LINQ_EGRESS_ENGAGEMENT_BODY_LIMIT_BYTES,
   });
-  const body = await readOptionalJsonObject(request);
+  const body = requireJsonObject(payload);
   const answeredMailboxItemIds = parseAnsweredMailboxItemIds(
     body.answeredMailboxItemIds,
   );

@@ -373,6 +373,7 @@ describe("hosted runtime abort guard", () => {
           ...createPlatform(vi.fn<typeof fetch>()),
           clinicalRecordsPort: {
             createConnectLink,
+            searchDirectory: vi.fn(),
             async fetchPage() {
               throw new Error("Clinical abort guard test should not fetch a page.");
             },

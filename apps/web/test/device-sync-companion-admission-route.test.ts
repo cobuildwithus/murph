@@ -7,6 +7,7 @@ vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
   createHostedDeviceSyncPublicIngressService: vi.fn(),
   getPrisma: vi.fn(),
+  projection: vi.fn(),
   requireHostedCompanionMemberIdFromRequest: vi.fn(),
 }));
 
@@ -18,6 +19,10 @@ vi.mock("@/src/lib/device-sync/public-ingress-service", () => ({
 vi.mock("@/src/lib/hosted-onboarding/companion-member-access", () => ({
   requireHostedCompanionMemberIdFromRequest:
     mocks.requireHostedCompanionMemberIdFromRequest,
+}));
+
+vi.mock("@/src/lib/hosted-onboarding/companion-messaging-projection", () => ({
+  readCompanionMessagingProjection: mocks.projection,
 }));
 
 vi.mock("@/src/lib/prisma", () => ({
@@ -77,6 +82,28 @@ describe("POST /api/device-sync/companion/admission", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("serves exact v1 without loading messaging settings for explicit v1 clients", async () => {
+    const response = await route.POST(request(undefined, { "X-Murph-Companion-Admission-Version": "1" }));
+    expect(await response.json()).toStrictEqual({ ok: true });
+    expect(mocks.projection).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { href: "https://example.test/contact", kind: "email", label: "Contact" }])(
+    "returns only the negotiated messaging fields for v2", async contactAction => {
+      mocks.projection.mockResolvedValue({ messagingSetupRequired: true, telegramAwaitingInbound: true, contactAction });
+      const response = await route.POST(request(undefined, { "X-Murph-Companion-Admission-Version": "2" }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toStrictEqual({ ok: true, messagingSetupRequired: true, contactAction });
+    },
+  );
+
+  it.each(["", "0", "3", "1, 2"])("rejects unsupported admission version %j", async version => {
+    const response = await route.POST(request(undefined, { "X-Murph-Companion-Admission-Version": version }));
+    expect(response.status).toBe(400);
+    expect(mocks.requireHostedCompanionMemberIdFromRequest).not.toHaveBeenCalled();
+    expect(mocks.projection).not.toHaveBeenCalled();
   });
 
   it("uses canonical welcome defaults and returns the exact non-identifying v1 response without device ingress", async () => {

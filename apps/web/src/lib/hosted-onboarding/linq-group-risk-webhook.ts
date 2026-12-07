@@ -61,6 +61,26 @@ async function writeEvidence(evidence: HostedLinqGroupRiskObservation, prisma: P
 /** Runs before the group-left fence, so rejected rooms keep producing evidence. Database only. */
 export async function observeHostedLinqGroupRiskWebhook(input: {
   event: HostedLinqWebhookEvent; prisma?: PrismaClient; signal?: AbortSignal;
+  scheduleAfterResponse?: (task: () => Promise<void>) => void;
+}): Promise<void> {
+  if (input.event.event_type === "message.received" && input.scheduleAfterResponse) {
+    // The signed event is still validated by the admission path. Evidence is fail-open.
+    try {
+      const message = requireHostedLinqMessageReceivedEvent(input.event);
+      if (message.data.chat?.is_group !== false) {
+        input.scheduleAfterResponse(() => observeGroupRisk({ event: message, prisma: input.prisma }));
+      }
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      console.warn("Hosted Linq group risk observation failed.", { code: "observation_failed" });
+    }
+    return;
+  }
+  await observeGroupRisk(input);
+}
+
+async function observeGroupRisk(input: {
+  event: HostedLinqWebhookEvent; prisma?: PrismaClient; signal?: AbortSignal;
 }): Promise<void> {
   const prisma = input.prisma ?? getPrisma();
   let evidence: HostedLinqGroupRiskObservation | null = null;

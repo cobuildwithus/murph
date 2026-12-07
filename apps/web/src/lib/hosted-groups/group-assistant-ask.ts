@@ -1,6 +1,7 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
+import { committedHostedMailboxWake } from "../hosted-mailbox/projection";
 import { createHash } from "node:crypto";
 
 import type {
@@ -119,6 +120,7 @@ interface HostedAssistantAskMembership {
 }
 
 export interface HostedAssistantAskMailboxWake {
+  knownCheckpoint?: ReturnType<typeof committedHostedMailboxWake>["knownCheckpoint"];
   expectedUserId: string;
   mailboxItemId: string;
 }
@@ -411,10 +413,7 @@ async function requestHostedGroupAssistantAskWithCryptoCache(input: {
     }
 
     return {
-      mailboxWake: {
-        expectedUserId: preparedSelection.targetRuntimeMemberId,
-        mailboxItemId: requestId,
-      },
+      mailboxWake: committedHostedMailboxWake(append.item, preparedSelection.targetRuntimeMemberId),
       result: {
         status: "accepted",
         targetLabel: authority.targetLabel,
@@ -605,10 +604,7 @@ async function requestHostedGroupContextHandoffWithCryptoCache(input: {
           return unavailableAdmission("request_conflict");
         }
         return {
-          mailboxWake: {
-            expectedUserId: preparedSelection.targetRuntimeMemberId,
-            mailboxItemId: append.item.id,
-          },
+          mailboxWake: committedHostedMailboxWake(append.item, preparedSelection.targetRuntimeMemberId),
           result: {
             status: "accepted",
             targetLabel: authority.targetLabel,
@@ -838,10 +834,7 @@ export async function requestHostedGroupMemberAssistantAsk(input: {
     }
 
     return {
-      mailboxWake: {
-        expectedUserId: authority.targetMemberId,
-        mailboxItemId: requestId,
-      },
+      mailboxWake: committedHostedMailboxWake(append.item, authority.targetMemberId),
       result: { status: "accepted" },
     };
   });

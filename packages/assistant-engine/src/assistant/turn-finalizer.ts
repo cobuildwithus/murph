@@ -18,7 +18,7 @@ import {
 import { buildCodexResumeState, type TranscriptSeenThrough } from '@murphai/operator-config/assistant/codex-resume-state'
 import {
   advanceBookmarkOverOwnEntries,
-  findEntriesAfterBookmark,
+  readTranscriptTailAtBookmark,
 } from './transcript-bookmark.js'
 import {
   doesAssistantResumeBindingMatchRoute,
@@ -512,8 +512,6 @@ async function resolveAssistantGeneratedImageDeliveryTranscriptEntries(input: {
     }))
 }
 
-const ASSISTANT_TURN_BOOKMARK_TAIL_BYTES = 128 * 1024
-
 // Only a completed provider turn carries a planning boundary. Failed outcomes
 // do not, so their bookmark is never advanced.
 async function walkCompletedTurnBookmark(input: {
@@ -526,23 +524,13 @@ async function walkCompletedTurnBookmark(input: {
   if (input.boundary === undefined || input.action !== 'persist-from-provider-turn') {
     return undefined
   }
-  // When the planning boundary sits in the recent suffix of the transcript,
-  // searching backwards from the tail finds the exact same last match without
-  // reading or schema-parsing earlier session history.
-  if (input.boundary !== 'start' && input.listTailEntries) {
-    const tailEntries = await input.listTailEntries(ASSISTANT_TURN_BOOKMARK_TAIL_BYTES)
-    if (findEntriesAfterBookmark(tailEntries, input.boundary) !== null) {
-      return advanceBookmarkOverOwnEntries({
-        boundary: input.boundary,
-        ownEntries: input.ownEntries,
-        entries: tailEntries,
-      })
-    }
-  }
+  const tail = input.listTailEntries
+    ? await readTranscriptTailAtBookmark(input.boundary, input.listTailEntries)
+    : null
   return advanceBookmarkOverOwnEntries({
     boundary: input.boundary,
     ownEntries: input.ownEntries,
-    entries: await input.listEntries(),
+    entries: tail ?? await input.listEntries(),
   })
 }
 

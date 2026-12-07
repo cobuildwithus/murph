@@ -148,8 +148,10 @@ function makeOperations(root: PrismaClient, client: Client, inTransaction: boole
     },
     deleteMany: async ({ model, where }) => {
       const records = await readRecords(client, requireAuthModel(model), where);
+      if (!records.length) return 0;
       return commit(async (tx) => {
-        for (const record of records) await deleteRecord(tx, record);
+        const deleted = await tx.hostedAuthRecord.deleteMany({ where: { OR: records.map(({ row }) => exactRow(row)) } });
+        if (deleted.count !== records.length) throw new AuthRecordChangedError();
         return records.length;
       });
     },

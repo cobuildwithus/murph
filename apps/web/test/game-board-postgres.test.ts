@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hostedVaultShareProjectionKindToScope, buildHostedVaultShareProjectionScopeKey, resolveHostedVaultShareDataSource, type HostedVaultShareFixedProjectionKind } from "@murphai/hosted-execution/vault-share";
 
-const mocks = vi.hoisted(() => ({ audience: vi.fn(), route: vi.fn(), wake: vi.fn(), afterDecrypt: vi.fn(), decrypt: vi.fn() }));
+const mocks = vi.hoisted(() => ({ afterResponse: vi.fn(), audience: vi.fn(), route: vi.fn(), wake: vi.fn(), afterDecrypt: vi.fn(), decrypt: vi.fn() }));
 vi.mock("@/src/lib/game/chat-membership", async original => ({
   ...await original<typeof import("@/src/lib/game/chat-membership")>(), readGameChatAudience: mocks.audience,
 }));
@@ -10,6 +10,7 @@ vi.mock("@/src/lib/hosted-routing/thread-route-store", async original => ({
   ...await original<typeof import("@/src/lib/hosted-routing/thread-route-store")>(), readHostedThreadRouteByThreadIdentity: mocks.route,
 }));
 vi.mock("@/src/lib/hosted-mailbox/runtime-access", () => ({ hasHostedRuntimeActiveAccess: vi.fn().mockResolvedValue(true) }));
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.afterResponse }));
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedMailboxAppendRuntime: mocks.wake }));
 vi.mock("@/src/lib/hosted-vault-share/projection-snapshot", async original => {
   const actual = await original<typeof import("@/src/lib/hosted-vault-share/projection-snapshot")>();
@@ -32,7 +33,7 @@ import { serializeHostedNativeSessionToken } from "@/src/lib/better-auth/transpo
 import { prepareExtendedProfile } from "@/src/lib/health-profile/profile";
 import { requireGameMemberAuth } from "@/src/lib/game/http/auth";
 import { profileFactorLookupKeys } from "@/src/lib/hosted-onboarding/contact-privacy-core";
-import { readProfilePairBoard, readPairBoard, savePairBoardSharing as saveSharing } from "@/src/lib/game/board";
+import { prepareProfilePairBoard, readPairBoard, savePairBoardSharing as saveSharing } from "@/src/lib/game/board";
 import { addHostedGroupPairBoardSharingTx, readHostedGroupBoardData, leaveHostedGroupMemberTx } from "@/src/lib/hosted-groups/group-store";
 import { hasHostedRuntimeActiveAccess } from "@/src/lib/hosted-mailbox/runtime-access";
 import { recordHostedConsentGrant, revokeHostedConsentScope, buildCurrentHostedConsentDocumentVersions } from "@/src/lib/legal/consent";
@@ -131,7 +132,7 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
   it("reads bedtime only through the exact sleep-times grant and rechecks it after decrypting", async () => {
     const f = await fixture(true);
     await f.share(f.b, "sleep-duration-days.v0", true);
-    const read = async () => (await readProfilePairBoard(f.a, f.b, true))?.sleepTimes;
+    const read = async () => (await (await prepareProfilePairBoard(f.a, f.b, true))?.read())?.sleepTimes;
     expect(await read()).toMatchObject({ state: "not_granted", records: [] });
     const id = await f.share(f.b, "sleep-times.v0");
     expect(await read()).toMatchObject({ state: "pending", records: [] });
@@ -144,7 +145,7 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
       recordKey: date, occurredAt: date + "T00:00:00.000Z" }] });
     await db.hostedVaultShare.update({ where: { id }, data: { projectionSnapshotCiphertext: ciphertext } });
     expect(await read()).toMatchObject({ state: "available", records: [{ data: { date } }] });
-    const before = await readProfilePairBoard(f.a, f.b, true);
+    const before = await prepareProfilePairBoard(f.a, f.b, true);
     await db.hostedVaultShare.update({ where: { id }, data: { status: "revoked" } });
     expect(await db.$transaction(tx => before!.atDisclosure(tx))).toMatchObject({ sleepTimes: { state: "not_granted", records: [] } });
     await db.hostedVaultShare.update({ where: { id }, data: { status: "granted" } });
@@ -295,6 +296,8 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(board?.myShares).toEqual(["restingHeartRate", "sleep", "steps", "vo2Max"]);
     expect(board?.people[0].numbers.steps).toEqual({ state: "pending" });
     expect(board?.people[1].numbers.steps.state).toBe("available");
+    expect(mocks.afterResponse).toHaveBeenCalled();
+    await mocks.afterResponse.mock.calls.at(-1)![0]();
     expect(mocks.wake).toHaveBeenCalled();
     for (const kind of ["resting-heart-rate-days.v0", "sleep-duration-days.v0", "steps-days.v0", "vo2-max-days.v0"] as const) await f.share(f.a, kind, true);
     const read = await f.read();

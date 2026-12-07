@@ -859,6 +859,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         fetchImpl: fetchMock as typeof fetch,
       });
       const failure = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.length,
         encryptedObjectSha256: ref.archive.encryptedObjectSha256,
         objectKey: ref.objectKey,
@@ -907,6 +908,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         workspaceCheckpointBridge: { readCurrentLease: () => { throw error; } },
       });
       const failure = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(Uint8Array.of(1)).digest("hex"),
         encryptedByteSize: 1,
         encryptedObjectSha256: ref.archive.encryptedObjectSha256,
         objectKey: ref.objectKey,
@@ -961,6 +963,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const timings = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1036,6 +1039,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
       const platform = buildTestHostedExecutionRuntimePlatform({ boundUserId: "member_123", fetchImpl: fetchMock as typeof fetch });
       await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({ sourceFilePath, objectKey: ref.objectKey,
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         snapshotId: ref.snapshotId, encryptedByteSize: encryptedBytes.length, encryptedObjectSha256: ref.archive.encryptedObjectSha256 });
       await platform.workspaceSnapshotPort!.completeSnapshotSession({ ref, checkpointRequest: createWorkspaceSnapshotCheckpointRequest(ref) });
       expect(completion).toMatchObject({ managedPart: { uploadId: "synthetic-upload", etag: '"synthetic-part-etag"' } });
@@ -1083,6 +1087,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1188,6 +1193,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1271,6 +1277,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1331,6 +1338,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1399,6 +1407,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1452,6 +1461,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1516,6 +1526,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1588,6 +1599,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1629,6 +1641,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1671,6 +1684,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1706,6 +1720,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1767,6 +1782,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1816,6 +1832,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1872,6 +1889,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1931,6 +1949,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1989,6 +2008,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2057,6 +2077,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2114,6 +2135,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2192,6 +2214,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2265,6 +2288,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2331,6 +2355,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2394,6 +2419,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2455,6 +2481,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,

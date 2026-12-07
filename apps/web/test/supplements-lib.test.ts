@@ -1847,7 +1847,7 @@ describe("supplements query helpers", () => {
       contaminants: emptyContaminants,
     });
     expect(calls[0]?.text).toContain("off_market = false");
-    expect(calls[0]?.values).toEqual(["82118", false]);
+    expect(calls[0]?.values).toEqual([["82118"], false]);
     expect(calls[1]?.text).toContain("product_tests.supplement_id");
     expect(calls[1]?.values).toEqual([["82118"], ["82118"]]);
   });
@@ -1893,7 +1893,7 @@ describe("supplements query helpers", () => {
     });
     expect(calls).toHaveLength(2);
     expect(calls[0]?.text).toContain("FROM supplements");
-    expect(calls[0]?.text).toContain("id = $1");
+    expect(calls[0]?.text).toContain("id = ANY($1::text[])");
     expect(calls[0]?.text).toContain(productTestSourceDataOriginFilter);
     expect(calls[0]?.text).not.toContain(
       "murph_product_test_legacy_source_backed_origin",
@@ -1902,7 +1902,7 @@ describe("supplements query helpers", () => {
     expect(calls[0]?.text).not.toContain("supplement_external_labels");
     expect(calls[0]?.text).not.toContain("matched_dsld_id");
     expect(calls[0]?.values).toEqual([
-      "dailymed:00446e6a-875c-4d46-9e13-a146c5fe7a64",
+      ["dailymed:00446e6a-875c-4d46-9e13-a146c5fe7a64"],
       false,
     ]);
   });
@@ -1927,7 +1927,7 @@ describe("supplements query helpers", () => {
     })).resolves.toBeNull();
 
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.values).toEqual(["life-extension:product-1", false]);
+    expect(calls[0]?.values).toEqual([["life-extension:product-1"], false]);
   });
 
   it("normalizes UPC digits, checks leading-zero variants, and orders matches deterministically", async () => {

@@ -3,11 +3,11 @@ import { GAME_IDEAS_MODEL } from "../game/ideas/writer";
 import { decideHealthActivityKind } from "./activity-kind";
 import type { RecordedActivityKind } from "./engine/types";
 
-const { post, consume, findUnique, createMany } = vi.hoisted(() => ({
-  post: vi.fn(), consume: vi.fn(), findUnique: vi.fn(), createMany: vi.fn(),
+const { post, consume, findUnique, createManyAndReturn } = vi.hoisted(() => ({
+  post: vi.fn(), consume: vi.fn(), findUnique: vi.fn(), createManyAndReturn: vi.fn(),
 }));
 vi.mock("openai", () => ({ default: class { post = post; } }));
-vi.mock("../prisma", () => ({ getPrisma: () => ({ healthActivityKindDecision: { findUnique, createMany } }) }));
+vi.mock("../prisma", () => ({ getPrisma: () => ({ healthActivityKindDecision: { findUnique, createManyAndReturn } }) }));
 vi.mock("../better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
 
 const kinds = ["run", "walk", "hike", "ride", "sauna", "cold_plunge", "lift", "other"] as const;
@@ -30,8 +30,10 @@ beforeEach(() => {
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", "v2:" + Buffer.alloc(32, 57).toString("base64"));
   const rows = new Map<string, { kind: RecordedActivityKind; route: boolean; timer: boolean }>();
   findUnique.mockImplementation(async ({ where }) => rows.get(where.key) ?? null);
-  createMany.mockImplementation(async ({ data }) => {
-    if (!rows.has(data.key)) rows.set(data.key, data);
+  createManyAndReturn.mockImplementation(async ({ data }) => {
+    if (rows.has(data.key)) return [];
+    rows.set(data.key, data);
+    return [data];
   });
   consume.mockResolvedValue({ allowed: true, retryAfter: 0 });
 });
@@ -45,6 +47,7 @@ it("sends only the admitted name in three question instructions", async () => {
   const name = "Forest hike";
   post.mockResolvedValue({ model: GAME_IDEAS_MODEL, usage: {}, answers: answers("walk", 0.6, 0.2) });
   await decide(name);
+  expect(findUnique).toHaveBeenCalledTimes(1);
   expect(consume).toHaveBeenCalledExactlyOnceWith(`health-activity-kind:member:${memberId}`, { max: 30, window: 86_400 });
   expect(post).toHaveBeenCalledExactlyOnceWith("/decisions", {
     maxRetries: 0, timeout: 3_000, signal: expect.any(AbortSignal),
@@ -82,7 +85,7 @@ it("reuses a normalized opaque key across members", async () => {
   post.mockResolvedValue({ answers: answers("hike", 1, 0) });
   const name = "Ｆorest hike";
   expect(await decide(name)).toEqual({ name, kind: "hike", timer: false, decided: true });
-  const [{ data, skipDuplicates }] = createMany.mock.calls[0];
+  const [{ data, skipDuplicates }] = createManyAndReturn.mock.calls[0];
   expect(skipDuplicates).toBe(true);
   expect(data).toEqual({ key: expect.stringMatching(/^name:v2:v2:[A-Za-z0-9_-]{43}$/u), kind: "hike", route: true, timer: false });
   // The kind is a closed value; the key carries no part of the name or the member.
@@ -91,15 +94,15 @@ it("reuses a normalized opaque key across members", async () => {
     signal: new AbortController().signal })).toEqual({ name: "FOREST HIKE", kind: "hike", timer: false, decided: true });
   expect(post).toHaveBeenCalledTimes(1);
   expect(consume).toHaveBeenCalledTimes(1);
-  expect(createMany).toHaveBeenCalledTimes(1);
+  expect(createManyAndReturn).toHaveBeenCalledTimes(1);
 });
 
 it("uses the winning stored answer when another request inserts first", async () => {
   findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ kind: "sauna", route: false, timer: false });
-  createMany.mockResolvedValueOnce({ count: 0 });
+  createManyAndReturn.mockResolvedValueOnce([]);
   post.mockResolvedValue({ answers: answers("other", 0, 0) });
   expect(await decide("Heat session")).toEqual({ name: "Heat session", kind: "sauna", timer: true, decided: true });
-  expect(createMany).toHaveBeenCalledWith({ data: expect.objectContaining({ kind: "other" }), skipDuplicates: true });
+  expect(createManyAndReturn).toHaveBeenCalledWith({ data: expect.objectContaining({ kind: "other" }), select: { kind: true, route: true, timer: true }, skipDuplicates: true });
 });
 
 const [route, choice, timer] = answers("walk", 0.8, 0);
@@ -118,7 +121,7 @@ it.each([
 ])("returns an uncached fallback on %s", async (_case, payload) => {
   post.mockResolvedValueOnce(payload).mockResolvedValueOnce({ answers: answers("walk", 1, 0) });
   expect(await decide("Trail loop")).toEqual(fallback("Trail loop"));
-  expect(createMany).not.toHaveBeenCalled();
+  expect(createManyAndReturn).not.toHaveBeenCalled();
   expect(await decide("Trail loop")).toMatchObject({ kind: "walk", decided: true });
 });
 
@@ -134,13 +137,13 @@ it.each(["request", "deadline"])("honors the %s abort signal before caching", as
   expect(await decideHealthActivityKind({ name, memberId, signal: request.signal })).toEqual(fallback(name));
   expect(post.mock.calls[0][1].signal.aborted).toBe(true);
   expect(timeout).toHaveBeenCalledWith(3_000);
-  expect(createMany).not.toHaveBeenCalled();
+  expect(createManyAndReturn).not.toHaveBeenCalled();
 });
 
 it("falls back when the provider fails", async () => {
   post.mockRejectedValue(new Error("fixture service failure"));
   expect(await decide("Stretch")).toEqual(fallback("Stretch"));
-  expect(createMany).not.toHaveBeenCalled();
+  expect(createManyAndReturn).not.toHaveBeenCalled();
 });
 
 it.each([["false", "fixture-key"], ["true", ""]])("skips lookup, budget and provider when disabled or unconfigured", async (flag, key) => {
@@ -156,5 +159,5 @@ it("skips the provider and storage write when the daily budget is used up", asyn
   consume.mockResolvedValue({ allowed: false, retryAfter: 50 });
   expect(await decide("Rowing")).toEqual(fallback("Rowing"));
   expect(post).not.toHaveBeenCalled();
-  expect(createMany).not.toHaveBeenCalled();
+  expect(createManyAndReturn).not.toHaveBeenCalled();
 });

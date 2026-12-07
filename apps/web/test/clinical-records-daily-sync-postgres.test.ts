@@ -451,6 +451,10 @@ describe.skipIf(!enabled)("daily clinical admission PostgreSQL", () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(openWindow);
       vi.spyOn(callbackAuth, "requireHostedCloudflareCallbackRequest").mockResolvedValue(f.memberId);
+      vi.spyOn(callbackAuth, "requireHostedCloudflareCallbackJsonRequest").mockImplementation(async (request) => ({
+        payload: await request.json(),
+        userId: f.memberId,
+      }));
       const turnId = "turn_" + "3".repeat(32);
       await client.$transaction(tx =>
         bindClinicalRepliesToSnapshotTx(tx, f.memberId, "synthetic-saved-reply", [{ runId: f.pointer.runId, turnId }]));
@@ -514,6 +518,10 @@ describe.skipIf(!enabled)("daily clinical admission PostgreSQL", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.spyOn(callbackAuth, "requireHostedCloudflareCallbackRequest").mockResolvedValue(f.memberId);
+      vi.spyOn(callbackAuth, "requireHostedCloudflareCallbackJsonRequest").mockImplementation(async (request) => ({
+        payload: await request.json(),
+        userId: f.memberId,
+      }));
       const turnId = "turn_" + "f".repeat(32);
       const auth = async (runId: string) => (await authorizeEgress(new Request("https://web.example.test", {
         method: "POST", body: JSON.stringify({ idempotencyKey: clinicalChangeDeliveryKey(runId) + ":" + turnId,

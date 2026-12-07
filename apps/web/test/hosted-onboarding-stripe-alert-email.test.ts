@@ -11,6 +11,7 @@ vi.mock("next/server", () => ({
 import {
   buildHostedStripeOperationCorrelationId,
   sendHostedStripeMissedWebhookAlert,
+  sendHostedStripeMissedWebhookBatchAlert,
   sendHostedStripeWebhookSubscriptionAlert,
   sendHostedStripeOperationFailureAlert,
   sendHostedStripePaymentFailureEventAlert,
@@ -249,6 +250,44 @@ describe("hosted Stripe alert email", () => {
       "error code: HOSTED_STRIPE_EVENT_RETRIEVE_RETRY_REQUIRED",
     );
     expect(sendEmail.mock.calls[0]?.[0].text).toContain("mode: test");
+  });
+
+  it("sends one email for every event a backfill pass pulled, keyed to that exact set", async () => {
+    const sendEmail = createSendEmailMock();
+    const events = [
+      ...Array.from({ length: 21 }, (_, index) => ({
+        id: `evt_batch_${String(index).padStart(2, "0")}`,
+        type: "invoice.paid",
+      })),
+      { id: "evt_batch_schedule", type: "subscription_schedule.released" },
+    ];
+
+    await expect(sendHostedStripeMissedWebhookBatchAlert({
+      env: ALERT_ENV,
+      events,
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("sent");
+    // The same set in another order is the same email.
+    await sendHostedStripeMissedWebhookBatchAlert({
+      env: ALERT_ENV,
+      events: [...events].reverse(),
+      livemode: true,
+      sendEmail,
+    });
+
+    const [first, second] = sendEmail.mock.calls.map(([call]) => call);
+    expect(first).toMatchObject({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/missed-webhook\/[a-f0-9]{64}$/u),
+      subject: "Murph pulled 22 Stripe events its webhook missed",
+      to: ["operator@example.com"],
+    });
+    expect(second?.idempotencyKey).toBe(first?.idempotencyKey);
+    expect(first?.text).toContain("- invoice.paid: 21");
+    expect(first?.text).toContain("- subscription_schedule.released: 1");
+    expect(first?.text).toContain("- evt_batch_00");
+    expect(first?.text).toContain("- and 2 more");
+    expect(first?.text).toContain("signing secret");
   });
 
   it("tells the operator a payment event was pulled because its webhook never arrived", async () => {

@@ -76,7 +76,7 @@ describe('assistant auto-reply exact route state', () => {
     expect((await stat(routesDirectory)).mode & 0o777).toBe(0o700)
     expect((await stat(paths.turnsDirectory)).mode & 0o777).toBe(0o700)
     expect((await stat(routePath)).mode & 0o777).toBe(0o600)
-    expect((await readdir(paths.assistantStateRoot)).sort()).toEqual(['auto-reply', 'journals', 'receipts'])
+    expect((await readdir(paths.assistantStateRoot)).sort()).toEqual(['auto-reply', 'receipts'])
   })
 
   it.each(['routes', 'receipts'] as const)(

@@ -252,6 +252,7 @@ export async function scanAssistantAutomationOnce(input: {
       ? await input.operationScope.runAutoReplyGroup({
           executionContext: input.executionContext,
           inputIds: context.inputIds,
+          inputEvents: context.items.map((item) => item.inputCandidate!.event),
           operation: processGroup,
           providerStartCriticalPath: groupProviderStartCriticalPath,
           turnEnvironment: input.turnEnvironment ?? null,

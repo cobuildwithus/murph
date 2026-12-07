@@ -13,8 +13,8 @@ export function newPrivateImageKey() {
   return `x/${randomUUID()}`;
 }
 
-function control() {
-  const client = readHostedExecutionControlClientIfConfigured();
+function control(timeoutMs?: number) {
+  const client = readHostedExecutionControlClientIfConfigured(timeoutMs);
   if (!client) throw gameMediaUnavailable();
   return client;
 }
@@ -42,9 +42,9 @@ export function assertImageDeliveryURL(value: string) {
     || !url.searchParams.get("sig") || !url.searchParams.get("exp")) throw new Error("Game image delivery URL is invalid.");
 }
 
-export async function signedPrivateImage(owner: string, key: string, variant: PrivateImageVariant) {
+export async function signedPrivateImage(owner: string, key: string, variant: PrivateImageVariant, timeoutMs?: number) {
   try {
-    const delivery = await control().privateImageDelivery({ userId: owner, mediaId: key, variant });
+    const delivery = await control(timeoutMs).privateImageDelivery({ userId: owner, mediaId: key, variant });
     if (delivery) assertImageDeliveryURL(delivery.url);
     return delivery;
   } catch {
