@@ -1636,7 +1636,8 @@ with a compatible build. No production activation or rollback is implied by a PR
   version Murph parses, the cron adds it to Murph's existing subscription
   itself (Stripe `enabled_events`, the Linq subscription's events and version,
   Telegram `allowed_updates`) with the production credentials it already has,
-  reads again, and emails only what remains, with what it tried. A deploy that
+  reads again, and emails only what remains, with what it tried; a credential
+  that cannot write webhook settings gets an email naming the failed write. A deploy that
   lists a new type is therefore subscribed within one pass, with no manual
   step. It never removes a type a subscription names, sends nothing when
   nothing is missing, and never creates an endpoint or points one elsewhere,

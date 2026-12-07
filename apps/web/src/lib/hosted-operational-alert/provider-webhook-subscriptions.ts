@@ -293,12 +293,17 @@ export async function repairProviderWebhookSubscription(
   try {
     repair = await adapter.sync({ env: input.env });
   } catch (error) {
-    repair = `Adding them failed: ${describeProviderWebhookError(error)}.`;
+    repair = `Adding them failed: ${describeProviderWebhookError(error)}. Add them in ${adapter.provider}'s webhook settings, or give its production credential webhook write access; this clears on the next check.`;
   }
   const remaining = await checkProviderWebhookSubscription(adapter, input) ?? [];
+  // The audit trail for a production write: what was missing and what is left.
   logHostedOnboardingDiagnostic("hosted-operational-alert.provider-webhook-subscription", {
     kind: remaining.length === 0 ? "repaired" : "repair_incomplete",
+    missingTypeCount: problems.reduce((count, problem) => count + (problem.kind === "missing_types" ? problem.types.length : 0), 0),
     provider: adapter.provider,
+    remainingProblemCount: remaining.length,
+    versionUnpinned: problems.some((problem) => problem.kind === "wrong_version"),
+    ...(remaining.length === 0 ? {} : { reason: repair }),
   });
   return { problems: remaining, repair };
 }

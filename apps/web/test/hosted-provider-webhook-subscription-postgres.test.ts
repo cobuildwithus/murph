@@ -30,7 +30,7 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
   let stripeProblems: ProviderWebhookProblem[] = [];
   let telegramCheck: ProviderWebhookAdapter["check"] = async () => [];
   let linqSync: ProviderWebhookAdapter["sync"] = async () => "unused";
-  // Stripe's key cannot write webhook endpoints, so its gap stays for a person.
+  // In this run Stripe's key cannot write webhook endpoints, so its gap stays for a person.
   const stripeSync = vi.fn<ProviderWebhookAdapter["sync"]>(async () => {
     throw Object.assign(new Error("Synthetic missing write access."), { name: "StripePermissionError", statusCode: 403 });
   });
@@ -72,7 +72,7 @@ describe.skipIf(!enabled)("provider webhook subscription monitor in PostgreSQL",
     expect(stripeAlert?.text.split("\n")).toEqual([
       "Murph may be missing Stripe webhooks it acts on.",
       "Stripe: the webhook lacks 4 types Murph acts on: payment_intent.canceled, payment_intent.payment_failed, payment_intent.processing, payment_intent.succeeded.",
-      "Murph tried to fix this itself: Adding them failed: StripePermissionError (HTTP 403).",
+      "Murph tried to fix this itself: Adding them failed: StripePermissionError (HTTP 403). Add them in Stripe's webhook settings, or give its production credential webhook write access; this clears on the next check.",
       `Checked ${NOW.toISOString()}.`,
     ]);
     expect(sent().find((message) => message.subject.includes("Telegram"))?.text)

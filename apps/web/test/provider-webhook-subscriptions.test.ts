@@ -47,6 +47,7 @@ import {
   repairProviderWebhookSubscription,
   type ProviderWebhookAdapter,
   type ProviderWebhookEnv,
+  type ProviderWebhookProblem,
   type ProviderWebhookProvider,
 } from "@/src/lib/hosted-operational-alert/provider-webhook-subscriptions";
 
@@ -305,7 +306,7 @@ describe("Telegram adapter", () => {
       .mockResolvedValueOnce({ ok: true, result: true });
     await expect(sync("Telegram")).resolves.toBe("Added the missing code-owned update types to the webhook.");
     expect(probe).toHaveBeenCalledExactlyOnceWith(WEBHOOK_URL, expect.objectContaining({
-      body: "", headers: { "x-telegram-bot-api-secret-token": "telegram-secret" }, method: "POST",
+      body: "", headers: { "x-telegram-bot-api-secret-token": "telegram-secret" }, method: "POST", redirect: "manual",
     }));
     expect(mocks.callHostedTelegramApi).toHaveBeenLastCalledWith({
       body: {
@@ -430,7 +431,7 @@ describe("checkProviderWebhookSubscription", () => {
 });
 
 describe("repairProviderWebhookSubscription", () => {
-  const MISSING = [{ kind: "missing_types", provider: "Stripe", types: ["payment_intent.succeeded"] }] as const;
+  const MISSING: ProviderWebhookProblem[] = [{ kind: "missing_types", provider: "Stripe", types: ["payment_intent.succeeded"] }];
   const fake = (check: ProviderWebhookAdapter["check"], sync: ProviderWebhookAdapter["sync"]): ProviderWebhookAdapter =>
     ({ check, provider: "Stripe", sync });
 
@@ -444,17 +445,21 @@ describe("repairProviderWebhookSubscription", () => {
     expect(syncSpy).toHaveBeenCalledExactlyOnceWith({ env: ENV });
     expect(mocks.logHostedOnboardingDiagnostic).toHaveBeenCalledExactlyOnceWith(
       "hosted-operational-alert.provider-webhook-subscription",
-      { kind: "repaired", provider: "Stripe" },
+      { kind: "repaired", missingTypeCount: 1, provider: "Stripe", remainingProblemCount: 0, versionUnpinned: false },
     );
   });
 
   it("leaves a missing endpoint and an unconfigured or healthy provider alone", async () => {
     const syncSpy = vi.fn(async () => "unused");
-    const noEndpoint = [{ kind: "no_endpoint", provider: "Stripe", target: "/api/hosted-onboarding/stripe/webhook" }] as const;
+    const noEndpoint: ProviderWebhookProblem[] = [{ kind: "no_endpoint", provider: "Stripe", target: "/api/hosted-onboarding/stripe/webhook" }];
     await expect(repairProviderWebhookSubscription(fake(async () => [...noEndpoint], syncSpy), { env: ENV }))
       .resolves.toEqual({ problems: noEndpoint, repair: null });
     await expect(repairProviderWebhookSubscription(fake(async () => [], syncSpy), { env: ENV }))
       .resolves.toEqual({ problems: [], repair: null });
+    // A fixable gap beside one only a person can fix is left whole for the person.
+    const mixed = [...noEndpoint, ...MISSING];
+    await expect(repairProviderWebhookSubscription(fake(async () => mixed, syncSpy), { env: ENV }))
+      .resolves.toEqual({ problems: mixed, repair: null });
     await expect(repairProviderWebhookSubscription(fake(async () => null, syncSpy), { env: ENV })).resolves.toBeNull();
     expect(syncSpy).not.toHaveBeenCalled();
   });
@@ -463,13 +468,11 @@ describe("repairProviderWebhookSubscription", () => {
     const failing = fake(async () => [...MISSING], async () => {
       throw Object.assign(new Error("This API key lacks webhook endpoint write access."), { name: "StripePermissionError", statusCode: 403 });
     });
-    await expect(repairProviderWebhookSubscription(failing, { env: ENV })).resolves.toEqual({
-      problems: MISSING,
-      repair: "Adding them failed: StripePermissionError (HTTP 403).",
-    });
+    const repair = "Adding them failed: StripePermissionError (HTTP 403). Add them in Stripe's webhook settings, or give its production credential webhook write access; this clears on the next check.";
+    await expect(repairProviderWebhookSubscription(failing, { env: ENV })).resolves.toEqual({ problems: MISSING, repair });
     expect(mocks.logHostedOnboardingDiagnostic).toHaveBeenCalledExactlyOnceWith(
       "hosted-operational-alert.provider-webhook-subscription",
-      { kind: "repair_incomplete", provider: "Stripe" },
+      { kind: "repair_incomplete", missingTypeCount: 1, provider: "Stripe", reason: repair, remainingProblemCount: 1, versionUnpinned: false },
     );
   });
 
