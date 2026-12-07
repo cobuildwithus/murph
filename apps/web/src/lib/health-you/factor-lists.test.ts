@@ -500,18 +500,18 @@ it("leaves a joint answer unpriced when no healthy choice keeps the member's hou
   expect(costOf(member("quarterly_shared"), member("weekly_shared"))).toBe(0.3);
   expect(visits("weekly_shared")).toMatchObject({ list: "healthy", gain: null });
   // The bar moves by the visits question alone, so its end labels are that question's answers. Two steps
-  // carry each answer. Under the dot only the first is written that way: the second writes the whole
-  // answer, so a member on a near step never reads the healthy step's words.
+  // carry each answer. Under the dot the whole answer is written, as the row writes it, so a member never reads
+  // an end label's words for another step.
   const shared = visits("weekly_shared"), alone = visits("weekly_alone");
-  expect(shared.bar).toMatchObject({ stepped: true, youText: "Once a week", labels: [{ text: "Every day" }, { text: "Never" }] });
+  expect(shared.bar).toMatchObject({ stepped: true, youText: shared.value, labels: [{ text: "Every day" }, { text: "Never" }] });
   expect(alone.value).toBe("Once a week, living alone");
   expect(alone.bar).toMatchObject({ youText: "Once a week, living alone", labels: [{ text: "Every day" }, { text: "Never" }] });
   expect(alone.bar!.you).toBeGreaterThan(shared.bar!.you);
-  expect(visits("daily_shared")).toMatchObject({ list: "healthy", bar: { youText: "Every day" } });
-  expect(visits("daily_alone")).toMatchObject({ list: "needsWork", bar: { youText: "Every day, living alone" } });
-  expect(visits("several_shared").bar!.youText).toBe("2 to 4 times a week");
-  expect(visits("never_shared").bar!.youText).toBe("Never");
-  expect(visits("never_alone").bar!.youText).toBe("Never, living alone");
+  for (const answer of ["daily_shared", "daily_alone", "several_shared", "never_shared", "never_alone"]) {
+    const row = visits(answer);
+    expect(row.bar!.youText, answer).toBe(row.value);
+  }
+  expect(visits("daily_shared")).toMatchObject({ list: "healthy", bar: { youText: "Every day, living with others" } });
 });
 
 it("prices a creatinine result with the filtration worked out from it and shows those years once", () => {

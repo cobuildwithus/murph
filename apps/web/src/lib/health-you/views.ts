@@ -638,8 +638,8 @@ function barText(k: string, row: Contribution, saved: SavedChoice | undefined, w
  * - a number cut to the text of a label it does not equal is written whole ("10,960" beside "11k");
  * - two numbers that round to one text are both written with as many more decimals as tell them apart
  *   ("4.23" beside "4.21", "4.214" beside "4.21"), so the two texts also read in the order they sit;
- * - a joint answer on any step but the first that carries its first answer is written whole ("Every day,
- *   living alone"), so a member on a near step is never shown the healthy step's words.
+ * - a joint answer is written whole under its dot ("Every day, living alone"), so a member never reads an end
+ *   label's words for another step.
  */
 function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined, places = onePlace) {
   const w = writers(places);
@@ -666,10 +666,9 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined, 
       }
       return text;
     },
-    you(scale: FactorScale) {
-      const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
-      const joint = firstAnswer(k, now.value);
-      if (joint) return joint.steps.some(code => at(code) < at(now.value)) ? whole : own;
+    you() {
+      // A joint answer is written whole, so the member never reads an end label's words for another step.
+      if (firstAnswer(k, now.value)) return whole;
       return decimals ? barText(k, now, saved, w.finer(decimals)) : cut ? whole : own;
     },
   };
@@ -728,7 +727,7 @@ function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | 
   const now = current.rows[k], limits = lab && labLimits(lab), texts = barTexts(k, now, input.answers?.get(k), placesFor(lab));
   const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, texts.limit), limits);
   if (!scale?.lab || !scale.bar) return null;
-  return { scale, bar: { ...scale.bar, you: scale.read(now)!.at, youText: texts.you(scale) },
+  return { scale, bar: { ...scale.bar, you: scale.read(now)!.at, youText: texts.you() },
     better: (before: Earlier) => labMove(k, input, scale, now, before, lab!) };
 }
 
@@ -780,7 +779,7 @@ function drawnBar(scale: FactorScale | null, at: number | undefined, list: "heal
   if (labFlagged && barAgrees(scale.bar, at, "healthy")) return null;
   const { priced } = scale;
   if (priced && ((list === "needsWork" && !severityAgrees(scale.bar, at, years)) || !own(priced))) return null;
-  return { ...scale.bar, you: at, youText: texts.you(scale) };
+  return { ...scale.bar, you: at, youText: texts.you() };
 }
 
 /**

@@ -46,7 +46,6 @@ const KNOWN: Record<string, string> = {
   "rows.healthy-but-aging": "Model design, the other way: in the target band yet worse than average (former smoker, sleep).",
   "rows.healthy-but-aging:lab": "The same, for a lab row (low-normal HbA1c).",
   "rows.green-dot-costs-years": "The same rows: a green dot beside positive years.",
-  "bar.same-text-two-places": "A joint answer's bar writes only its first question's answer (views.ts barTexts you), the same word as an end label at another step.",
 };
 /** Accepted by the owner, or not a contradiction. */
 const BY_DESIGN: Record<string, string> = {
