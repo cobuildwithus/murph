@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -16,7 +16,6 @@ import {
 } from "@murphai/clinical-records";
 import { CLINICAL_RECEIPT_PROTOCOL } from "@murphai/clinical-records/retrieval-limits";
 import {
-  clinicalChangeRunRef,
   initializeVault,
   readClinicalPresentationAliases,
   validateVault,
@@ -28,10 +27,10 @@ import {
   readVaultTolerant,
 } from "@murphai/query";
 import {
-  classifyClinicalDuplicateRuns,
-  executeClinicalDuplicateRunCleanup,
-  pruneEmptyClinicalDuplicateBatchDirectories,
-  recheckClinicalDuplicateRunsUnderLocks,
+  chunkClinicalRawRetirement,
+  classifyClinicalRawRetirement,
+  recheckClinicalRawRetirementUnderLocks,
+  retireClinicalRawBatches,
 } from "@murphai/vault-usecases/clinical-duplicate-cleanup";
 import {
   enqueueClinicalEnrichment,
@@ -234,7 +233,7 @@ function pagePayloadForSlice(
 }
 
 describe("Epic fidelity fixture with real Epic retrieval planner", () => {
-  it("retires gens 2-6 across two Epic connections while preserving gen 1, gen 7 baseline, Apple witness, parity, repeat elision, and later Apple pairing", async () => {
+  it("retires unnamed duplicate pages across two Epic connections while preserving parity, repeat elision, and later Apple pairing", async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-epic-fidelity-"));
     tempRoots.push(vaultRoot);
     await initializeVault({ vaultRoot, timezone: "UTC", createdAt: "2020-01-01T00:00:00.000Z" });
@@ -426,45 +425,23 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
     tempRoots.push(controlVault);
     await cp(vaultRoot, controlVault, { recursive: true });
 
-    const classification = await classifyClinicalDuplicateRuns({ vaultRoot });
-    expect(classification.deferredRuns).toEqual([]);
-    expect(classification.eligibleRuns).toHaveLength(10);
-    expect(classification.eligibleRuns.map((run) => run.runId).sort()).toEqual([
-      "conn_epic_alpha_run_gen_2",
-      "conn_epic_alpha_run_gen_3",
-      "conn_epic_alpha_run_gen_4",
-      "conn_epic_alpha_run_gen_5",
-      "conn_epic_alpha_run_gen_6",
-      "conn_epic_beta_run_gen_2",
-      "conn_epic_beta_run_gen_3",
-      "conn_epic_beta_run_gen_4",
-      "conn_epic_beta_run_gen_5",
-      "conn_epic_beta_run_gen_6",
-    ]);
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retired = classification.retirableBatches.flatMap((batch) => batch.files.map((file) => file.relativePath));
+    expect(classification.unreadablePins).toBe(false);
+    // Every run here has bound receipts, so pages holding versioned resources stay; pages
+    // with none (empty windows, unversioned resources) go. Epic regenerates summary XML
+    // each day, so those bytes are unique and stay too.
+    expect(classification.retirableFileCount).toBe(36);
+    expect(classification.keptFileCounts).toEqual({ event_ref: 6, receipt_ref: 30, unproven_attachment: 12 });
+    expect(retired.every((file) => !file.includes("/attachments/"))).toBe(true);
+    expect(retired.some((file) => file.includes("_run_gen_7-"))).toBe(false);
 
-    expect(await recheckClinicalDuplicateRunsUnderLocks({ vaultRoot, classification })).toEqual(new Map());
-    for (const run of classification.eligibleRuns) {
-      const cleaned = await executeClinicalDuplicateRunCleanup({
-        vaultRoot,
-        run,
-      });
-      expect(cleaned.deletedFileCount).toBe(run.fileCount);
+    const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });
+    expect(rechecked).toEqual(classification.retirableBatches);
+    for (const batches of chunkClinicalRawRetirement(rechecked)) {
+      await retireClinicalRawBatches({ vaultRoot, batches, retiredAt: "2026-12-08T00:00:00.000Z" });
     }
-    await pruneEmptyClinicalDuplicateBatchDirectories(vaultRoot);
-
-    // Gen 1 & Gen 7 survive on both connections; gens 2..6 raw dirs & shards are gone
-    for (const conn of connections) {
-      const remaining = (await readdir(path.join(vaultRoot, "raw/clinical/fhir", conn.connectionId))).sort();
-      expect(remaining.some((d) => d.startsWith(`${conn.connectionId}_run_gen_1-`))).toBe(true);
-      expect(remaining.some((d) => d.startsWith(`${conn.connectionId}_run_gen_7-`))).toBe(true);
-      for (let g = 2; g <= 6; g += 1) {
-        const retiredId = `${conn.connectionId}_run_gen_${g}`;
-        expect(remaining.some((d) => d.startsWith(`${retiredId}-`))).toBe(false);
-        await expect(
-          stat(path.join(vaultRoot, "ledger/clinical-change-receipts", `${clinicalChangeRunRef(retiredId)}.jsonl`)),
-        ).rejects.toThrow();
-      }
-    }
+    for (const file of retired) await expect(stat(path.join(vaultRoot, file))).rejects.toThrow();
 
     // validateVault passes + entities, metrics, aliases, and normalized export content match control
     expect((await validateVault({ vaultRoot })).valid).toBe(true);

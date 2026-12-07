@@ -1,141 +1,101 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, rmdir, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 
 import {
   CLINICAL_DOCUMENT_MAX_BYTES,
   CLINICAL_RAW_MANIFEST_MAX_BYTES,
   CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
-  clinicalBoundedWindowEntries,
+  CLINICAL_RAW_RETIREMENT_FILENAME,
   clinicalFhirManifestPathSchema,
   clinicalRawManifestSchema,
   clinicalRawPathSchema,
-  clinicalSearchPageComparison,
-  indexClinicalSearchEntries,
-  type ClinicalDocumentAttachment,
-  type ClinicalFhirRetrievalSlice,
+  indexOriginalClinicalResources,
   type ClinicalRawManifest,
+  type ClinicalRawRetirement,
 } from "@murphai/clinical-records";
 import { collectEventRawReferencePaths } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import {
   applyCanonicalWriteBatch,
-  clinicalChangeRunRef,
-  inspectClinicalChangeReceiptShard,
-  listClinicalChangeReceiptRunRefs,
+  listClinicalReceiptRawReferences,
   listEventLedgerShardPaths,
   readEventLedgerShardRecords,
   resolveVaultPathOnDisk,
   safeStatAndHashVaultFile,
-  validateClinicalRawSnapshot,
-  walkVaultFiles,
   withCanonicalResourceLocks,
   withCanonicalWriteLock,
-  type ClinicalChangeReceiptShardInspection,
 } from "@murphai/core";
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 
-import {
-  CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES,
-  clinicalDocumentContentDigest,
-  hasClinicalDocumentContentDigest,
-} from "./clinical-document-content.ts";
+/**
+ * One-time retirement of duplicate pre-#5685 clinical raw files, one file at a time.
+ *
+ * Before #5685 every daily sync stored a full copy of the member's history. Each sync
+ * also wrote a few ledger revisions whose evidence names that day's files, so no whole
+ * run can go. Most files in a run are named by nothing, and the same content is kept
+ * in a later copy. Those files are retired: deleted, with a `retired.json` beside the
+ * batch manifest recording which listed files were removed on purpose.
+ */
 
-/** Fixed target cutoff: pre-#5685 SMART runs fetched before the repeat-elision runner went live. */
+/** Batches fetched before the repeat-elision runner went live are targets; later ones are never touched. */
 export const CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO = "2026-12-06T03:36:00.000Z";
 
-export const CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME = "duplicate-raw-cleanup.v1.json";
-export const CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME = "duplicate-raw-cleanup.dry-run.v1.json";
-export const CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME = "duplicate-raw-cleanup.attempt.v1.json";
+export const CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME = "clinical-raw-retirement.v1.json";
+export const CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME = "clinical-raw-retirement.dry-run.v1.json";
+export const CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME = "clinical-raw-retirement.attempt.v1.json";
+/** Markers of the earlier whole-run pass (#5700); the new pass removes them. */
+export const LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES = [
+  "duplicate-raw-cleanup.v1.json",
+  "duplicate-raw-cleanup.dry-run.v1.json",
+  "duplicate-raw-cleanup.attempt.v1.json",
+] as const;
 
-/** Thrown when classification yields cooperatively before completing. */
+/** Files retired per Core commit; keeps each audited write receipt small. */
+const MAX_FILES_PER_COMMIT = 400;
+
 export class ClinicalDuplicateCleanupYieldedError extends Error {
   readonly code = "CLINICAL_DUPLICATE_CLEANUP_YIELDED" as const;
 
   constructor() {
-    super("Clinical duplicate cleanup yielded before completion.");
+    super("Clinical duplicate raw cleanup yielded to incoming work.");
     this.name = "ClinicalDuplicateCleanupYieldedError";
   }
 }
 
-export type ClinicalDuplicatePermanentVetoReason =
-  | "invalid_run_shape"
-  | "missing_or_invalid_receipt"
-  | "durable_effects"
-  | "event_raw_ref_pinned"
-  | "witness_pinned"
-  | "locator_pinned"
-  | "external_predecessor_pinned"
-  | "bounded_window_unverifiable"
-  | "slice_not_covered"
-  | "attachment_not_covered"
-  | "binding_parent_uncovered";
+/** Why a manifest-listed file in a target batch stays. */
+export type ClinicalRawKeepReason =
+  | "event_ref"
+  | "receipt_ref"
+  | "pinned_dir"
+  | "sidecar"
+  | "unproven_page"
+  | "unproven_attachment"
+  | "unreadable";
 
-export type ClinicalDuplicateDeferralReason =
-  | "unreadable_runtime_state"
-  | "active_retrieval_checkpoint"
-  | "active_retrieval_prefix"
-  | "pending_enrichment_job"
-  | "pending_external_work"
-  | "not_yet_superseded";
-
-export interface ClinicalDuplicateExternalDeferrals {
-  deferAll?: boolean;
-  deferredConnectionIds?: ReadonlySet<string>;
-  deferredJobIds?: ReadonlySet<string>;
-  deferredRunIds?: ReadonlySet<string>;
-  deferredRunRefs?: ReadonlySet<string>;
+export interface RetirableClinicalFile {
+  /** Vault-relative path. */
+  relativePath: string;
+  sha256: string;
+  byteLength: number;
 }
 
-export type ReadClinicalDuplicateExternalDeferrals = (
-  vaultRoot: string,
-) => Promise<ClinicalDuplicateExternalDeferrals>;
-
-export interface EligibleClinicalDuplicateRun {
-  connectionId: string;
-  runId: string;
-  runRef: string;
-  generation: number;
-  batchDirs: string[];
-  expectedSha256ByPath: Record<string, string>;
-  receiptRelativePath: string;
-  /** Receipt rows the coverage proof read; receipts are append-only, so a later count change means new rows. */
-  receiptRowCount: number;
-  fileCount: number;
-  byteCount: number;
+export interface RetirableClinicalBatch {
+  directory: string;
+  manifestSha256: string;
+  files: RetirableClinicalFile[];
 }
 
-export interface ClinicalDuplicateVetoedRun {
-  connectionId: string;
-  runId: string;
-  reason: ClinicalDuplicatePermanentVetoReason;
-}
-
-export interface ClinicalDuplicateDeferredRun {
-  connectionId: string;
-  runId: string;
-  reason: ClinicalDuplicateDeferralReason;
-}
-
-export interface ClinicalDuplicateCleanupClassification {
+export interface ClinicalRawRetirementClassification {
   cutoffIso: string;
-  targetRunCount: number;
-  eligibleRuns: EligibleClinicalDuplicateRun[];
-  eligibleFileCount: number;
-  eligibleByteCount: number;
-  permanentVetoes: ClinicalDuplicateVetoedRun[];
-  deferredRuns: ClinicalDuplicateDeferredRun[];
-  vetoCounts: Partial<Record<ClinicalDuplicatePermanentVetoReason, number>>;
-  deferralCounts: Partial<Record<ClinicalDuplicateDeferralReason, number>>;
+  /** Pin state could not be read; nothing is retirable. */
+  unreadablePins: boolean;
+  targetBatchCount: number;
+  retirableBatches: RetirableClinicalBatch[];
+  retirableFileCount: number;
+  retirableByteCount: number;
+  keptFileCounts: Partial<Record<ClinicalRawKeepReason, number>>;
 }
-
-export interface ClinicalDuplicateRunCleanupResult {
-  deletedFileCount: number;
-  deletedByteCount: number;
-}
-
-export type ClinicalDuplicateRecheckReason = ClinicalDuplicatePermanentVetoReason | ClinicalDuplicateDeferralReason;
 
 export interface ClinicalRecordsRuntimeSubdirFileCounts {
   root: number;
@@ -147,124 +107,53 @@ export interface ClinicalRecordsRuntimeSubdirFileCounts {
   other: number;
 }
 
-type ManifestV3 = Extract<ClinicalRawManifest, { schemaVersion: "murph.clinical-raw-manifest.v3" }>;
-type SmartSlice = ClinicalFhirRetrievalSlice;
-
-interface RawBatchEntry {
-  directory: string;
-  manifestPath: string;
-  manifestSha256: string | null;
-  manifest: ClinicalRawManifest | null;
-  rawPreviousManifestPath: string | null;
-  files: string[];
-  totalBytes: number;
-  parsedBatchIndex: number | null;
-}
-
-interface RawRunGroup {
-  key: string;
-  connectionId: string;
-  runId: string;
-  batches: RawBatchEntry[];
-  isAppleHealth: boolean;
-  hasInvalidBatch: boolean;
-  isTarget: boolean;
-  straddlesCutoff: boolean;
-}
-
-interface ValidatedBatch {
-  directory: string;
-  manifestPath: string;
-  manifestSha256: string;
-  manifest: ManifestV3;
-  files: string[];
-  totalBytes: number;
-}
-
-interface KeeperPage {
-  batch: ValidatedBatch;
-  slice: SmartSlice;
-  resourceFile: ManifestV3["resourceFiles"][number];
-  pageRelativePath: string;
-  continuesWith: boolean;
-}
-
-interface KeeperWholeFamilySlice {
-  connectionId: string;
-  pages: KeeperPage[];
-  pageComparisons?: string[];
-  entryIndex?: ReadonlyMap<string, { canonical: string; page: KeeperPage } | null>;
-}
-
-/** Pass-local keeper index and lightweight metadata caches; never module-global and retains no raw Buffers. */
-interface PermanentKeeperIndex {
-  wholeFamilySlicesByConnection: Map<string, KeeperWholeFamilySlice[]>;
-  bindingKeysByConnection: Map<string, Set<string>>;
-  attestedFileCache: Map<string, boolean>;
-  sidecarExistsCache: Map<string, boolean>;
-  contentDigestCache: Map<string, string | null>;
-}
-
 type InterruptCheck = () => void;
 
-function createInterruptCheck(
-  signal?: AbortSignal | null,
-  shouldYield?: () => boolean,
-): InterruptCheck {
-  return () => {
-    signal?.throwIfAborted();
-    if (shouldYield?.()) throw new ClinicalDuplicateCleanupYieldedError();
-  };
+interface Pins {
+  eventFiles: Set<string>;
+  receiptFiles: Set<string>;
+  dirs: Set<string>;
+  unreadable: boolean;
+}
+
+interface ListedFile {
+  relativePath: string;
+  sha256: string;
+  byteLength?: number;
+  kind: "page" | "attachment";
+}
+
+interface RawBatch {
+  connectionId: string;
+  directory: string;
+  manifestSha256: string;
+  fetchedAtMs: number;
+  retired: boolean;
+  files: ListedFile[];
+}
+
+interface HolderIndex {
+  resourceDigests: Set<string>;
+  attachmentPaths: Map<string, string[]>;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
-const BATCH_DIR_PATTERN = /^(.+)-batch-(0|[1-9]\d*)$/u;
 const APPLE_CONNECTION_PATTERN = /^apple-health-[a-f0-9]{64}$/u;
+const ACTIVE_ENRICHMENT_STATUSES = new Set(["pending", "prepared"]);
 
 const repeatEvidenceFileSchema = z.object({
-  schema: z.literal("murph.clinical-repeat-evidence.v1"),
-  pages: z.array(
-    z.object({
-      manifestPath: clinicalFhirManifestPathSchema,
-      sha256: z.string().regex(DIGEST_PATTERN),
-      generation: z.number().int().positive(),
-    }).strict().nullable(),
-  ),
-}).strict();
+  pages: z.array(z.object({ manifestPath: clinicalFhirManifestPathSchema }).passthrough().nullable()),
+}).passthrough();
 
 const enrichmentPendingSchema = z.object({
-  schema: z.literal("murph.clinical-enrichment-index.v1"),
   pending: z.array(z.string().regex(DIGEST_PATTERN)),
-}).strict();
+}).passthrough();
 
 const enrichmentJobSummarySchema = z.object({
   jobId: z.string().regex(DIGEST_PATTERN),
-  status: z.enum(["pending", "prepared", "complete", "blocked"]),
-  root: z.object({
-    manifestPath: clinicalRawPathSchema,
-    sha256: z.string().regex(DIGEST_PATTERN),
-  }),
-  counts: z.object({
-    created: z.number().int().nonnegative(),
-  }),
-});
-
-const retrievalCheckpointIdentitySummarySchema = z.object({
-  schema: z.literal("murph.clinical-retrieval-checkpoint.v4"),
-  identity: z.object({
-    connectionId: z.string().min(1),
-    generation: z.number().int().positive(),
-    runId: z.string().min(1),
-  }),
-});
-
-const retrievalOutcomeSummarySchema = z.object({
-  schema: z.literal("clinical-retrieval-outcome.v1"),
-  outcome: z.object({
-    generation: z.number().int().positive(),
-    runId: z.string().min(1),
-  }),
-});
+  status: z.string(),
+  root: z.object({ manifestPath: clinicalRawPathSchema }).passthrough(),
+}).passthrough();
 
 function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
@@ -274,39 +163,37 @@ function isMissingFileError(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-function clinicalSnapshotDirectory(relativePath: string): string | null {
-  const parts = relativePath.split("/");
-  if (parts.length < 5) return null;
-  const directory = parts.slice(0, 5).join("/");
+function createInterruptCheck(signal?: AbortSignal | null, shouldYield?: () => boolean): InterruptCheck {
+  return () => {
+    signal?.throwIfAborted();
+    if (shouldYield?.()) throw new ClinicalDuplicateCleanupYieldedError();
+  };
+}
+
+function batchDirectoryOf(relativePath: string): string | null {
+  const directory = relativePath.split("/").slice(0, 5).join("/");
   return clinicalFhirManifestPathSchema.safeParse(`${directory}/manifest.json`).success ? directory : null;
 }
 
-function bumpMax(map: Map<string, number>, key: string, value: number): void {
-  const prev = map.get(key);
-  if (prev === undefined || value > prev) map.set(key, value);
-}
-
-function incrementCount<T extends string>(counts: Partial<Record<T, number>>, reason: T): void {
+function increment(counts: Partial<Record<ClinicalRawKeepReason, number>>, reason: ClinicalRawKeepReason): void {
   counts[reason] = (counts[reason] ?? 0) + 1;
 }
 
-async function readBoundedFile(vaultRoot: string, relativePath: string, maxBytes: number): Promise<Buffer> {
-  const resolved = await resolveVaultPathOnDisk(vaultRoot, relativePath);
-  const info = await stat(resolved.absolutePath);
-  if (!info.isFile() || info.size > maxBytes) {
-    throw new Error("Clinical file exceeds byte limit.");
+async function readBoundedVaultFile(vaultRoot: string, relativePath: string, maxBytes: number): Promise<Buffer | null> {
+  try {
+    const resolved = await resolveVaultPathOnDisk(vaultRoot, relativePath);
+    const info = await lstat(resolved.absolutePath);
+    if (!info.isFile() || info.size > maxBytes) return null;
+    const bytes = await readFile(resolved.absolutePath);
+    return bytes.length <= maxBytes ? bytes : null;
+  } catch {
+    return null;
   }
-  const bytes = await readFile(resolved.absolutePath);
-  if (bytes.length > maxBytes) {
-    throw new Error("Clinical file exceeds byte limit.");
-  }
-  return bytes;
 }
 
-async function hasStorageSidecar(vaultRoot: string, rawRef: string): Promise<boolean> {
-  const resolved = await resolveVaultPathOnDisk(vaultRoot, `${rawRef}.storage.json`);
+async function vaultFileExists(vaultRoot: string, relativePath: string): Promise<boolean> {
   try {
-    await lstat(resolved.absolutePath);
+    await lstat((await resolveVaultPathOnDisk(vaultRoot, relativePath)).absolutePath);
     return true;
   } catch (error) {
     if (isMissingFileError(error)) return false;
@@ -314,1591 +201,377 @@ async function hasStorageSidecar(vaultRoot: string, rawRef: string): Promise<boo
   }
 }
 
-async function readAttestedRawFile(
-  vaultRoot: string,
-  relativePath: string,
-  expectedSha256: string,
-  maxBytes: number,
-  expectedByteLength?: number,
-): Promise<Buffer | null> {
-  try {
-    const bytes = await readBoundedFile(vaultRoot, relativePath, maxBytes);
-    if (expectedByteLength !== undefined && bytes.length !== expectedByteLength) return null;
-    if (sha256Hex(bytes) !== expectedSha256) return null;
-    return bytes;
-  } catch {
-    return null;
+// ---------------------------------------------------------------------------
+// Pins: anything that names a raw file keeps it.
+
+async function collectEventPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
+  for (const relativePath of await listEventLedgerShardPaths(vaultRoot)) {
+    checkInterrupt();
+    for (const record of await readEventLedgerShardRecords({ vaultRoot, relativePath })) {
+      for (const referencedPath of collectEventRawReferencePaths(record)) pins.eventFiles.add(referencedPath);
+    }
   }
 }
 
-async function collectRawRunGroups(
-  vaultRoot: string,
-  cutoffMs: number,
-  checkInterrupt: InterruptCheck,
-): Promise<{
-  runs: RawRunGroup[];
-  externalPredecessorPinnedDirs: Set<string>;
-  knownConnections: Set<string>;
-}> {
+async function collectReceiptPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
   checkInterrupt();
-  const rawFiles = await walkVaultFiles(vaultRoot, "raw/clinical/fhir");
-  const filesByDir = new Map<string, string[]>();
-  for (const relativePath of rawFiles) {
-    checkInterrupt();
-    const dir = clinicalSnapshotDirectory(relativePath);
-    if (!dir) continue;
-    const list = filesByDir.get(dir) ?? [];
-    list.push(relativePath);
-    filesByDir.set(dir, list);
-  }
-
-  const runsByKey = new Map<string, RawRunGroup>();
-  const predecessorRefs: Array<{ ownerKey: string; targetDir: string }> = [];
-  const knownConnections = new Set<string>();
-
-  for (const [directory, files] of [...filesByDir.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    checkInterrupt();
-    const parts = directory.split("/");
-    const dirConnectionId = parts[3]!;
-    const dirName = parts[4]!;
-    knownConnections.add(dirConnectionId);
-    const batch = await readRawBatchEntry(vaultRoot, directory, files);
-    const { runId, parsedBatchIndex } = resolveBatchRunIdentity(dirName, batch.manifest);
-    batch.parsedBatchIndex = parsedBatchIndex;
-    const connectionId = batch.manifest?.connectionId ?? dirConnectionId;
-    knownConnections.add(connectionId);
-    const key = `${connectionId}\0${runId}`;
-    const group = getOrCreateRunGroup(runsByKey, key, connectionId, runId);
-    group.batches.push(batch);
-    updateRunGroupFlags(group, batch, dirConnectionId, cutoffMs);
-
-    const previousManifestPath =
-      batch.manifest?.schemaVersion === "murph.clinical-raw-manifest.v3"
-        ? batch.manifest.batch?.previous?.manifestPath ?? null
-        : batch.rawPreviousManifestPath;
-    if (previousManifestPath) {
-      const targetDir = clinicalSnapshotDirectory(previousManifestPath);
-      if (targetDir) predecessorRefs.push({ ownerKey: key, targetDir });
-    }
-  }
-
-  const dirToRunKey = new Map<string, string>();
-  for (const group of runsByKey.values()) {
-    for (const batch of group.batches) dirToRunKey.set(batch.directory, group.key);
-  }
-  const externalPredecessorPinnedDirs = new Set<string>();
-  for (const ref of predecessorRefs) {
-    if (dirToRunKey.get(ref.targetDir) !== ref.ownerKey) {
-      externalPredecessorPinnedDirs.add(ref.targetDir);
-    }
-  }
-
-  return {
-    runs: [...runsByKey.values()].sort((a, b) => a.key.localeCompare(b.key)),
-    externalPredecessorPinnedDirs,
-    knownConnections,
-  };
+  for (const receiptPath of await listClinicalReceiptRawReferences(vaultRoot)) pins.receiptFiles.add(receiptPath);
 }
 
-async function readRawBatchEntry(
-  vaultRoot: string,
-  directory: string,
-  files: string[],
-): Promise<RawBatchEntry> {
-  const manifestPath = `${directory}/manifest.json`;
-  let totalBytes = 0;
-  for (const file of files) {
-    const resolved = await resolveVaultPathOnDisk(vaultRoot, file);
-    const info = await lstat(resolved.absolutePath);
-    if (info.isFile()) totalBytes += info.size;
-  }
-  let manifest: ClinicalRawManifest | null = null;
-  let manifestSha256: string | null = null;
-  let rawPreviousManifestPath: string | null = null;
-  try {
-    const bytes = await readBoundedFile(vaultRoot, manifestPath, CLINICAL_RAW_MANIFEST_MAX_BYTES);
-    manifestSha256 = sha256Hex(bytes);
-    const json: unknown = JSON.parse(bytes.toString("utf8"));
-    rawPreviousManifestPath = extractRawPreviousManifestPath(json);
-    const parsed = clinicalRawManifestSchema.safeParse(json);
-    if (parsed.success) manifest = parsed.data;
-  } catch {
-    manifest = null;
-  }
-  return {
-    directory,
-    manifestPath,
-    manifestSha256,
-    manifest,
-    rawPreviousManifestPath,
-    files: [...files].sort(),
-    totalBytes,
-    parsedBatchIndex: null,
-  };
-}
-
-function extractRawPreviousManifestPath(json: unknown): string | null {
-  if (!json || typeof json !== "object") return null;
-  const batch: unknown = Reflect.get(json, "batch");
-  if (!batch || typeof batch !== "object") return null;
-  const previous: unknown = Reflect.get(batch, "previous");
-  if (!previous || typeof previous !== "object") return null;
-  const manifestPath: unknown = Reflect.get(previous, "manifestPath");
-  return typeof manifestPath === "string" ? manifestPath : null;
-}
-
-function resolveBatchRunIdentity(
-  dirName: string,
-  manifest: ClinicalRawManifest | null,
-): { runId: string; parsedBatchIndex: number | null } {
-  if (manifest?.schemaVersion === "murph.clinical-raw-manifest.v3" && manifest.batch) {
-    return { runId: manifest.batch.runId, parsedBatchIndex: manifest.batch.index };
-  }
-  const match = BATCH_DIR_PATTERN.exec(dirName);
-  if (match) {
-    return { runId: match[1]!, parsedBatchIndex: Number.parseInt(match[2]!, 10) };
-  }
-  return { runId: dirName, parsedBatchIndex: null };
-}
-
-function getOrCreateRunGroup(
-  runsByKey: Map<string, RawRunGroup>,
-  key: string,
-  connectionId: string,
-  runId: string,
-): RawRunGroup {
-  let group = runsByKey.get(key);
-  if (!group) {
-    group = {
-      key,
-      connectionId,
-      runId,
-      batches: [],
-      isAppleHealth: APPLE_CONNECTION_PATTERN.test(connectionId),
-      hasInvalidBatch: false,
-      isTarget: false,
-      straddlesCutoff: false,
-    };
-    runsByKey.set(key, group);
-  }
-  return group;
-}
-
-function updateRunGroupFlags(
-  group: RawRunGroup,
-  batch: RawBatchEntry,
-  dirConnectionId: string,
-  cutoffMs: number,
-): void {
-  if (!batch.manifest) {
-    group.hasInvalidBatch = true;
-    if (!APPLE_CONNECTION_PATTERN.test(dirConnectionId)) group.isTarget = true;
-    return;
-  }
-  if (batch.manifest.sourceSystem === "apple-health-fhir") {
-    group.isAppleHealth = true;
-    return;
-  }
-  const fetchedMs = Date.parse(batch.manifest.fetchedAt);
-  if (!Number.isFinite(fetchedMs)) {
-    group.hasInvalidBatch = true;
-    group.isTarget = true;
-    return;
-  }
-  const beforeCutoff = fetchedMs < cutoffMs;
-  if (beforeCutoff) group.isTarget = true;
-  if (group.batches.length > 1) {
-    const firstValid = group.batches.find((b) => b.manifest && b.manifest.sourceSystem !== "apple-health-fhir");
-    if (firstValid?.manifest && (Date.parse(firstValid.manifest.fetchedAt) < cutoffMs) !== beforeCutoff) {
-      group.straddlesCutoff = true;
-    }
-  }
-}
-
-async function collectEventPinnedDirs(
-  vaultRoot: string,
-  checkInterrupt: InterruptCheck,
-): Promise<{ pinnedDirs: Set<string>; unreadable: boolean }> {
-  const pinnedDirs = new Set<string>();
-  checkInterrupt();
-  let shardPaths: string[];
-  try {
-    shardPaths = await listEventLedgerShardPaths(vaultRoot);
-  } catch {
-    return { pinnedDirs, unreadable: true };
-  }
-  for (const relativePath of shardPaths) {
-    checkInterrupt();
-    let records;
-    try {
-      records = await readEventLedgerShardRecords({ vaultRoot, relativePath });
-    } catch {
-      return { pinnedDirs, unreadable: true };
-    }
-    for (const record of records) {
-      for (const referencedPath of collectEventRawReferencePaths(record)) {
-        const dir = clinicalSnapshotDirectory(referencedPath);
-        if (dir) pinnedDirs.add(dir);
-      }
-    }
-  }
-  return { pinnedDirs, unreadable: false };
-}
-
-async function collectReceiptShards(
-  vaultRoot: string,
-  checkInterrupt: InterruptCheck,
-): Promise<{
-  shardsByRunRef: Map<string, ClinicalChangeReceiptShardInspection>;
-  witnessPinnedDirs: Set<string>;
-  maxGenerationByConnection: Map<string, number>;
-  unreadable: boolean;
-}> {
-  const shardsByRunRef = new Map<string, ClinicalChangeReceiptShardInspection>();
-  const witnessPinnedDirs = new Set<string>();
-  const maxGenerationByConnection = new Map<string, number>();
-  checkInterrupt();
-  let runRefs: string[];
-  try {
-    runRefs = await listClinicalChangeReceiptRunRefs(vaultRoot);
-  } catch {
-    return { shardsByRunRef, witnessPinnedDirs, maxGenerationByConnection, unreadable: true };
-  }
-  for (const runRef of runRefs) {
-    checkInterrupt();
-    const inspection = await inspectClinicalChangeReceiptShard(vaultRoot, runRef);
-    shardsByRunRef.set(runRef, inspection);
-    if (!inspection.valid) {
-      return { shardsByRunRef, witnessPinnedDirs, maxGenerationByConnection, unreadable: true };
-    }
-    for (const witnessPath of inspection.witnessPaths) {
-      const dir = clinicalSnapshotDirectory(witnessPath);
-      if (dir) witnessPinnedDirs.add(dir);
-    }
-    if (inspection.connectionId && inspection.generation !== null) {
-      bumpMax(maxGenerationByConnection, inspection.connectionId, inspection.generation);
-    }
-  }
-  return { shardsByRunRef, witnessPinnedDirs, maxGenerationByConnection, unreadable: false };
-}
-
-async function collectRepeatEvidence(
-  vaultRoot: string,
-  maxGenerationByConnection: Map<string, number>,
-  checkInterrupt: InterruptCheck,
-): Promise<{ locatorPinnedDirs: Set<string>; unreadable: boolean }> {
-  const locatorPinnedDirs = new Set<string>();
-  const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "repeat-evidence");
+async function readRuntimeJsonFiles(directory: string, checkInterrupt: InterruptCheck): Promise<Map<string, unknown>> {
+  const files = new Map<string, unknown>();
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if (isMissingFileError(error)) return { locatorPinnedDirs, unreadable: false };
-    return { locatorPinnedDirs, unreadable: true };
+    if (isMissingFileError(error)) return files;
+    throw error;
   }
   for (const entry of entries) {
     checkInterrupt();
-    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    try {
-      const parsed = repeatEvidenceFileSchema.parse(JSON.parse(await readFile(path.join(directory, entry.name), "utf8")));
-      for (const page of parsed.pages) {
-        if (!page) continue;
-        const dir = clinicalSnapshotDirectory(page.manifestPath);
-        if (dir) {
-          locatorPinnedDirs.add(dir);
-          bumpMax(maxGenerationByConnection, dir.split("/")[3]!, page.generation);
-        }
-      }
-    } catch {
-      return { locatorPinnedDirs, unreadable: true };
+    if (entry.isFile() && entry.name.endsWith(".json")) {
+      files.set(entry.name, JSON.parse(await readFile(path.join(directory, entry.name), "utf8")));
     }
   }
-  return { locatorPinnedDirs, unreadable: false };
+  return files;
 }
 
-const CLEANUP_ROOT_MARKER_FILENAMES: ReadonlySet<string> = new Set([
-  CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME,
-  CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
-  CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
-]);
-
-async function collectRetrievalActiveState(
-  vaultRoot: string,
-  knownConnections: ReadonlySet<string>,
-  maxGenerationByConnection: Map<string, number>,
-  checkInterrupt: InterruptCheck,
-): Promise<{
-  checkpointConnections: Set<string>;
-  prefixConnections: Set<string>;
-  deferAllCheckpoint: boolean;
-  deferAllPrefix: boolean;
-}> {
-  const checkpointConnections = new Set<string>();
-  const prefixConnections = new Set<string>();
-  let deferAllCheckpoint = false;
-  let deferAllPrefix = false;
-
-  const runtimeRoot = resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot;
-  const connByHash = new Map([...knownConnections].map((connId) => [sha256Hex(connId), connId]));
-
-  try {
-    const rootEntries = await readdir(runtimeRoot, { withFileTypes: true });
-    for (const entry of rootEntries) {
-      checkInterrupt();
-      if (!entry.isFile() || !entry.name.endsWith(".json") || CLEANUP_ROOT_MARKER_FILENAMES.has(entry.name)) {
-        continue;
-      }
-      try {
-        const parsed = retrievalCheckpointIdentitySummarySchema.parse(
-          JSON.parse(await readFile(path.join(runtimeRoot, entry.name), "utf8")),
-        );
-        checkpointConnections.add(parsed.identity.connectionId);
-        bumpMax(maxGenerationByConnection, parsed.identity.connectionId, parsed.identity.generation);
-      } catch {
-        deferAllCheckpoint = true;
-      }
+/** The #5685 repeat locator reads whole batches it names; keep them whole. */
+async function collectRepeatEvidencePins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
+  const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "repeat-evidence");
+  for (const value of (await readRuntimeJsonFiles(directory, checkInterrupt)).values()) {
+    for (const page of repeatEvidenceFileSchema.parse(value).pages) {
+      const directoryOfPage = page ? batchDirectoryOf(page.manifestPath) : null;
+      if (directoryOfPage) pins.dirs.add(directoryOfPage);
     }
-  } catch (error) {
-    if (!isMissingFileError(error)) deferAllCheckpoint = true;
-  }
-
-  const resumeRoot = path.join(runtimeRoot, "retrieval-resume");
-  try {
-    const resumeEntries = await readdir(resumeRoot, { withFileTypes: true });
-    for (const entry of resumeEntries) {
-      if (!entry.isDirectory()) continue;
-      const connId = DIGEST_PATTERN.test(entry.name) ? connByHash.get(entry.name) : undefined;
-      const prefixDir = path.join(resumeRoot, entry.name, "prefix");
-      const hasPrefix = await hasDirectoryEntries(prefixDir);
-      if (hasPrefix === "error") deferAllPrefix = true;
-      else if (hasPrefix === "present") {
-        if (connId) prefixConnections.add(connId);
-        else deferAllPrefix = true;
-      }
-      await readOutcomeGeneration(path.join(resumeRoot, entry.name, "outcome.json"), connId, maxGenerationByConnection);
-    }
-  } catch (error) {
-    if (!isMissingFileError(error)) deferAllPrefix = true;
-  }
-
-  return { checkpointConnections, prefixConnections, deferAllCheckpoint, deferAllPrefix };
-}
-
-async function hasDirectoryEntries(dirPath: string): Promise<"absent" | "present" | "error"> {
-  try {
-    const entries = await readdir(dirPath);
-    return entries.length > 0 ? "present" : "absent";
-  } catch (error) {
-    return isMissingFileError(error) ? "absent" : "error";
   }
 }
 
-async function readOutcomeGeneration(
-  outcomePath: string,
-  connId: string | undefined,
-  maxGenerationByConnection: Map<string, number>,
-): Promise<void> {
-  if (!connId) return;
-  try {
-    const parsed = retrievalOutcomeSummarySchema.parse(JSON.parse(await readFile(outcomePath, "utf8")));
-    bumpMax(maxGenerationByConnection, connId, parsed.outcome.generation);
-  } catch {
-    // Outcome file is optional / best-effort generation hint.
+/**
+ * Pending and prepared enrichment jobs still read their root batch's pages and
+ * attachments by index; keep those batches whole. Terminal jobs read only their
+ * own job file, except `terminalClinicalEnrichmentCovers`, which runs for
+ * repeat-evidence batches (pinned above) and treats any read failure as "publish".
+ */
+async function collectEnrichmentPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
+  const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "enrichment");
+  const files = await readRuntimeJsonFiles(directory, checkInterrupt);
+  const pending = new Set(files.has("pending.json") ? enrichmentPendingSchema.parse(files.get("pending.json")).pending : []);
+  for (const [name, value] of files) {
+    if (name === "pending.json") continue;
+    const job = enrichmentJobSummarySchema.parse(value);
+    if (!ACTIVE_ENRICHMENT_STATUSES.has(job.status) && !pending.has(job.jobId)) continue;
+    const root = batchDirectoryOf(job.root.manifestPath);
+    if (!root) throw new Error("Clinical enrichment job root is not a clinical raw batch.");
+    pins.dirs.add(root);
+    pending.delete(job.jobId);
   }
+  // An index entry without its job file leaves the root unknown.
+  if (pending.size > 0) pins.unreadable = true;
 }
 
-async function collectEnrichmentState(
-  vaultRoot: string,
-  checkInterrupt: InterruptCheck,
-): Promise<{
-  pendingJobDirs: Set<string>;
-  createdEffectDirs: Set<string>;
-  jobIdsByDir: Map<string, Set<string>>;
-  deferAll: boolean;
-}> {
-  const pendingJobDirs = new Set<string>();
-  const createdEffectDirs = new Set<string>();
-  const jobIdsByDir = new Map<string, Set<string>>();
-  let deferAll = false;
-
-  const enrichmentRoot = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "enrichment");
-  let entries;
+async function collectPins(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<Pins> {
+  const pins: Pins = { eventFiles: new Set(), receiptFiles: new Set(), dirs: new Set(), unreadable: false };
   try {
-    entries = await readdir(enrichmentRoot, { withFileTypes: true });
+    await collectEventPins(vaultRoot, pins, checkInterrupt);
+    await collectReceiptPins(vaultRoot, pins, checkInterrupt);
+    await collectRepeatEvidencePins(vaultRoot, pins, checkInterrupt);
+    await collectEnrichmentPins(vaultRoot, pins, checkInterrupt);
   } catch (error) {
-    return { pendingJobDirs, createdEffectDirs, jobIdsByDir, deferAll: !isMissingFileError(error) };
-  }
-
-  const pendingIndexIds = new Set<string>();
-  const pendingFile = path.join(enrichmentRoot, "pending.json");
-  try {
-    const parsed = enrichmentPendingSchema.parse(JSON.parse(await readFile(pendingFile, "utf8")));
-    for (const id of parsed.pending) pendingIndexIds.add(id);
-  } catch (error) {
-    if (!isMissingFileError(error)) deferAll = true;
-  }
-
-  const seenJobIds = new Set<string>();
-  for (const entry of entries) {
+    if (error instanceof ClinicalDuplicateCleanupYieldedError) throw error;
+    // A runtime abort propagates; any other read failure fails closed.
     checkInterrupt();
-    if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name === "pending.json") continue;
-    const stem = entry.name.slice(0, -5);
-    if (!DIGEST_PATTERN.test(stem)) {
-      deferAll = true;
-      continue;
-    }
-    try {
-      const job = enrichmentJobSummarySchema.parse(JSON.parse(await readFile(path.join(enrichmentRoot, entry.name), "utf8")));
-      if (job.jobId !== stem) {
-        deferAll = true;
-        continue;
-      }
-      seenJobIds.add(job.jobId);
-      const dir = clinicalSnapshotDirectory(job.root.manifestPath);
-      if (!dir) {
-        deferAll = true;
-        continue;
-      }
-      const dirJobs = jobIdsByDir.get(dir) ?? new Set<string>();
-      dirJobs.add(job.jobId);
-      jobIdsByDir.set(dir, dirJobs);
-      if (job.counts.created > 0) createdEffectDirs.add(dir);
-      if (job.status === "pending" || job.status === "prepared" || pendingIndexIds.has(job.jobId)) {
-        pendingJobDirs.add(dir);
-      }
-    } catch {
-      deferAll = true;
-    }
+    pins.unreadable = true;
   }
-  for (const pendingId of pendingIndexIds) {
-    if (!seenJobIds.has(pendingId)) deferAll = true;
-  }
-  return { pendingJobDirs, createdEffectDirs, jobIdsByDir, deferAll };
+  return pins;
 }
 
-function extractValidBatchedV3Manifest(
-  run: RawRunGroup,
-  entry: RawBatchEntry,
-  index: number,
-): ManifestV3 | null {
-  if (!entry.manifest || !entry.manifestSha256 || entry.manifest.schemaVersion !== "murph.clinical-raw-manifest.v3") {
-    return null;
-  }
-  const manifest = entry.manifest;
-  const batch = manifest.batch;
-  if (!batch || batch.runId !== run.runId || batch.index !== index) return null;
-  if (entry.directory !== `raw/clinical/fhir/${run.connectionId}/${run.runId}-batch-${index}`) return null;
-  if (manifest.connectionId !== run.connectionId) return null;
-  if (manifest.resourceFiles.length !== 1 || manifest.retrievalSlices.length !== 1) return null;
-  const file = manifest.resourceFiles[0]!;
-  const slice = manifest.retrievalSlices[0]!;
-  if (slice.coverage === "healthkit-anchor") return null;
-  if (file.queryScopeId !== slice.queryScopeId || file.sliceId !== slice.sliceId || file.resourceType !== slice.resourceType) {
-    return null;
-  }
-  return manifest;
-}
+// ---------------------------------------------------------------------------
+// Raw batches.
 
-function matchesBatchChainAndIdentity(
-  manifest: ManifestV3,
-  prev: ValidatedBatch | undefined,
-  expectedIdentity: { sourceSystem: string; fhirBaseUrlHash: string; patientIdHash: string } | null,
-): boolean {
-  if (!prev) return manifest.batch?.previous === undefined;
-  const previous = manifest.batch?.previous;
-  if (previous?.manifestPath !== prev.manifestPath || previous?.sha256 !== prev.manifestSha256) return false;
-  return (
-    expectedIdentity !== null
-    && manifest.sourceSystem === expectedIdentity.sourceSystem
-    && manifest.fhirBaseUrlHash === expectedIdentity.fhirBaseUrlHash
-    && manifest.patientIdHash === expectedIdentity.patientIdHash
-  );
-}
-
-async function validateBatchedSmartRunStructure(
-  vaultRoot: string,
-  run: RawRunGroup,
-  checkInterrupt: InterruptCheck,
-): Promise<ValidatedBatch[] | null> {
-  if (run.hasInvalidBatch || run.straddlesCutoff || run.isAppleHealth || run.batches.length === 0) return null;
-  const sorted = [...run.batches].sort((a, b) => (a.parsedBatchIndex ?? -1) - (b.parsedBatchIndex ?? -1));
-  const validated: ValidatedBatch[] = [];
-  let expectedIdentity: { sourceSystem: string; fhirBaseUrlHash: string; patientIdHash: string } | null = null;
-
-  for (let index = 0; index < sorted.length; index += 1) {
-    checkInterrupt();
-    const entry = sorted[index]!;
-    const manifest = extractValidBatchedV3Manifest(run, entry, index);
-    if (!manifest || !entry.manifestSha256) return null;
-    if (!matchesBatchChainAndIdentity(manifest, validated[index - 1], expectedIdentity)) return null;
-    if (index === 0) {
-      expectedIdentity = {
-        sourceSystem: manifest.sourceSystem,
-        fhirBaseUrlHash: manifest.fhirBaseUrlHash,
-        patientIdHash: manifest.patientIdHash,
-      };
-    }
-    const issues = await validateClinicalRawSnapshot(vaultRoot, entry.manifestPath, entry.files);
-    if (issues.length > 0) return null;
-    validated.push({
-      directory: entry.directory,
-      manifestPath: entry.manifestPath,
-      manifestSha256: entry.manifestSha256,
-      manifest,
-      files: entry.files,
-      totalBytes: entry.totalBytes,
+function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFile[] {
+  const files: ListedFile[] = manifest.resourceFiles.map((file) => ({
+    relativePath: `${directory}/${file.relativePath}`,
+    sha256: file.sha256,
+    kind: "page",
+  }));
+  for (const attachment of manifest.documentAttachments ?? []) {
+    if (attachment.status !== "downloaded") continue;
+    files.push({
+      relativePath: `${directory}/${attachment.relativePath}`,
+      sha256: attachment.sha256,
+      byteLength: attachment.byteLength,
+      kind: "attachment",
     });
   }
-  return validated;
+  return files;
 }
 
-function validateCandidateReceipt(
-  run: Pick<RawRunGroup, "connectionId" | "runId">,
-  batches: readonly { manifestPath: string; manifestSha256: string }[],
-  shard: ClinicalChangeReceiptShardInspection | undefined,
-): shard is ClinicalChangeReceiptShardInspection & { generation: number } {
-  if (!shard || !shard.exists || !shard.valid) return false;
-  if (shard.hasInconsistentIdentity || shard.duplicateRetrievalBatch) return false;
-  if (shard.connectionId !== run.connectionId || shard.runId !== run.runId || shard.generation === null) return false;
-  if (shard.retrievalBatches.length !== batches.length) return false;
-  const byBatch = new Map(shard.retrievalBatches.map((item) => [item.batch, item]));
-  for (let index = 0; index < batches.length; index += 1) {
-    const batch = batches[index]!;
-    const row = byBatch.get(index);
-    if (!row) return false;
-    if (row.manifestPath !== batch.manifestPath || row.manifestSha256 !== batch.manifestSha256) return false;
-    const expectedDigest = sha256Hex(JSON.stringify([batch.manifestSha256, []]));
-    if (row.inputDigest !== expectedDigest) return false;
-  }
-  return true;
-}
-
-function matchesSharedAuthority(
-  cManifest: ManifestV3,
-  cSlice: SmartSlice,
-  kManifest: ManifestV3,
-  kSlice: SmartSlice,
-): boolean {
-  return (
-    cManifest.sourceSystem === kManifest.sourceSystem
-    && cManifest.connectionId === kManifest.connectionId
-    && cManifest.fhirBaseUrlHash === kManifest.fhirBaseUrlHash
-    && cManifest.patientIdHash === kManifest.patientIdHash
-    && cManifest.providerDirectoryEntryId === kManifest.providerDirectoryEntryId
-    && cManifest.retrievalProtocol === kManifest.retrievalProtocol
-    && isDeepStrictEqual(cManifest.requestedScopes, kManifest.requestedScopes)
-    && isDeepStrictEqual(cManifest.grantedScopes, kManifest.grantedScopes)
-    && isDeepStrictEqual(cManifest.errors ?? [], kManifest.errors ?? [])
-    && cSlice.queryScopeId === kSlice.queryScopeId
-    && cSlice.resourceType === kSlice.resourceType
-    && cSlice.queryFingerprint === kSlice.queryFingerprint
-  );
-}
-
-async function getCachedSidecarExists(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  rawRef: string,
-): Promise<boolean> {
-  const cached = index.sidecarExistsCache.get(rawRef);
-  if (cached !== undefined) return cached;
-  const exists = await hasStorageSidecar(vaultRoot, rawRef);
-  index.sidecarExistsCache.set(rawRef, exists);
-  return exists;
-}
-
-async function isAttestedFileValid(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  rawRef: string,
-  expectedSha256: string,
-  maxBytes: number,
-  expectedByteLength?: number,
-): Promise<boolean> {
-  const cacheKey = `${rawRef}\0${expectedSha256}\0${expectedByteLength ?? ""}`;
-  const cached = index.attestedFileCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-  const bytes = await readAttestedRawFile(vaultRoot, rawRef, expectedSha256, maxBytes, expectedByteLength);
-  const valid = bytes !== null;
-  index.attestedFileCache.set(cacheKey, valid);
-  return valid;
-}
-
-async function getCachedSummaryDigest(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  rawRef: string,
-  sha256: string,
-  byteLength: number,
-  mediaType: string,
-): Promise<string | null> {
-  const cacheKey = `${rawRef}\0${sha256}\0${mediaType}`;
-  if (index.contentDigestCache.has(cacheKey)) {
-    return index.contentDigestCache.get(cacheKey) ?? null;
-  }
-  const bytes = await readAttestedRawFile(vaultRoot, rawRef, sha256, CLINICAL_DOCUMENT_MAX_BYTES, byteLength);
-  const digest = bytes ? clinicalDocumentContentDigest(bytes, mediaType) : null;
-  index.contentDigestCache.set(cacheKey, digest);
-  return digest;
-}
-
-function attachmentIdentityMatches(
-  cBatch: { pageSha256: string },
-  kBatch: { pageSha256: string },
-  cAtt: ClinicalDocumentAttachment,
-  kAtt: ClinicalDocumentAttachment,
-): boolean {
-  return (
-    cAtt.parentPageSha256 === cBatch.pageSha256
-    && kAtt.parentPageSha256 === kBatch.pageSha256
-    && cAtt.resourceType === kAtt.resourceType
-    && cAtt.resourceId === kAtt.resourceId
-    && cAtt.attachmentIndex === kAtt.attachmentIndex
-    && cAtt.status === kAtt.status
-  );
-}
-
-async function summaryDocumentsEquivalent(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatch: { queryScopeId: string },
-  kBatch: { queryScopeId: string },
-  cRawRef: string,
-  kRawRef: string,
-  cAtt: Extract<ClinicalDocumentAttachment, { status: "downloaded" }>,
-  kAtt: Extract<ClinicalDocumentAttachment, { status: "downloaded" }>,
-): Promise<boolean> {
-  if (
-    !CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(cBatch.queryScopeId)
-    || !CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(kBatch.queryScopeId)
-    || !hasClinicalDocumentContentDigest(cAtt.mediaType)
-    || !hasClinicalDocumentContentDigest(kAtt.mediaType)
-  ) {
-    return false;
-  }
-  const cDigest = await getCachedSummaryDigest(vaultRoot, index, cRawRef, cAtt.sha256, cAtt.byteLength, cAtt.mediaType);
-  const kDigest = await getCachedSummaryDigest(vaultRoot, index, kRawRef, kAtt.sha256, kAtt.byteLength, kAtt.mediaType);
-  return cDigest !== null && cDigest === kDigest;
-}
-
-async function attachmentsMatch(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatch: { directory: string; pageSha256: string; queryScopeId: string },
-  kBatch: { directory: string; pageSha256: string; queryScopeId: string },
-  cAtt: ClinicalDocumentAttachment,
-  kAtt: ClinicalDocumentAttachment,
-): Promise<boolean> {
-  if (!attachmentIdentityMatches(cBatch, kBatch, cAtt, kAtt)) return false;
-  if (cAtt.status === "unavailable") {
-    return kAtt.status === "unavailable" && cAtt.errorCode === kAtt.errorCode;
-  }
-  if (kAtt.status !== "downloaded" || cAtt.mediaType !== kAtt.mediaType) return false;
-
-  const cRawRef = `${cBatch.directory}/${cAtt.relativePath}`;
-  const kRawRef = `${kBatch.directory}/${kAtt.relativePath}`;
-  if (await getCachedSidecarExists(vaultRoot, index, cRawRef)) return false;
-  if (await getCachedSidecarExists(vaultRoot, index, kRawRef)) return false;
-
-  const kValid = await isAttestedFileValid(
-    vaultRoot,
-    index,
-    kRawRef,
-    kAtt.sha256,
-    CLINICAL_DOCUMENT_MAX_BYTES,
-    kAtt.byteLength,
-  );
-  if (!kValid) return false;
-  if (cAtt.sha256 === kAtt.sha256 && cAtt.byteLength === kAtt.byteLength) return true;
-  return summaryDocumentsEquivalent(vaultRoot, index, cBatch, kBatch, cRawRef, kRawRef, cAtt, kAtt);
-}
-
-async function buildPermanentKeeperIndex(
-  vaultRoot: string,
-  survivors: readonly RawRunGroup[],
-  shardsByRunRef: ReadonlyMap<string, ClinicalChangeReceiptShardInspection>,
-  checkInterrupt: InterruptCheck,
-): Promise<PermanentKeeperIndex> {
-  const index: PermanentKeeperIndex = {
-    wholeFamilySlicesByConnection: new Map(),
-    bindingKeysByConnection: new Map(),
-    attestedFileCache: new Map(),
-    sidecarExistsCache: new Map(),
-    contentDigestCache: new Map(),
-  };
-
-  for (const survivor of survivors) {
-    checkInterrupt();
-    if (survivor.isAppleHealth || survivor.hasInvalidBatch) continue;
-    const { validBatches, slices } = await collectSurvivorSlices(vaultRoot, survivor, checkInterrupt);
-    if (validBatches.length === 0) continue;
-
-    if (slices.length > 0) {
-      const bucket = index.wholeFamilySlicesByConnection.get(survivor.connectionId) ?? [];
-      bucket.push(...slices);
-      index.wholeFamilySlicesByConnection.set(survivor.connectionId, bucket);
-    }
-
-    const validManifestPaths = new Set(validBatches.map((batch) => batch.manifestPath));
-    const shard = shardsByRunRef.get(clinicalChangeRunRef(survivor.runId));
-    if (shard && shard.valid && shard.connectionId === survivor.connectionId) {
-      const keys = index.bindingKeysByConnection.get(survivor.connectionId) ?? new Set<string>();
-      for (const parent of shard.bindingParents) {
-        if (validManifestPaths.has(parent.manifestPath)) {
-          keys.add(`${parent.matchKey}\0${parent.system}`);
-        }
-      }
-      index.bindingKeysByConnection.set(survivor.connectionId, keys);
-    }
-  }
-  return index;
-}
-
-async function collectSurvivorSlices(
-  vaultRoot: string,
-  survivor: RawRunGroup,
-  checkInterrupt: InterruptCheck,
-): Promise<{ validBatches: ValidatedBatch[]; slices: KeeperWholeFamilySlice[] }> {
-  const sorted = [...survivor.batches].sort((a, b) => (a.parsedBatchIndex ?? 0) - (b.parsedBatchIndex ?? 0));
-  const items: Array<{ entry: RawBatchEntry; validated: ValidatedBatch | null }> = [];
-  const validBatches: ValidatedBatch[] = [];
-  for (const entry of sorted) {
-    checkInterrupt();
-    let validated: ValidatedBatch | null = null;
-    if (
-      entry.manifest
-      && entry.manifestSha256
-      && entry.manifest.schemaVersion === "murph.clinical-raw-manifest.v3"
-      && entry.manifest.connectionId === survivor.connectionId
-    ) {
-      const issues = await validateClinicalRawSnapshot(vaultRoot, entry.manifestPath, entry.files);
-      if (issues.length === 0) {
-        validated = {
-          directory: entry.directory,
-          manifestPath: entry.manifestPath,
-          manifestSha256: entry.manifestSha256,
-          manifest: entry.manifest,
-          files: entry.files,
-          totalBytes: entry.totalBytes,
-        };
-        validBatches.push(validated);
-      }
-    }
-    items.push({ entry, validated });
-  }
-  const hasBatched = items.some(
-    (item) => item.entry.manifest?.schemaVersion === "murph.clinical-raw-manifest.v3" && item.entry.manifest.batch !== undefined,
-  );
-  const slices = hasBatched
-    ? extractBatchedWholeFamilySlices(survivor.connectionId, items)
-    : extractUnbatchedWholeFamilySlices(survivor.connectionId, validBatches);
-  return { validBatches, slices };
-}
-
-function toWholeFamilyBatchPage(validated: ValidatedBatch | null): {
-  key: string;
-  page: KeeperPage;
-  batchInfo: NonNullable<ManifestV3["batch"]>;
-  continuesSameSlice: boolean;
-} | null {
-  const manifest = validated?.manifest;
-  const batchInfo = manifest?.batch;
-  if (!validated || !manifest || !batchInfo || manifest.resourceFiles.length !== 1 || manifest.retrievalSlices.length !== 1) {
+async function readRawBatch(vaultRoot: string, connectionId: string, directory: string): Promise<RawBatch | null> {
+  const bytes = await readBoundedVaultFile(vaultRoot, `${directory}/manifest.json`, CLINICAL_RAW_MANIFEST_MAX_BYTES);
+  if (!bytes) return null;
+  let manifest: ClinicalRawManifest;
+  try {
+    manifest = clinicalRawManifestSchema.parse(JSON.parse(bytes.toString("utf8")));
+  } catch {
     return null;
   }
-  const slice = manifest.retrievalSlices[0]!;
-  const file = manifest.resourceFiles[0]!;
-  if (
-    slice.coverage !== "whole-family"
-    || (manifest.errors?.length ?? 0) > 0
-    || file.queryScopeId !== slice.queryScopeId
-    || file.sliceId !== slice.sliceId
-  ) {
-    return null;
-  }
-  const continues = batchInfo.continuesWith;
+  if (`raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}` !== directory) return null;
   return {
-    key: `${slice.queryScopeId}\0${slice.sliceId}`,
-    batchInfo,
-    continuesSameSlice: continues !== undefined
-      && continues.queryScopeId === slice.queryScopeId
-      && continues.sliceId === slice.sliceId,
-    page: {
-      batch: validated,
-      slice,
-      resourceFile: file,
-      pageRelativePath: `${validated.directory}/${file.relativePath}`,
-      continuesWith: Boolean(continues),
-    },
+    connectionId,
+    directory,
+    manifestSha256: sha256Hex(bytes),
+    fetchedAtMs: Date.parse(manifest.fetchedAt),
+    retired: await vaultFileExists(vaultRoot, `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`),
+    files: listedFiles(directory, manifest),
   };
 }
 
-function isContiguousWholeFamilyContinuation(
-  activeKey: string | null,
-  key: string,
-  prevBatch: ValidatedBatch | null,
-  batchInfo: NonNullable<ManifestV3["batch"]>,
-): boolean {
-  return (
-    activeKey === key
-    && prevBatch !== null
-    && batchInfo.index === prevBatch.manifest.batch!.index + 1
-    && batchInfo.previous?.manifestPath === prevBatch.manifestPath
-    && batchInfo.previous?.sha256 === prevBatch.manifestSha256
-  );
+async function listSubdirectories(absolutePath: string): Promise<string[]> {
+  try {
+    return (await readdir(absolutePath, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+      .map((entry) => entry.name)
+      .sort();
+  } catch (error) {
+    if (isMissingFileError(error)) return [];
+    throw error;
+  }
 }
 
-function extractBatchedWholeFamilySlices(
-  connectionId: string,
-  items: ReadonlyArray<{ entry: RawBatchEntry; validated: ValidatedBatch | null }>,
-): KeeperWholeFamilySlice[] {
-  const results: KeeperWholeFamilySlice[] = [];
-  let activeKey: string | null = null;
-  let activePages: KeeperPage[] = [];
-  let slicePoisoned = false;
-  let prevBatch: ValidatedBatch | null = null;
+/** Non-Apple clinical batches by connection; a batch whose manifest cannot be read is `null` (never touched). */
+async function collectRawBatches(
+  vaultRoot: string,
+  checkInterrupt: InterruptCheck,
+): Promise<Map<string, Array<RawBatch | null>>> {
+  const root = await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir");
+  const byConnection = new Map<string, Array<RawBatch | null>>();
+  for (const connectionId of await listSubdirectories(root.absolutePath)) {
+    if (APPLE_CONNECTION_PATTERN.test(connectionId)) continue;
+    const batches: Array<RawBatch | null> = [];
+    for (const job of await listSubdirectories(path.join(root.absolutePath, connectionId))) {
+      checkInterrupt();
+      batches.push(await readRawBatch(vaultRoot, connectionId, `raw/clinical/fhir/${connectionId}/${job}`));
+    }
+    byConnection.set(connectionId, batches);
+  }
+  return byConnection;
+}
 
-  for (const { entry, validated } of items) {
-    const parsed = toWholeFamilyBatchPage(validated);
-    if (!parsed || slicePoisoned) {
-      slicePoisoned = entry.manifest?.schemaVersion === "murph.clinical-raw-manifest.v3" && Boolean(entry.manifest.batch?.continuesWith);
-      activeKey = null;
-      activePages = [];
-      prevBatch = null;
+// ---------------------------------------------------------------------------
+// Content proof: a retired file's content must be held by a kept file.
+
+function resourceOf(entry: unknown): unknown {
+  return entry && typeof entry === "object" && !Array.isArray(entry) ? Reflect.get(entry, "resource") : undefined;
+}
+
+function pageResources(root: unknown): unknown[] | null {
+  if (Array.isArray(root)) return root;
+  if (!root || typeof root !== "object") return null;
+  if (Reflect.get(root, "resourceType") !== "Bundle") return [root];
+  const entries = Reflect.get(root, "entry") ?? [];
+  if (!Array.isArray(entries)) return null;
+  const resources = entries.map(resourceOf);
+  return resources.every((resource) => resource && typeof resource === "object") ? resources : null;
+}
+
+/**
+ * Digests of every resource a page holds, by canonical original JSON (every
+ * numeric lexeme and array position kept). Search diagnostics (`OperationOutcome`)
+ * are not clinical content. Null when the page cannot be read completely.
+ */
+export function clinicalPageResourceDigests(text: string): string[] | null {
+  let resources: unknown[] | null;
+  try {
+    resources = pageResources(JSON.parse(text));
+  } catch {
+    return null;
+  }
+  if (!resources) return null;
+  const index = indexOriginalClinicalResources(text);
+  const digests: string[] = [];
+  for (const resource of resources) {
+    const type = Reflect.get(resource as object, "resourceType");
+    if (type === "OperationOutcome") continue;
+    const id = Reflect.get(resource as object, "id");
+    if (typeof type !== "string" || typeof id !== "string") return null;
+    const canonical = index.get(`${type}/${id}`);
+    if (typeof canonical !== "string") return null;
+    digests.push(sha256Hex(`${type}/${id}\n${canonical}`));
+  }
+  return digests;
+}
+
+/** Reads a listed file and returns it only when its bytes match the manifest. */
+async function readVerifiedListedFile(vaultRoot: string, file: ListedFile): Promise<Buffer | null> {
+  const maxBytes = file.kind === "page" ? CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES : CLINICAL_DOCUMENT_MAX_BYTES;
+  const bytes = await readBoundedVaultFile(vaultRoot, file.relativePath, maxBytes);
+  if (!bytes || sha256Hex(bytes) !== file.sha256) return null;
+  if (file.byteLength !== undefined && bytes.length !== file.byteLength) return null;
+  return bytes;
+}
+
+async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile): Promise<void> {
+  if (file.kind === "attachment") {
+    if (await vaultFileExists(vaultRoot, `${file.relativePath}.storage.json`)) return;
+    const paths = index.attachmentPaths.get(file.sha256) ?? [];
+    paths.push(file.relativePath);
+    index.attachmentPaths.set(file.sha256, paths);
+    return;
+  }
+  const bytes = await readVerifiedListedFile(vaultRoot, file);
+  const digests = bytes ? clinicalPageResourceDigests(bytes.toString("utf8")) : null;
+  for (const digest of digests ?? []) index.resourceDigests.add(digest);
+}
+
+/** Attachment holders are verified lazily: only digests a candidate needs are hashed. */
+async function hasVerifiedAttachmentHolder(
+  vaultRoot: string,
+  index: HolderIndex,
+  verified: Map<string, boolean>,
+  sha256: string,
+): Promise<boolean> {
+  const cached = verified.get(sha256);
+  if (cached !== undefined) return cached;
+  let found = false;
+  for (const relativePath of index.attachmentPaths.get(sha256) ?? []) {
+    const hashed = await safeStatAndHashVaultFile(vaultRoot, relativePath);
+    if (hashed.kind === "ok" && hashed.integrity.sha256 === sha256) {
+      found = true;
+      break;
+    }
+  }
+  verified.set(sha256, found);
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Classification.
+
+interface ConnectionContext {
+  vaultRoot: string;
+  pins: Pins;
+  cutoffMs: number;
+  counts: Partial<Record<ClinicalRawKeepReason, number>>;
+  checkInterrupt: InterruptCheck;
+}
+
+/** A pre-cutoff batch not yet retired; later batches and retired ones are only ever holders. */
+function isTarget(batch: RawBatch, context: ConnectionContext): boolean {
+  return !batch.retired && batch.fetchedAtMs < context.cutoffMs;
+}
+
+function pinReason(relativePath: string, directory: string, pins: Pins): ClinicalRawKeepReason | null {
+  if (pins.dirs.has(directory)) return "pinned_dir";
+  if (pins.eventFiles.has(relativePath)) return "event_ref";
+  if (pins.receiptFiles.has(relativePath)) return "receipt_ref";
+  return null;
+}
+
+/** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
+async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
+  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map() };
+  const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
+  let targetBatchCount = 0;
+  for (const batch of batches) {
+    context.checkInterrupt();
+    if (batch === null) continue;
+    const target = isTarget(batch, context);
+    if (target) targetBatchCount += 1;
+    for (const file of batch.files) {
+      const reason = target ? pinReason(file.relativePath, batch.directory, context.pins) : null;
+      if (target && reason === null) {
+        candidates.push({ batch, file });
+        continue;
+      }
+      if (reason) increment(context.counts, reason);
+      await addHolder(context.vaultRoot, holders, file);
+    }
+  }
+  return { holders, candidates, targetBatchCount };
+}
+
+async function proveCandidate(
+  context: ConnectionContext,
+  holders: HolderIndex,
+  verifiedAttachments: Map<string, boolean>,
+  file: ListedFile,
+): Promise<RetirableClinicalFile | ClinicalRawKeepReason> {
+  if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return "sidecar";
+  const bytes = await readVerifiedListedFile(context.vaultRoot, file);
+  if (!bytes) return "unreadable";
+  const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length };
+  if (file.kind === "attachment") {
+    return await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
+      ? retirable : "unproven_attachment";
+  }
+  const digests = clinicalPageResourceDigests(bytes.toString("utf8"));
+  return digests !== null && digests.every((digest) => holders.resourceDigests.has(digest))
+    ? retirable : "unproven_page";
+}
+
+async function classifyConnection(batches: Array<RawBatch | null>, context: ConnectionContext) {
+  const { holders, candidates, targetBatchCount } = await splitConnectionFiles(batches, context);
+  const verifiedAttachments = new Map<string, boolean>();
+  const retirable = new Map<RawBatch, RetirableClinicalFile[]>();
+  for (const { batch, file } of candidates) {
+    context.checkInterrupt();
+    const outcome = await proveCandidate(context, holders, verifiedAttachments, file);
+    if (typeof outcome === "string") {
+      increment(context.counts, outcome);
       continue;
     }
-    if (activeKey !== null && !isContiguousWholeFamilyContinuation(activeKey, parsed.key, prevBatch, parsed.batchInfo)) {
-      activeKey = null;
-      activePages = [];
-    }
-    activeKey = parsed.key;
-    activePages.push(parsed.page);
-    prevBatch = parsed.page.batch;
-    if (!parsed.page.continuesWith) {
-      results.push({ connectionId, pages: activePages });
-      activeKey = null;
-      activePages = [];
-      prevBatch = null;
-    } else if (!parsed.continuesSameSlice) {
-      slicePoisoned = true;
-      activeKey = null;
-      activePages = [];
-      prevBatch = null;
-    }
+    retirable.set(batch, [...(retirable.get(batch) ?? []), outcome]);
   }
-  return results;
+  const retirableBatches = [...retirable].map(([batch, files]) => ({
+    directory: batch.directory,
+    manifestSha256: batch.manifestSha256,
+    files,
+  }));
+  return { targetBatchCount, retirableBatches };
 }
 
-function extractUnbatchedWholeFamilySlices(
-  connectionId: string,
-  batches: readonly ValidatedBatch[],
-): KeeperWholeFamilySlice[] {
-  const results: KeeperWholeFamilySlice[] = [];
-  for (const batch of batches) {
-    if ((batch.manifest.errors?.length ?? 0) > 0) continue;
-    const completed = new Set(
-      batch.manifest.completedRetrievalSlices.map((ref) => `${ref.queryScopeId}\0${ref.sliceId}`),
-    );
-    for (const slice of batch.manifest.retrievalSlices) {
-      if (slice.coverage !== "whole-family") continue;
-      if (!completed.has(`${slice.queryScopeId}\0${slice.sliceId}`)) continue;
-      const files = batch.manifest.resourceFiles.filter(
-        (file) => file.queryScopeId === slice.queryScopeId && file.sliceId === slice.sliceId,
-      );
-      if (files.length === 0) continue;
-      results.push({
-        connectionId,
-        pages: files.map((file, idx) => ({
-          batch,
-          slice,
-          resourceFile: file,
-          pageRelativePath: `${batch.directory}/${file.relativePath}`,
-          continuesWith: idx < files.length - 1,
-        })),
-      });
-    }
-  }
-  return results;
-}
-
-async function getKeeperPageComparisons(
-  vaultRoot: string,
-  keeper: KeeperWholeFamilySlice,
-  checkInterrupt: InterruptCheck,
-): Promise<string[] | null> {
-  if (keeper.pageComparisons) return keeper.pageComparisons;
-  const comparisons: string[] = [];
-  for (const page of keeper.pages) {
-    checkInterrupt();
-    const bytes = await readAttestedRawFile(
-      vaultRoot,
-      page.pageRelativePath,
-      page.resourceFile.sha256,
-      CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
-    );
-    if (!bytes) return null;
-    try {
-      comparisons.push(clinicalSearchPageComparison(bytes.toString("utf8")));
-    } catch {
-      return null;
-    }
-  }
-  keeper.pageComparisons = comparisons;
-  return comparisons;
-}
-
-async function getKeeperEntryIndex(
-  vaultRoot: string,
-  keeper: KeeperWholeFamilySlice,
-  checkInterrupt: InterruptCheck,
-): Promise<ReadonlyMap<string, { canonical: string; page: KeeperPage } | null> | null> {
-  if (keeper.entryIndex) return keeper.entryIndex;
-  const merged = new Map<string, { canonical: string; page: KeeperPage } | null>();
-  for (const page of keeper.pages) {
-    checkInterrupt();
-    const bytes = await readAttestedRawFile(
-      vaultRoot,
-      page.pageRelativePath,
-      page.resourceFile.sha256,
-      CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
-    );
-    if (!bytes) return null;
-    const entries = indexClinicalSearchEntries(bytes.toString("utf8"));
-    if (!entries) return null;
-    for (const [key, canonical] of entries) {
-      if (canonical === null || merged.has(key)) merged.set(key, null);
-      else merged.set(key, { canonical, page });
-    }
-  }
-  keeper.entryIndex = merged;
-  return merged;
-}
-
-function groupCandidateSlices(batches: readonly ValidatedBatch[]): ValidatedBatch[][] {
-  const groups: ValidatedBatch[][] = [];
-  let current: ValidatedBatch[] = [];
-  for (const batch of batches) {
-    const slice = batch.manifest.retrievalSlices[0]!;
-    if (current.length > 0) {
-      const prev = current[current.length - 1]!;
-      const prevSlice = prev.manifest.retrievalSlices[0]!;
-      const prevContinues = prev.manifest.batch?.continuesWith;
-      const sameContinuation =
-        prevContinues !== undefined
-        && prevContinues.queryScopeId === slice.queryScopeId
-        && prevContinues.sliceId === slice.sliceId
-        && prevSlice.queryScopeId === slice.queryScopeId
-        && prevSlice.sliceId === slice.sliceId;
-      if (!sameContinuation) {
-        groups.push(current);
-        current = [];
-      }
-    }
-    current.push(batch);
-  }
-  if (current.length > 0) groups.push(current);
-  return groups;
-}
-
-async function verifyWholeFamilySliceCovered(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatches: readonly ValidatedBatch[],
-  keepers: readonly KeeperWholeFamilySlice[],
-  checkInterrupt: InterruptCheck,
-): Promise<ClinicalDuplicatePermanentVetoReason | null> {
-  const cComparisons: string[] = [];
-  for (const batch of cBatches) {
-    checkInterrupt();
-    const file = batch.manifest.resourceFiles[0]!;
-    const bytes = await readAttestedRawFile(
-      vaultRoot,
-      `${batch.directory}/${file.relativePath}`,
-      file.sha256,
-      CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
-    );
-    if (!bytes) return "invalid_run_shape";
-    try {
-      cComparisons.push(clinicalSearchPageComparison(bytes.toString("utf8")));
-    } catch {
-      return "slice_not_covered";
-    }
-  }
-
-  let matchedPagesWithoutAttachments = false;
-  for (const keeper of keepers) {
-    checkInterrupt();
-    if (keeper.pages.length !== cBatches.length) continue;
-    if (!wholeFamilyMetadataMatches(cBatches, keeper)) continue;
-    const kComparisons = await getKeeperPageComparisons(vaultRoot, keeper, checkInterrupt);
-    if (!kComparisons || !cComparisons.every((cmp, i) => cmp === kComparisons[i])) continue;
-    matchedPagesWithoutAttachments = true;
-    if (await wholeFamilyAttachmentsMatch(vaultRoot, index, cBatches, keeper)) {
-      return null;
-    }
-  }
-  return matchedPagesWithoutAttachments ? "attachment_not_covered" : "slice_not_covered";
-}
-
-function wholeFamilyMetadataMatches(
-  cBatches: readonly ValidatedBatch[],
-  keeper: KeeperWholeFamilySlice,
-): boolean {
-  for (let i = 0; i < cBatches.length; i += 1) {
-    const cBatch = cBatches[i]!;
-    const kPage = keeper.pages[i]!;
-    const cSlice = cBatch.manifest.retrievalSlices[0] as SmartSlice;
-    const cFile = cBatch.manifest.resourceFiles[0]!;
-    if (!matchesSharedAuthority(cBatch.manifest, cSlice, kPage.batch.manifest, kPage.slice)) return false;
-    if (cSlice.sliceId !== kPage.slice.sliceId) return false;
-    if (Boolean(cBatch.manifest.batch?.continuesWith) !== kPage.continuesWith) return false;
-    if (cFile.relativePath !== kPage.resourceFile.relativePath || cFile.count !== kPage.resourceFile.count) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function wholeFamilyAttachmentsMatch(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatches: readonly ValidatedBatch[],
-  keeper: KeeperWholeFamilySlice,
-): Promise<boolean> {
-  for (let i = 0; i < cBatches.length; i += 1) {
-    const cBatch = cBatches[i]!;
-    const kPage = keeper.pages[i]!;
-    const cAtts = cBatch.manifest.documentAttachments ?? [];
-    const kAtts = kPage.batch.manifest.documentAttachments ?? [];
-    if (cAtts.length !== kAtts.length) return false;
-    const cMeta = {
-      directory: cBatch.directory,
-      pageSha256: cBatch.manifest.resourceFiles[0]!.sha256,
-      queryScopeId: cBatch.manifest.retrievalSlices[0]!.queryScopeId,
-    };
-    const kMeta = {
-      directory: kPage.batch.directory,
-      pageSha256: kPage.resourceFile.sha256,
-      queryScopeId: kPage.slice.queryScopeId,
-    };
-    for (let j = 0; j < cAtts.length; j += 1) {
-      if (!(await attachmentsMatch(vaultRoot, index, cMeta, kMeta, cAtts[j]!, kAtts[j]!))) return false;
-    }
-  }
-  return true;
-}
-
-async function verifyBoundedWindowBatchCovered(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatch: ValidatedBatch,
-  keepers: readonly KeeperWholeFamilySlice[],
-  checkInterrupt: InterruptCheck,
-): Promise<ClinicalDuplicatePermanentVetoReason | null> {
-  checkInterrupt();
-  const cSlice = cBatch.manifest.retrievalSlices[0] as SmartSlice;
-  const cFile = cBatch.manifest.resourceFiles[0]!;
-  const bytes = await readAttestedRawFile(
-    vaultRoot,
-    `${cBatch.directory}/${cFile.relativePath}`,
-    cFile.sha256,
-    CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
-  );
-  if (!bytes) return "invalid_run_shape";
-  const windowEntries = clinicalBoundedWindowEntries(bytes.toString("utf8"));
-  if (!windowEntries) return "bounded_window_unverifiable";
-
-  const matchedKeepers = keepers.filter((keeper) =>
-    keeper.pages.every((page) => matchesSharedAuthority(cBatch.manifest, cSlice, page.batch.manifest, page.slice)),
-  );
-  if (matchedKeepers.length === 0) return "slice_not_covered";
-
-  const cAttachments = cBatch.manifest.documentAttachments ?? [];
-  for (const att of cAttachments) {
-    if (!windowEntries.has(`${att.resourceType}/${att.resourceId}`)) return "attachment_not_covered";
-  }
-  if (windowEntries.size === 0) return null;
-
-  const indexedKeepers = [];
-  for (const keeper of matchedKeepers) {
-    checkInterrupt();
-    const entryIndex = await getKeeperEntryIndex(vaultRoot, keeper, checkInterrupt);
-    if (entryIndex) indexedKeepers.push(entryIndex);
-  }
-  if (indexedKeepers.length === 0) return "slice_not_covered";
-
-  for (const [entryKey, entryCanonical] of windowEntries) {
-    checkInterrupt();
-    const entryAtts = cAttachments.filter((att) => `${att.resourceType}/${att.resourceId}` === entryKey);
-    const result = await verifyBoundedWindowEntryCovered(
-      vaultRoot,
-      index,
-      cBatch,
-      entryKey,
-      entryCanonical,
-      entryAtts,
-      indexedKeepers,
-    );
-    if (result !== null) return result;
-  }
-  return null;
-}
-
-async function verifyBoundedWindowEntryCovered(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  cBatch: ValidatedBatch,
-  entryKey: string,
-  entryCanonical: string,
-  entryAtts: readonly ClinicalDocumentAttachment[],
-  indexedKeepers: readonly ReadonlyMap<string, { canonical: string; page: KeeperPage } | null>[],
-): Promise<ClinicalDuplicatePermanentVetoReason | null> {
-  let matchedCanonical = false;
-  const cMeta = {
-    directory: cBatch.directory,
-    pageSha256: cBatch.manifest.resourceFiles[0]!.sha256,
-    queryScopeId: cBatch.manifest.retrievalSlices[0]!.queryScopeId,
-  };
-  for (const entryIndex of indexedKeepers) {
-    const candidate = entryIndex.get(entryKey);
-    if (!candidate || candidate.canonical !== entryCanonical) continue;
-    matchedCanonical = true;
-    const kPage = candidate.page;
-    const kAtts = kPage.batch.manifest.documentAttachments ?? [];
-    const kMeta = {
-      directory: kPage.batch.directory,
-      pageSha256: kPage.resourceFile.sha256,
-      queryScopeId: kPage.slice.queryScopeId,
-    };
-    let allAttsMatched = true;
-    for (const cAtt of entryAtts) {
-      const kAtt = kAtts.find(
-        (item) =>
-          item.resourceType === cAtt.resourceType
-          && item.resourceId === cAtt.resourceId
-          && item.attachmentIndex === cAtt.attachmentIndex,
-      );
-      if (!kAtt || !(await attachmentsMatch(vaultRoot, index, cMeta, kMeta, cAtt, kAtt))) {
-        allAttsMatched = false;
-        break;
-      }
-    }
-    if (allAttsMatched) return null;
-  }
-  return matchedCanonical ? "attachment_not_covered" : "slice_not_covered";
-}
-
-async function verifyCandidateSemanticCoverage(
-  vaultRoot: string,
-  index: PermanentKeeperIndex,
-  connectionId: string,
-  batches: readonly ValidatedBatch[],
-  shard: ClinicalChangeReceiptShardInspection,
-  checkInterrupt: InterruptCheck,
-): Promise<ClinicalDuplicatePermanentVetoReason | null> {
-  const keepers = index.wholeFamilySlicesByConnection.get(connectionId) ?? [];
-  for (const sliceBatches of groupCandidateSlices(batches)) {
-    checkInterrupt();
-    const lastBatch = sliceBatches[sliceBatches.length - 1]!;
-    if (lastBatch.manifest.batch?.continuesWith) return "slice_not_covered";
-    const slice = sliceBatches[0]!.manifest.retrievalSlices[0] as SmartSlice;
-    if (slice.coverage === "whole-family") {
-      const veto = await verifyWholeFamilySliceCovered(vaultRoot, index, sliceBatches, keepers, checkInterrupt);
-      if (veto !== null) return veto;
-    } else {
-      for (const batch of sliceBatches) {
-        const veto = await verifyBoundedWindowBatchCovered(vaultRoot, index, batch, keepers, checkInterrupt);
-        if (veto !== null) return veto;
-      }
-    }
-  }
-  const survivingBindings = index.bindingKeysByConnection.get(connectionId) ?? new Set<string>();
-  for (const parent of shard.bindingParents) {
-    if (!survivingBindings.has(`${parent.matchKey}\0${parent.system}`)) {
-      return "binding_parent_uncovered";
-    }
-  }
-  return null;
-}
-
-function hasAnyDirIn(batches: readonly { directory: string }[], pinned: ReadonlySet<string>): boolean {
-  return batches.some((batch) => pinned.has(batch.directory));
-}
-
-type RunIdentity = Pick<RawRunGroup, "connectionId" | "runId"> & {
-  batches: readonly { directory: string }[];
-};
-
-function hasExternalDeferral(
-  run: RunIdentity,
-  runRef: string,
-  jobIdsByDir: ReadonlyMap<string, Set<string>>,
-  external: ClinicalDuplicateExternalDeferrals,
-): boolean {
-  if (external.deferAll) return true;
-  if (external.deferredConnectionIds?.has(run.connectionId)) return true;
-  if (external.deferredRunIds?.has(run.runId)) return true;
-  if (external.deferredRunRefs?.has(runRef)) return true;
-  if (external.deferredJobIds && external.deferredJobIds.size > 0) {
-    for (const batch of run.batches) {
-      const jobs = jobIdsByDir.get(batch.directory);
-      if (jobs && [...jobs].some((id) => external.deferredJobIds!.has(id))) return true;
-    }
-  }
-  return false;
-}
-
-/** Reads every pin, deferral and receipt input once; shared by classification and the locked recheck. */
-async function collectCleanupVaultState(
-  vaultRoot: string,
-  cutoffMs: number,
-  readExternalDeferrals: ReadClinicalDuplicateExternalDeferrals | undefined,
-  checkInterrupt: InterruptCheck,
-) {
-  checkInterrupt();
-  const { runs, externalPredecessorPinnedDirs, knownConnections } = await collectRawRunGroups(
-    vaultRoot,
-    cutoffMs,
-    checkInterrupt,
-  );
-  const eventState = await collectEventPinnedDirs(vaultRoot, checkInterrupt);
-  const receiptState = await collectReceiptShards(vaultRoot, checkInterrupt);
-  const repeatState = await collectRepeatEvidence(vaultRoot, receiptState.maxGenerationByConnection, checkInterrupt);
-  const activeRetrieval = await collectRetrievalActiveState(
-    vaultRoot,
-    knownConnections,
-    receiptState.maxGenerationByConnection,
-    checkInterrupt,
-  );
-  const enrichmentState = await collectEnrichmentState(vaultRoot, checkInterrupt);
-  checkInterrupt();
-  const externalDeferrals = readExternalDeferrals ? await readExternalDeferrals(vaultRoot) : {};
-  return {
-    runs,
-    externalPredecessorPinnedDirs,
-    eventState,
-    receiptState,
-    repeatState,
-    activeRetrieval,
-    enrichmentState,
-    externalDeferrals,
-    globalUnreadable: eventState.unreadable || receiptState.unreadable || repeatState.unreadable,
-  };
-}
-
-export async function classifyClinicalDuplicateRuns(input: {
+export async function classifyClinicalRawRetirement(input: {
   vaultRoot: string;
   cutoffIso?: string;
-  readExternalDeferrals?: ReadClinicalDuplicateExternalDeferrals;
   signal?: AbortSignal | null;
   shouldYield?: () => boolean;
-}): Promise<ClinicalDuplicateCleanupClassification> {
+}): Promise<ClinicalRawRetirementClassification> {
   const cutoffIso = input.cutoffIso ?? CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO;
   const cutoffMs = Date.parse(cutoffIso);
-  if (!Number.isFinite(cutoffMs)) throw new Error("Invalid clinical duplicate cleanup cutoff timestamp.");
-
+  if (!Number.isFinite(cutoffMs)) throw new Error("Invalid clinical raw retirement cutoff timestamp.");
   const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
-  const {
-    runs,
-    externalPredecessorPinnedDirs,
-    eventState,
-    receiptState,
-    repeatState,
-    activeRetrieval,
-    enrichmentState,
-    externalDeferrals,
-    globalUnreadable,
-  } = await collectCleanupVaultState(input.vaultRoot, cutoffMs, input.readExternalDeferrals, checkInterrupt);
-  const permanentVetoes: ClinicalDuplicateVetoedRun[] = [];
-  const deferredRuns: ClinicalDuplicateDeferredRun[] = [];
-  const vetoCounts: Partial<Record<ClinicalDuplicatePermanentVetoReason, number>> = {};
-  const deferralCounts: Partial<Record<ClinicalDuplicateDeferralReason, number>> = {};
-
-  const permanentSurvivors: RawRunGroup[] = [];
-  const phase2Candidates: Array<{
-    run: RawRunGroup;
-    runRef: string;
-    batches: ValidatedBatch[];
-    shard: ClinicalChangeReceiptShardInspection & { generation: number };
-  }> = [];
-
-  const phase1Pins = {
-    eventPinnedDirs: eventState.pinnedDirs,
-    witnessPinnedDirs: receiptState.witnessPinnedDirs,
-    locatorPinnedDirs: repeatState.locatorPinnedDirs,
-    externalPredecessorPinnedDirs,
-    createdEffectDirs: enrichmentState.createdEffectDirs,
-    shardsByRunRef: receiptState.shardsByRunRef,
-  };
-
-  for (const run of runs) {
-    checkInterrupt();
-    if (!run.isTarget) {
-      permanentSurvivors.push(run);
-      continue;
-    }
-    if (globalUnreadable) {
-      deferredRuns.push({ connectionId: run.connectionId, runId: run.runId, reason: "unreadable_runtime_state" });
-      incrementCount(deferralCounts, "unreadable_runtime_state");
-      continue;
-    }
-
-    const phase1 = await evaluatePhase1Candidate(input.vaultRoot, run, phase1Pins, checkInterrupt);
-    if (phase1.kind === "vetoed") {
-      permanentVetoes.push({ connectionId: run.connectionId, runId: run.runId, reason: phase1.reason });
-      incrementCount(vetoCounts, phase1.reason);
-      if (phase1.reason !== "invalid_run_shape" && phase1.reason !== "missing_or_invalid_receipt") {
-        permanentSurvivors.push(run);
-      }
-      continue;
-    }
-
-    const deferral = evaluateTemporaryDeferral(
-      run,
-      phase1.runRef,
-      phase1.shard.generation,
-      {
-        activeRetrieval,
-        enrichmentState,
-        externalDeferrals,
-        maxGenerationByConnection: receiptState.maxGenerationByConnection,
-      },
-    );
-    if (deferral !== null) {
-      deferredRuns.push({ connectionId: run.connectionId, runId: run.runId, reason: deferral });
-      incrementCount(deferralCounts, deferral);
-      continue;
-    }
-    phase2Candidates.push({ run, runRef: phase1.runRef, batches: phase1.batches, shard: phase1.shard });
-  }
-
-  const eligibleRuns = await evaluatePhase2Candidates({
-    vaultRoot: input.vaultRoot,
-    phase2Candidates,
-    permanentSurvivors,
-    shardsByRunRef: receiptState.shardsByRunRef,
-    permanentVetoes,
-    vetoCounts,
-    checkInterrupt,
-  });
-
-  const targetRunCount = runs.filter((run) => run.isTarget).length;
-  return {
+  const pins = await collectPins(input.vaultRoot, checkInterrupt);
+  const result: ClinicalRawRetirementClassification = {
     cutoffIso,
-    targetRunCount,
-    eligibleRuns,
-    eligibleFileCount: eligibleRuns.reduce((sum, run) => sum + run.fileCount, 0),
-    eligibleByteCount: eligibleRuns.reduce((sum, run) => sum + run.byteCount, 0),
-    permanentVetoes,
-    deferredRuns,
-    vetoCounts,
-    deferralCounts,
+    unreadablePins: pins.unreadable,
+    targetBatchCount: 0,
+    retirableBatches: [],
+    retirableFileCount: 0,
+    retirableByteCount: 0,
+    keptFileCounts: {},
   };
+  if (pins.unreadable) return result;
+  const context = { vaultRoot: input.vaultRoot, pins, cutoffMs, counts: result.keptFileCounts, checkInterrupt };
+  for (const batches of (await collectRawBatches(input.vaultRoot, checkInterrupt)).values()) {
+    const classified = await classifyConnection(batches, context);
+    result.targetBatchCount += classified.targetBatchCount;
+    result.retirableBatches.push(...classified.retirableBatches);
+  }
+  const files = result.retirableBatches.flatMap((batch) => batch.files);
+  result.retirableFileCount = files.length;
+  result.retirableByteCount = files.reduce((sum, file) => sum + file.byteLength, 0);
+  return result;
 }
 
-async function evaluatePhase2Candidates(params: {
-  vaultRoot: string;
-  phase2Candidates: ReadonlyArray<{
-    run: RawRunGroup;
-    runRef: string;
-    batches: ValidatedBatch[];
-    shard: ClinicalChangeReceiptShardInspection & { generation: number };
-  }>;
-  permanentSurvivors: readonly RawRunGroup[];
-  shardsByRunRef: ReadonlyMap<string, ClinicalChangeReceiptShardInspection>;
-  permanentVetoes: ClinicalDuplicateVetoedRun[];
-  vetoCounts: Partial<Record<ClinicalDuplicatePermanentVetoReason, number>>;
-  checkInterrupt: InterruptCheck;
-}): Promise<EligibleClinicalDuplicateRun[]> {
-  const eligibleRuns: EligibleClinicalDuplicateRun[] = [];
-  if (params.phase2Candidates.length === 0) return eligibleRuns;
-  const keeperIndex = await buildPermanentKeeperIndex(
-    params.vaultRoot,
-    params.permanentSurvivors,
-    params.shardsByRunRef,
-    params.checkInterrupt,
-  );
-  for (const candidate of params.phase2Candidates) {
-    params.checkInterrupt();
-    const veto = await verifyCandidateSemanticCoverage(
-      params.vaultRoot,
-      keeperIndex,
-      candidate.run.connectionId,
-      candidate.batches,
-      candidate.shard,
-      params.checkInterrupt,
-    );
-    if (veto !== null) {
-      params.permanentVetoes.push({ connectionId: candidate.run.connectionId, runId: candidate.run.runId, reason: veto });
-      incrementCount(params.vetoCounts, veto);
-      continue;
-    }
-    const receiptStat = await safeStatAndHashVaultFile(params.vaultRoot, candidate.shard.relativePath);
-    if (receiptStat.kind !== "ok") {
-      params.permanentVetoes.push({
-        connectionId: candidate.run.connectionId,
-        runId: candidate.run.runId,
-        reason: "missing_or_invalid_receipt",
-      });
-      incrementCount(params.vetoCounts, "missing_or_invalid_receipt");
-      continue;
-    }
-    const expectedSha256ByPath = collectExpectedSha256ByPath(
-      candidate.batches,
-      candidate.shard.relativePath,
-      receiptStat.integrity.sha256,
-    );
-    const fileCount = Object.keys(expectedSha256ByPath).length;
-    const byteCount = candidate.batches.reduce((sum, batch) => sum + batch.totalBytes, 0) + receiptStat.integrity.byteSize;
-    eligibleRuns.push({
-      connectionId: candidate.run.connectionId,
-      runId: candidate.run.runId,
-      runRef: candidate.runRef,
-      generation: candidate.shard.generation,
-      batchDirs: candidate.batches.map((batch) => batch.directory),
-      expectedSha256ByPath,
-      receiptRelativePath: candidate.shard.relativePath,
-      receiptRowCount: candidate.shard.rowCount,
-      fileCount,
-      byteCount,
-    });
-  }
-  return eligibleRuns;
-}
-
-async function evaluatePhase1Candidate(
-  vaultRoot: string,
-  run: RawRunGroup,
-  state: {
-    eventPinnedDirs: ReadonlySet<string>;
-    witnessPinnedDirs: ReadonlySet<string>;
-    locatorPinnedDirs: ReadonlySet<string>;
-    externalPredecessorPinnedDirs: ReadonlySet<string>;
-    createdEffectDirs: ReadonlySet<string>;
-    shardsByRunRef: ReadonlyMap<string, ClinicalChangeReceiptShardInspection>;
-  },
-  checkInterrupt: InterruptCheck,
-): Promise<
-  | { kind: "vetoed"; reason: ClinicalDuplicatePermanentVetoReason }
-  | {
-      kind: "ok";
-      runRef: string;
-      batches: ValidatedBatch[];
-      shard: ClinicalChangeReceiptShardInspection & { generation: number };
-    }
-> {
-  const batches = await validateBatchedSmartRunStructure(vaultRoot, run, checkInterrupt);
-  if (!batches) return { kind: "vetoed", reason: "invalid_run_shape" };
-  let runRef: string;
-  try {
-    runRef = clinicalChangeRunRef(run.runId);
-  } catch {
-    return { kind: "vetoed", reason: "invalid_run_shape" };
-  }
-  const shard = state.shardsByRunRef.get(runRef);
-  if (!validateCandidateReceipt(run, batches, shard)) {
-    return { kind: "vetoed", reason: "missing_or_invalid_receipt" };
-  }
-  if (shard.hasDurableEffects || hasAnyDirIn(batches, state.createdEffectDirs)) {
-    return { kind: "vetoed", reason: "durable_effects" };
-  }
-  const pinned = findPinVeto(batches, state);
-  if (pinned !== null) return { kind: "vetoed", reason: pinned };
-  return { kind: "ok", runRef, batches, shard };
-}
-
-function findPinVeto(
-  batches: readonly { directory: string }[],
-  pins: {
-    eventPinnedDirs: ReadonlySet<string>;
-    witnessPinnedDirs: ReadonlySet<string>;
-    locatorPinnedDirs: ReadonlySet<string>;
-    externalPredecessorPinnedDirs: ReadonlySet<string>;
-  },
-): ClinicalDuplicatePermanentVetoReason | null {
-  if (hasAnyDirIn(batches, pins.eventPinnedDirs)) return "event_raw_ref_pinned";
-  if (hasAnyDirIn(batches, pins.witnessPinnedDirs)) return "witness_pinned";
-  if (hasAnyDirIn(batches, pins.locatorPinnedDirs)) return "locator_pinned";
-  if (hasAnyDirIn(batches, pins.externalPredecessorPinnedDirs)) return "external_predecessor_pinned";
-  return null;
-}
-
-function evaluateTemporaryDeferral(
-  run: RunIdentity,
-  runRef: string,
-  generation: number,
-  state: {
-    activeRetrieval: {
-      checkpointConnections: ReadonlySet<string>;
-      prefixConnections: ReadonlySet<string>;
-      deferAllCheckpoint: boolean;
-      deferAllPrefix: boolean;
-    };
-    enrichmentState: {
-      pendingJobDirs: ReadonlySet<string>;
-      jobIdsByDir: ReadonlyMap<string, Set<string>>;
-      deferAll: boolean;
-    };
-    externalDeferrals: ClinicalDuplicateExternalDeferrals;
-    maxGenerationByConnection: ReadonlyMap<string, number>;
-  },
-): ClinicalDuplicateDeferralReason | null {
-  if (state.activeRetrieval.deferAllCheckpoint || state.activeRetrieval.checkpointConnections.has(run.connectionId)) {
-    return "active_retrieval_checkpoint";
-  }
-  if (state.activeRetrieval.deferAllPrefix || state.activeRetrieval.prefixConnections.has(run.connectionId)) {
-    return "active_retrieval_prefix";
-  }
-  if (state.enrichmentState.deferAll || hasAnyDirIn(run.batches, state.enrichmentState.pendingJobDirs)) {
-    return "pending_enrichment_job";
-  }
-  if (hasExternalDeferral(run, runRef, state.enrichmentState.jobIdsByDir, state.externalDeferrals)) {
-    return "pending_external_work";
-  }
-  const maxGeneration = state.maxGenerationByConnection.get(run.connectionId) ?? generation;
-  if (generation >= maxGeneration) return "not_yet_superseded";
-  return null;
-}
-
-function collectExpectedSha256ByPath(
-  batches: readonly ValidatedBatch[],
-  receiptRelativePath: string,
-  receiptSha256: string,
-): Record<string, string> {
-  const map: Record<string, string> = { [receiptRelativePath]: receiptSha256 };
-  for (const batch of batches) {
-    map[batch.manifestPath] = batch.manifestSha256;
-    for (const file of batch.manifest.resourceFiles) {
-      map[`${batch.directory}/${file.relativePath}`] = file.sha256;
-    }
-    for (const attachment of batch.manifest.documentAttachments ?? []) {
-      if (attachment.status === "downloaded") {
-        map[`${batch.directory}/${attachment.relativePath}`] = attachment.sha256;
-      }
-    }
-  }
-  return map;
-}
-
-function validateVerifiedRunReceipt(
-  verifiedRun: EligibleClinicalDuplicateRun,
-  shard: ClinicalChangeReceiptShardInspection | undefined,
-): boolean {
-  const batches = verifiedRun.batchDirs.map((directory) => {
-    const manifestPath = `${directory}/manifest.json`;
-    return { manifestPath, manifestSha256: verifiedRun.expectedSha256ByPath[manifestPath] ?? "" };
-  });
-  return validateCandidateReceipt(verifiedRun, batches, shard)
-    && !shard.hasDurableEffects
-    && shard.generation === verifiedRun.generation
-    && shard.rowCount === verifiedRun.receiptRowCount;
-}
+// ---------------------------------------------------------------------------
+// Apply.
 
 const CLINICAL_DUPLICATE_CLEANUP_LOCK_RESOURCE = { key: "clinical-enrichment", label: "Clinical document enrichment" };
 
 /**
- * Holds the clinical-enrichment resource lock and the canonical write lock. Both are re-entrant,
- * so the hosted apply loop holds them once around its recheck and every delete.
+ * Holds the clinical-enrichment resource lock and the canonical write lock. Both are
+ * re-entrant, so the hosted apply loop holds them once around its recheck and every commit.
  */
 export async function withClinicalDuplicateCleanupLocks<T>(vaultRoot: string, run: () => Promise<T>): Promise<T> {
   return withCanonicalResourceLocks({
@@ -1909,210 +582,111 @@ export async function withClinicalDuplicateCleanupLocks<T>(vaultRoot: string, ru
 }
 
 /**
- * Rereads the mutable state once, under the cleanup locks, for every run this pass classified
- * eligible: pins, deferrals and the receipt shard. Evidence equivalence is not re-proved: raw files
- * are immutable, keepers are never cleanup targets, and each delete re-hashes its preimages.
- * Returns the runs that can no longer be retired, keyed by runRef.
+ * Rereads the pins under the cleanup locks and drops every file that something
+ * now names. Content proof is not redone: raw is immutable and holders are never
+ * retired. Returns nothing when the pins cannot be read.
  */
-export async function recheckClinicalDuplicateRunsUnderLocks(input: {
+export async function recheckClinicalRawRetirementUnderLocks(input: {
   vaultRoot: string;
-  classification: Pick<ClinicalDuplicateCleanupClassification, "cutoffIso" | "eligibleRuns">;
-  readExternalDeferrals?: ReadClinicalDuplicateExternalDeferrals;
+  classification: Pick<ClinicalRawRetirementClassification, "retirableBatches">;
   signal?: AbortSignal | null;
   shouldYield?: () => boolean;
-}): Promise<Map<string, ClinicalDuplicateRecheckReason>> {
+}): Promise<RetirableClinicalBatch[]> {
   return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
-    const state = await collectCleanupVaultState(
-      input.vaultRoot,
-      Date.parse(input.classification.cutoffIso),
-      input.readExternalDeferrals,
-      createInterruptCheck(input.signal, input.shouldYield),
-    );
-    const skipped = new Map<string, ClinicalDuplicateRecheckReason>();
-    for (const run of input.classification.eligibleRuns) {
-      const reason = recheckEligibleRun(run, state);
-      if (reason !== null) skipped.set(run.runRef, reason);
-    }
-    return skipped;
+    const pins = await collectPins(input.vaultRoot, createInterruptCheck(input.signal, input.shouldYield));
+    if (pins.unreadable) return [];
+    return input.classification.retirableBatches.flatMap((batch) => {
+      const files = batch.files.filter((file) => pinReason(file.relativePath, batch.directory, pins) === null);
+      return files.length > 0 ? [{ ...batch, files }] : [];
+    });
   });
 }
 
-function recheckEligibleRun(
-  run: EligibleClinicalDuplicateRun,
-  state: Awaited<ReturnType<typeof collectCleanupVaultState>>,
-): ClinicalDuplicateRecheckReason | null {
-  if (state.globalUnreadable) return "unreadable_runtime_state";
-  // A batch directory added to the run after classification would be orphaned by the delete.
-  const currentDirs = state.runs
-    .find((group) => group.connectionId === run.connectionId && group.runId === run.runId)
-    ?.batches.map((batch) => batch.directory);
-  if (!currentDirs || !isDeepStrictEqual([...currentDirs].sort(), [...run.batchDirs].sort())) {
-    return "invalid_run_shape";
+/** Groups rechecked batches into commits of at most MAX_FILES_PER_COMMIT files. */
+export function chunkClinicalRawRetirement(batches: readonly RetirableClinicalBatch[]): RetirableClinicalBatch[][] {
+  const chunks: RetirableClinicalBatch[][] = [];
+  let current: RetirableClinicalBatch[] = [];
+  let fileCount = 0;
+  for (const batch of batches) {
+    if (current.length > 0 && fileCount + batch.files.length > MAX_FILES_PER_COMMIT) {
+      chunks.push(current);
+      current = [];
+      fileCount = 0;
+    }
+    current.push(batch);
+    fileCount += batch.files.length;
   }
-  const shard = state.receiptState.shardsByRunRef.get(run.runRef);
-  if (!validateVerifiedRunReceipt(run, shard)) {
-    return shard?.hasDurableEffects ? "durable_effects" : "missing_or_invalid_receipt";
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function assertRetirementPreimages(vaultRoot: string, batch: RetirableClinicalBatch): Promise<void> {
+  const manifest = await safeStatAndHashVaultFile(vaultRoot, `${batch.directory}/manifest.json`);
+  if (manifest.kind !== "ok" || manifest.integrity.sha256 !== batch.manifestSha256
+    || await vaultFileExists(vaultRoot, `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`)) {
+    throw new Error("Clinical raw batch changed before retirement commit.");
   }
-  const batches = run.batchDirs.map((directory) => ({ directory }));
-  if (hasAnyDirIn(batches, state.enrichmentState.createdEffectDirs)) return "durable_effects";
-  const pinned = findPinVeto(batches, {
-    eventPinnedDirs: state.eventState.pinnedDirs,
-    witnessPinnedDirs: state.receiptState.witnessPinnedDirs,
-    locatorPinnedDirs: state.repeatState.locatorPinnedDirs,
-    externalPredecessorPinnedDirs: state.externalPredecessorPinnedDirs,
-  });
-  if (pinned !== null) return pinned;
-  return evaluateTemporaryDeferral(
-    { connectionId: run.connectionId, runId: run.runId, batches },
-    run.runRef,
-    run.generation,
-    {
-      activeRetrieval: state.activeRetrieval,
-      enrichmentState: state.enrichmentState,
-      externalDeferrals: state.externalDeferrals,
-      maxGenerationByConnection: state.receiptState.maxGenerationByConnection,
-    },
-  );
+  for (const file of batch.files) {
+    const hashed = await safeStatAndHashVaultFile(vaultRoot, file.relativePath);
+    if (hashed.kind !== "ok" || hashed.integrity.sha256 !== file.sha256 || hashed.integrity.byteSize !== file.byteLength) {
+      throw new Error("Clinical raw preimage changed before retirement commit.");
+    }
+  }
+}
+
+function retirementRecord(batch: RetirableClinicalBatch, retiredAt: string): ClinicalRawRetirement {
+  return {
+    schemaVersion: "murph.clinical-raw-retirement.v1",
+    manifestSha256: batch.manifestSha256,
+    retiredAt,
+    files: batch.files.map((file) => file.relativePath.slice(batch.directory.length + 1)).sort(),
+  };
 }
 
 /**
- * Retires one rechecked eligible run in one guarded, audited Core batch. Every file's sha256 must
- * still match what classification attested. Empty batch directories are swept once per pass by
- * pruneEmptyClinicalDuplicateBatchDirectories.
+ * Retires one chunk of rechecked batches in one guarded, audited Core write: each
+ * file is deleted only if its bytes still match, and each batch gains its
+ * `retired.json`.
  */
-export async function executeClinicalDuplicateRunCleanup(input: {
+export async function retireClinicalRawBatches(input: {
   vaultRoot: string;
-  run: EligibleClinicalDuplicateRun;
+  batches: readonly RetirableClinicalBatch[];
+  retiredAt: string;
   /** Fires after staging and validation, immediately before the first durable commit write. */
   onCommitStart?: () => void;
-}): Promise<ClinicalDuplicateRunCleanupResult> {
+}): Promise<{ retiredFileCount: number; retiredByteCount: number }> {
   return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
-    const deletes = await buildGuardedDeleteList(input.vaultRoot, input.run);
-    const totalBytes = deletes.reduce((sum, entry) => sum + entry.expectedTargetReceipt.byteLength, 0);
+    for (const batch of input.batches) await assertRetirementPreimages(input.vaultRoot, batch);
+    const files = input.batches.flatMap((batch) => batch.files);
+    const retiredByteCount = files.reduce((sum, file) => sum + file.byteLength, 0);
     await applyCanonicalWriteBatch({
       vaultRoot: input.vaultRoot,
-      operationType: "clinical_duplicate_raw_cleanup",
-      summary: "Retire superseded zero-effect clinical raw run",
+      operationType: "clinical_raw_retirement",
+      summary: "Retire duplicate clinical raw copies",
       audit: {
         action: "vault_repair",
-        commandName: "vault-usecases.executeClinicalDuplicateRunCleanup",
-        summary: `Retired superseded zero-effect clinical raw run (files=${deletes.length}, bytes=${totalBytes}).`,
+        commandName: "vault-usecases.retireClinicalRawBatches",
+        summary: `Retired duplicate clinical raw copies (batches=${input.batches.length}, files=${files.length}, bytes=${retiredByteCount}).`,
       },
       onBeforeCommit: input.onCommitStart ?? null,
-      deletes,
-    });
-    return { deletedFileCount: deletes.length, deletedByteCount: totalBytes };
-  });
-}
-
-async function buildGuardedDeleteList(
-  vaultRoot: string,
-  eligible: EligibleClinicalDuplicateRun,
-): Promise<Array<{ relativePath: string; allowRaw: boolean; expectedTargetReceipt: { sha256: string; byteLength: number } }>> {
-  const deletes: Array<{
-    relativePath: string;
-    allowRaw: boolean;
-    expectedTargetReceipt: { sha256: string; byteLength: number };
-  }> = [];
-
-  const shardHash = await safeStatAndHashVaultFile(vaultRoot, eligible.receiptRelativePath);
-  const expectedShardSha = eligible.expectedSha256ByPath[eligible.receiptRelativePath];
-  if (shardHash.kind !== "ok" || !expectedShardSha || shardHash.integrity.sha256 !== expectedShardSha) {
-    throw new Error("Clinical change receipt shard preimage changed before cleanup commit.");
-  }
-  deletes.push({
-    relativePath: eligible.receiptRelativePath,
-    allowRaw: false,
-    expectedTargetReceipt: {
-      sha256: shardHash.integrity.sha256,
-      byteLength: shardHash.integrity.byteSize,
-    },
-  });
-
-  for (const batchDir of [...eligible.batchDirs].reverse()) {
-    const files = (await walkVaultFiles(vaultRoot, batchDir)).sort((a, b) => {
-      const aManifest = a.endsWith("/manifest.json") ? 0 : 1;
-      const bManifest = b.endsWith("/manifest.json") ? 0 : 1;
-      return aManifest - bManifest || a.localeCompare(b);
-    });
-    for (const relativePath of files) {
-      const expectedSha = eligible.expectedSha256ByPath[relativePath];
-      const hashed = await safeStatAndHashVaultFile(vaultRoot, relativePath);
-      if (hashed.kind !== "ok" || !expectedSha || hashed.integrity.sha256 !== expectedSha) {
-        throw new Error("Clinical raw preimage changed before cleanup commit.");
-      }
-      deletes.push({
-        relativePath,
+      deletes: files.map((file) => ({
+        relativePath: file.relativePath,
         allowRaw: true,
-        expectedTargetReceipt: {
-          sha256: hashed.integrity.sha256,
-          byteLength: hashed.integrity.byteSize,
-        },
-      });
-    }
-  }
-  if (deletes.length !== Object.keys(eligible.expectedSha256ByPath).length) {
-    throw new Error("Clinical raw file inventory changed before cleanup commit.");
-  }
-  return deletes;
+        expectedTargetReceipt: { sha256: file.sha256, byteLength: file.byteLength },
+      })),
+      rawContents: input.batches.map((batch) => ({
+        targetRelativePath: `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`,
+        content: `${JSON.stringify(retirementRecord(batch, input.retiredAt), null, 2)}\n`,
+        originalFileName: CLINICAL_RAW_RETIREMENT_FILENAME,
+        mediaType: "application/json",
+      })),
+    });
+    return { retiredFileCount: files.length, retiredByteCount };
+  });
 }
 
-async function pruneEmptyDirectoryTree(vaultRoot: string, relativeDir: string): Promise<boolean> {
-  const resolved = await resolveVaultPathOnDisk(vaultRoot, relativeDir);
-  let entries;
-  try {
-    const info = await lstat(resolved.absolutePath);
-    if (!info.isDirectory() || info.isSymbolicLink()) return false;
-    entries = await readdir(resolved.absolutePath, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFileError(error)) return true;
-    throw error;
-  }
-  let allEmpty = true;
-  for (const entry of entries) {
-    if (entry.isDirectory() && !entry.isSymbolicLink()) {
-      const childEmpty = await pruneEmptyDirectoryTree(vaultRoot, `${relativeDir}/${entry.name}`);
-      if (!childEmpty) allEmpty = false;
-    } else {
-      allEmpty = false;
-    }
-  }
-  if (!allEmpty) return false;
-  try {
-    await rmdir(resolved.absolutePath);
-    return true;
-  } catch (error) {
-    if (isMissingFileError(error)) return true;
-    if (error instanceof Error && "code" in error && (error.code === "ENOTEMPTY" || error.code === "EEXIST")) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-/** Idempotent sweep of empty clinical `*-batch-*` directories left by a post-commit crash or receipt replay. */
-export async function pruneEmptyClinicalDuplicateBatchDirectories(vaultRoot: string): Promise<number> {
-  const base = await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir");
-  let connections;
-  try {
-    connections = await readdir(base.absolutePath, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFileError(error)) return 0;
-    throw error;
-  }
-  let removed = 0;
-  for (const conn of connections) {
-    if (!conn.isDirectory() || conn.isSymbolicLink()) continue;
-    const connRel = `raw/clinical/fhir/${conn.name}`;
-    const connPath = await resolveVaultPathOnDisk(vaultRoot, connRel);
-    const dirs = await readdir(connPath.absolutePath, { withFileTypes: true });
-    for (const dir of dirs) {
-      if (!dir.isDirectory() || dir.isSymbolicLink() || !BATCH_DIR_PATTERN.test(dir.name)) continue;
-      if (await pruneEmptyDirectoryTree(vaultRoot, `${connRel}/${dir.name}`)) removed += 1;
-    }
-  }
-  return removed;
-}
+// ---------------------------------------------------------------------------
+// Runtime-other attribution for the dry-run log.
 
 async function countFilesRecursive(dirPath: string): Promise<number> {
   let entries;
@@ -2131,18 +705,22 @@ async function countFilesRecursive(dirPath: string): Promise<number> {
   return total;
 }
 
+async function countEnrichmentSubdir(enrichmentRoot: string, counts: ClinicalRecordsRuntimeSubdirFileCounts): Promise<void> {
+  for (const entry of await readdir(enrichmentRoot, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile()) counts.enrichmentJobs += 1;
+    else if (entry.isDirectory()) {
+      const subPath = path.join(enrichmentRoot, entry.name);
+      if (entry.name.startsWith("extraction-")) counts.enrichmentExtractionCache += await countFilesRecursive(subPath);
+      else counts.enrichmentOther += await countFilesRecursive(subPath);
+    }
+  }
+}
+
 /** Aggregate file counts by fixed subdirectory buckets under `.runtime/operations/clinical-records`. */
-export async function countClinicalRecordsRuntimeSubdirs(
-  vaultRoot: string,
-): Promise<ClinicalRecordsRuntimeSubdirFileCounts> {
+export async function countClinicalRecordsRuntimeSubdirs(vaultRoot: string): Promise<ClinicalRecordsRuntimeSubdirFileCounts> {
   const counts: ClinicalRecordsRuntimeSubdirFileCounts = {
-    root: 0,
-    enrichmentJobs: 0,
-    enrichmentExtractionCache: 0,
-    enrichmentOther: 0,
-    repeatEvidence: 0,
-    retrievalResume: 0,
-    other: 0,
+    root: 0, enrichmentJobs: 0, enrichmentExtractionCache: 0, enrichmentOther: 0, repeatEvidence: 0, retrievalResume: 0, other: 0,
   };
   const runtimeRoot = resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot;
   let entries;
@@ -2168,18 +746,11 @@ export async function countClinicalRecordsRuntimeSubdirs(
   return counts;
 }
 
-async function countEnrichmentSubdir(
-  enrichmentRoot: string,
-  counts: ClinicalRecordsRuntimeSubdirFileCounts,
-): Promise<void> {
-  const entries = await readdir(enrichmentRoot, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isFile()) counts.enrichmentJobs += 1;
-    else if (entry.isDirectory()) {
-      const subPath = path.join(enrichmentRoot, entry.name);
-      if (entry.name.startsWith("extraction-")) counts.enrichmentExtractionCache += await countFilesRecursive(subPath);
-      else counts.enrichmentOther += await countFilesRecursive(subPath);
-    }
+export async function hasClinicalRawEvidence(vaultRoot: string): Promise<boolean> {
+  try {
+    return (await stat((await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir")).absolutePath)).isDirectory();
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
   }
 }

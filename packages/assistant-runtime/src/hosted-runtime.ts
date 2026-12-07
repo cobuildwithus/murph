@@ -855,7 +855,7 @@ export interface HostedWorkspaceRuntimeJobOptions {
   /** Optional override for the one-time clinical duplicate raw cleanup pass (defaults to compiled mode). */
   clinicalDuplicateCleanupMode?: HostedClinicalDuplicateCleanupMode;
   /** Optional test hook to inject cleanup execution faults inside the quiescent boundary. */
-  executeClinicalDuplicateRunCleanup?: RunHostedClinicalDuplicateCleanupInput["executeRunCleanup"];
+  executeClinicalRawRetirement?: RunHostedClinicalDuplicateCleanupInput["executeRetirement"];
   /** Invocation-scoped diagnostic scalars for the completion log; never authority. */
   fetchTransportDiagnostics?: { read(): HostedRuntimeRedactedObject } | null;
   createCheckpointSnapshot: HostedWorkspaceSnapshotCheckpointBuilder;
@@ -8002,7 +8002,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               vaultRoot: restored.vaultRoot,
               userId: input.request.userId,
               mode: options.clinicalDuplicateCleanupMode,
-              executeRunCleanup: options.executeClinicalDuplicateRunCleanup,
+              executeRetirement: options.executeClinicalRawRetirement,
               idleCheckpointTrigger: idleCheckpointPhaseLogDetails.idleCheckpointTrigger,
               runtimeOwnerHandoffRequested,
               canonicalWriteReceiptRecoveryFailed,

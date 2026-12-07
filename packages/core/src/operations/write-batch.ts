@@ -59,16 +59,6 @@ export const WRITE_OPERATION_SCHEMA_VERSION = "murph.write-operation.v1";
 export const WRITE_OPERATION_DIRECTORY = ".runtime/operations";
 export const TERMINAL_WRITE_OPERATION_PRUNE_MIN_RETAINED_COUNT = 0;
 export const TERMINAL_WRITE_OPERATION_PRUNE_RETENTION_MS = 0;
-const CLINICAL_CHANGE_RECEIPT_SHARD_PATTERN =
-  /^ledger\/clinical-change-receipts\/[a-f0-9]{64}\.jsonl$/u;
-
-function isGuardedClinicalReceiptShardDelete(
-  targetRelativePath: string,
-  expectedTargetReceipt: CommittedPayloadReceipt | undefined,
-): boolean {
-  return expectedTargetReceipt !== undefined
-    && CLINICAL_CHANGE_RECEIPT_SHARD_PATTERN.test(normalizeRelativeVaultPath(targetRelativePath));
-}
 
 type WriteOperationStatus = "staged" | "committing" | "committed" | "rolled_back" | "failed";
 type WriteOperationActionState = "staged" | "applied" | "reused" | "rolled_back";
@@ -2343,10 +2333,7 @@ export class WriteBatch {
     const normalizedTarget = normalizeRelativeVaultPath(targetRelativePath);
     await assertWriteTargetPolicyForVault(this.vaultRoot, normalizedTarget, {
       kind: "delete",
-      allowAppendOnlyJsonl: isGuardedClinicalReceiptShardDelete(
-        normalizedTarget,
-        options.expectedTargetReceipt,
-      ),
+      allowAppendOnlyJsonl: options.allowAppendOnlyJsonl,
       allowRaw: options.allowRaw,
       messages: {
         appendOnlyDisallowed: "Use stageJsonlAppend for ledger and audit shards.",
@@ -3760,10 +3747,6 @@ export class WriteBatch {
       prepareTarget: async () =>
         await prepareVerifiedDeleteTarget(this.vaultRoot, action.targetRelativePath, {
           kind: "delete",
-          allowAppendOnlyJsonl: isGuardedClinicalReceiptShardDelete(
-            action.targetRelativePath,
-            action.expectedTargetReceipt,
-          ),
           allowRaw: action.allowRaw,
         }),
     });
