@@ -1246,6 +1246,7 @@ while :; do sleep 0.01; done
         outputDir: path.join(tempRoot, "scratch"),
       });
       const encryptedBytes = await readFile(encrypted.encryptedFilePath);
+      expect(encrypted.encryptedMd5).toBe(createHash("md5").update(encryptedBytes).digest("hex"));
       const ref = createHostedWorkspaceSnapshotTestRef({
         aad,
         encrypted,
@@ -1407,7 +1408,7 @@ while :; do sleep 0.01; done
       aad, objectKey, snapshotId, userId,
       encrypted: {
         compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
-        encryptedByteSize: archiveBytes + 16, encryptedFilePath: "unused.snapshot.enc",
+        encryptedByteSize: archiveBytes + 16, encryptedFilePath: "unused.snapshot.enc", encryptedMd5: "0".repeat(32),
         encryptedObjectSha256: "0".repeat(64), fileCount: 1, ivBase64,
         plaintextArchiveSha256: "0".repeat(64), temporaryDirectoryPath: "unused",
         totalPlainBytes: archiveBytes,
@@ -2053,6 +2054,7 @@ async function createLegacyUstarEncryptedSnapshot(input: {
       compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
       encryptedByteSize: encryptedBytes.byteLength,
       encryptedFilePath,
+      encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
       encryptedObjectSha256: createHash("sha256").update(encryptedBytes).digest("hex"),
       fileCount: 1,
       ivBase64: input.ivBase64,

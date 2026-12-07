@@ -6305,7 +6305,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
   });
 
-  it("awaits usage recording before responding when the context lacks waitUntil", async () => {
+  it("registers usage settlement with the invocation when the context lacks waitUntil", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
       Response.json({
         platformAiUsageAllowedAfter: true,
@@ -6335,6 +6335,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
 
     expect(response.status).toBe(200);
+    await settleWaitUntilForTest();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       "https://web.example.test/api/internal/hosted-execution/usage/record?runtimeAuthority=1&runtimeAttempt=attempt_provider_egress_credential&runtimeGeneration=7&runtimeWorkspaceVersion=4",
@@ -6404,6 +6405,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
 
     expect(transcriptResponse.status).toBe(200);
+    await settleWaitUntilForTest();
     expect(revokeActiveRuntimePlatformAiUsage).toHaveBeenCalledExactlyOnceWith({
       attemptId: "attempt_provider_egress_credential",
       generation: "7",

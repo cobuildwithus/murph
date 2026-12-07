@@ -157,13 +157,11 @@ export async function findLiveWorkoutRefreshTargets(
 
 async function findStructuredWorkoutRecords(vault: string) {
   const query = await loadQueryRuntime('live workout query reads')
-  const records = await query.readCanonicalEntityFamilySource(vault, 'event')
-  return records
-    .filter((record) => record.kind === 'activity_session')
-    .flatMap((record) => {
-      const parsed = workoutSessionSchema.safeParse(record.attributes.workout)
-      return parsed.success ? [{ record, workout: parsed.data }] : []
-    })
+  const records = await query.readCanonicalEntityFamilySource(vault, 'event', { eventKinds: ['activity_session'] })
+  return records.flatMap((record) => {
+    const parsed = workoutSessionSchema.safeParse(record.attributes.workout)
+    return parsed.success ? [{ record, workout: parsed.data }] : []
+  })
 }
 
 export function parseShownWorkout(shown: WorkoutShowResult): WorkoutSession {

@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { HOSTED_RUNTIME_PROCESS_ENV } from '@murphai/hosted-execution/env'
 import type { Cli, Formatter } from 'incur'
 
 import { installSqliteExperimentalWarningFilterWithOptions } from '@murphai/runtime-state/node/sqlite-warning-filter'
@@ -367,6 +368,7 @@ async function stopWarmCodexAppServerForCliExit(): Promise<void> {
 }
 
 export function loadCliEnvFiles(cwd = process.cwd()): void {
+  if (process.env[HOSTED_RUNTIME_PROCESS_ENV] === '1') return
   // Keep exported shell variables authoritative while allowing repo-local
   // `.env` files to provide defaults for operator commands.
   for (const fileName of ['.env.local', '.env']) {

@@ -14,7 +14,7 @@ import { MURPH_NATIVE_SLEEP_CARD_ENABLED_ENV } from "@murphai/assistant-runtime/
 import {
   HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
 } from "@murphai/hosted-execution/orchestration-control";
-import { parseHostedWorkspaceReadResponse } from "@murphai/hosted-execution/parsers";
+import { isHostedWorkspaceSnapshotV2Ref, parseHostedWorkspaceReadResponse } from "@murphai/hosted-execution/parsers";
 
 import type {
   HostedRuntimeLatencyPhaseBreakdown,
@@ -28,6 +28,7 @@ import type {
 } from "./env.js";
 import {
   hasHostedRunnerModelCredential,
+  readHostedRunnerAllowedSecretKeys,
   isHostedRunnerOpenAiProvider,
 } from "./hosted-env-policy.ts";
 import {
@@ -103,7 +104,6 @@ interface RuntimeInvocationPreparationInputs {
   workspaceRead: HostedWorkspaceReadResponse;
   workspaceReadElapsedMs: number;
   workspaceSnapshotPathHashSecret: Promise<string | null>;
-  stores: RunnerUserStores;
   runtimeStoreEnsureElapsedMs: number;
 }
 
@@ -200,32 +200,33 @@ export class RuntimeInvocationPreparation {
       }
     }
     const preloadedRuntimeCryptoContext = input.preloaded?.runtimeCryptoContext;
-    // Both reads are admitted member inputs. Neither grants execution authority;
-    // fenced preparation still requires the exact slot and write fence.
-    const [workspaceRead, stores] = await Promise.all([
-      preloadedWorkspaceRead
-        ? Promise.resolve(preloadedWorkspaceRead)
-        : this.input.readHostedWorkspaceFromWeb(input.input.userId, { timeoutMs })
-            .finally(() => { workspaceReadElapsedMs = Math.max(0, Date.now() - startedAtMs); }),
-      this.input.loadRunnerStores(input.input.userId, {
-        ...(preloadedRuntimeCryptoContext !== undefined ? { runtimeCryptoContext: preloadedRuntimeCryptoContext } : {}),
-        webControlTimeoutMs: timeoutMs,
-      })
-        .finally(() => { runtimeStoreEnsureElapsedMs = Math.max(0, Date.now() - startedAtMs); }),
-    ]);
-    this.input.assertWorkspaceBelongsToRunnerUser(workspaceRead.workspace, input.input.userId);
-    if (stores.userId !== input.input.userId) {
-      throw new Error("Hosted runtime preparation stores belong to another user.");
-    }
-    // Start target-independent read-only preparation (R2 secrets, path-hash key,
-    // and snapshot restore presigning) immediately so it overlaps with standby
-    // claim, select_target, bindStandbySlot, and container readiness.
     const configSource: StringEnvSource = {
       ...toStringEnvSource(this.input.runnerRuntimeEnvSource),
       HOSTED_EXECUTION_ALLOWED_RUNNER_SECRET_KEYS:
         this.input.env.allowedRunnerSecretKeys ?? undefined,
     };
-    const readRunnerSecrets = async () => await stores.readRunnerSecrets();
+    const workspace = preloadedWorkspaceRead
+      ? Promise.resolve(preloadedWorkspaceRead)
+      : this.input.readHostedWorkspaceFromWeb(input.input.userId, { timeoutMs })
+          .finally(() => { workspaceReadElapsedMs = Date.now() - startedAtMs; });
+    const loadStores = () => {
+      const storeStartedAt = Date.now();
+      return this.input.loadRunnerStores(input.input.userId, {
+        ...(preloadedRuntimeCryptoContext !== undefined ? { runtimeCryptoContext: preloadedRuntimeCryptoContext } : {}),
+        webControlTimeoutMs: timeoutMs,
+      }).finally(() => { runtimeStoreEnsureElapsedMs = Date.now() - storeStartedAt; });
+    };
+    const needsSecrets = readHostedRunnerAllowedSecretKeys(configSource).size > 0;
+    const [workspaceRead, stores] = await Promise.all([
+      workspace,
+      needsSecrets ? loadStores() : workspace.then(({ workspace }) =>
+        isHostedWorkspaceSnapshotV2Ref(workspace?.snapshotRef ?? null) ? loadStores() : null),
+    ]);
+    this.input.assertWorkspaceBelongsToRunnerUser(workspaceRead.workspace, input.input.userId);
+    if (stores && stores.userId !== input.input.userId) {
+      throw new Error("Hosted runtime preparation stores belong to another user.");
+    }
+    const readRunnerSecrets = async () => needsSecrets && stores ? stores.readRunnerSecrets() : {};
     const runnerSecrets = input.commandBudget
       ? runRuntimeProcessingCommandStep({
           budget: input.commandBudget,
@@ -243,13 +244,13 @@ export class RuntimeInvocationPreparation {
       budget: input.commandBudget ?? null,
       onBudgetTimeout: recordUnavailableError,
       operation: async () =>
-        await prepareHostedWorkspaceSnapshotRestore({
+        stores ? await prepareHostedWorkspaceSnapshotRestore({
           configSource,
           crypto: stores.crypto,
           onPreparationUnavailable: recordUnavailableError,
           userId: input.input.userId,
           workspace: workspaceRead.workspace,
-        }),
+        }) : null,
       stepTimeoutMs: this.input.env.webControlTimeoutMs,
     }).then((result) => ({ result, unavailableErrors }));
     // Allocation can fail before prepareWithInputs awaits these promises; observe
@@ -264,7 +265,6 @@ export class RuntimeInvocationPreparation {
       workspaceRead,
       workspaceReadElapsedMs,
       workspaceSnapshotPathHashSecret,
-      stores,
       runtimeStoreEnsureElapsedMs,
     };
   }
@@ -291,7 +291,7 @@ export class RuntimeInvocationPreparation {
         stepTimeoutMs: this.input.env.webControlTimeoutMs,
       });
     }
-    const { workspaceRead, workspaceReadElapsedMs, stores, runtimeStoreEnsureElapsedMs } = preparation;
+    const { workspaceRead, workspaceReadElapsedMs, runtimeStoreEnsureElapsedMs } = preparation;
     const workspaceVersion = workspaceRead.workspace?.version ?? "0";
     const { platformAiUsageAllowed, assistantExecutionBlocked, invocationProcessingMode } =
       resolveInvocationAdmission(workspaceRead, input.input);

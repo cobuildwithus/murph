@@ -45,6 +45,14 @@ export interface HostedMailboxItemRow {
 
 export type HostedMailboxItemRecord = HostedMailboxItem;
 
+export function committedHostedMailboxWake(item: HostedMailboxItem, expectedUserId: string) {
+  return {
+    expectedUserId,
+    mailboxItemId: item.id,
+    knownCheckpoint: { lane: item.lane, laneSeq: item.laneSeq, userId: item.userId, ensureWorkspace: true as const },
+  };
+}
+
 export interface HostedMailboxRuntimeFetchLaneCursor {
   lane: HostedMailboxLane | string;
   importedSeq: bigint | number | string;
@@ -350,7 +358,6 @@ function projectHostedRuntimeMailboxProjectionItem(input: {
   }
 
   return projectHostedMailboxItem({
-    assistantInputLookupKey: null,
     causalSeq: row.itemCausalSeq,
     consumedAt: row.itemConsumedAt,
     createdAt: requireHostedRuntimeMailboxProjectionValue(
@@ -380,7 +387,6 @@ function projectHostedRuntimeMailboxProjectionItem(input: {
       "Hosted mailbox projected item occurredAt",
     ),
     payloadBytes: row.itemPayloadBytes,
-    payloadHash: row.itemPayloadHash,
     payloadInlineCiphertext: row.itemPayloadInlineCiphertext,
     payloadRef: row.itemPayloadRef,
     payloadSchema: requireHostedRuntimeMailboxProjectionValue(
@@ -430,7 +436,7 @@ function requireHostedRuntimeMailboxProjectionValue<T>(
 }
 
 export function projectHostedMailboxItem(
-  record: HostedMailboxItemRow,
+  record: Omit<HostedMailboxItemRow, "assistantInputLookupKey" | "payloadHash">,
   options: {
     payloadAvailabilityAt?: Date | null;
   } = {},

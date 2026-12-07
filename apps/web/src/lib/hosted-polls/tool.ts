@@ -2,6 +2,7 @@ import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { requireHostedRuntimeCallbackTx, type HostedRuntimeIdentity } from "../hosted-execution/runtime-owner";
 import "server-only";
+import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { createHash } from "node:crypto";
 import type { HostedConversationPoll } from "@prisma/client";
 import { CONVERSATION_POLL_PAGE_SIZE, type ConversationPollAction, type ConversationPollRequest, type ConversationPollResponse } from "@murphai/hosted-execution/conversation-polls";
@@ -30,7 +31,7 @@ export async function handleHostedConversationPollTool(input: {
   if (action.action === "create") return createPoll(input, route);
   const conversationKeys = createHostedExternalThreadIdentityLookupKeyReadCandidates({ channel: route.channel, threadId: route.target });
   const scope = { memberId: input.memberId, channel: route.channel, conversationKey: { in: conversationKeys } };
-  if (action.action === "list") return listPolls(scope, action.cursor);
+  if (action.action === "list") return runWithHostedDomainRootUnwrapCache(() => listPolls(scope, action.cursor));
   const [row] = await prisma.hostedConversationPoll.findMany({ where: { ...scope, id: action.pollRef }, take: 1 });
   if (!row) throw hostedOnboardingError({ code: "INVALID_REQUEST", httpStatus: 400, message: "Poll not found in this conversation. Use list to find its pollRef." });
   const definition = await readPollDefinition(row);

@@ -64,6 +64,7 @@ export interface EncryptedWorkspaceSnapshotFile {
   compression: typeof HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION;
   encryptedByteSize: number;
   encryptedFilePath: string;
+  encryptedMd5: string;
   encryptedObjectSha256: string;
   fileCount: number;
   ivBase64: string;
@@ -129,9 +130,11 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
     cipher.setAAD(Buffer.from(serializeHostedWorkspaceSnapshotV2Aad(input.aad)));
     const plaintextArchiveHash = createHash("sha256");
     const encryptedObjectHash = createHash("sha256");
+    const encryptedMd5 = createHash("md5");
     const encryptedCounter = createBoundedHashTransform({
       authTagBytes: HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES,
-      hash: encryptedObjectHash,
+      sha256: encryptedObjectHash,
+      md5: encryptedMd5,
       maxBytes: input.maxEncryptedBytes,
     });
     assertHostedWorkspaceSnapshotConstructionLive(input.signal);
@@ -222,6 +225,7 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
     const authTag = cipher.getAuthTag();
     await appendFile(encryptedFilePath, authTag);
     encryptedObjectHash.update(authTag);
+    encryptedMd5.update(authTag);
 
     const encryptedByteSize = encryptedCounter.byteCount + authTag.byteLength;
     if (encryptedByteSize >= input.maxEncryptedBytes) {
@@ -239,6 +243,7 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
       compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
       encryptedByteSize,
       encryptedFilePath,
+      encryptedMd5: encryptedMd5.digest("hex"),
       encryptedObjectSha256,
       fileCount: plan.files.size,
       ivBase64: input.ivBase64,
@@ -986,7 +991,8 @@ function isNodeErrorCode(error: unknown, code: string): boolean {
 
 function createBoundedHashTransform(input: {
   authTagBytes: number;
-  hash: ReturnType<typeof createHash>;
+  sha256: ReturnType<typeof createHash>;
+  md5: ReturnType<typeof createHash>;
   maxBytes: number;
 }): Transform & { byteCount: number } {
   let byteCount = 0;
@@ -997,7 +1003,8 @@ function createBoundedHashTransform(input: {
         callback(new RangeError("Hosted workspace snapshot exceeds the configured size limit."));
         return;
       }
-      input.hash.update(chunk);
+      input.sha256.update(chunk);
+      input.md5.update(chunk);
       callback(null, chunk);
     },
   }) as Transform & { byteCount: number };

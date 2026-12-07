@@ -137,6 +137,7 @@ export async function demoteHostedMemberLinqGroupChatBindingsTx(input: {
     },
   });
   const bindingsBeforeLocks = await readBindings();
+  if (bindingsBeforeLocks.length === 0) return { mailboxConsumedAt: null };
   const lockedMemberIds = [...new Set(
     bindingsBeforeLocks.map((binding) => binding.memberId),
   )].sort();

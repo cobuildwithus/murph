@@ -1045,15 +1045,16 @@ export class RunnerContainer extends Container {
     return this.ctx.storage.sql ? this.requireRunnerSlotStore().readOptional() : null;
   }
 
-  private authorizeBoundUser(userId: string): void {
+  private authorizeBoundUser(userId: string): HostedStandbySlotBinding | null {
     const binding = this.readRunnerSlotBindingOptional();
     if (!binding && this.slotNamespace === "runner" && !isHostedRunnerTargetName(this.durableObjectName)) {
       // Old exact-member instances have no slot row and are drain-only callers.
-      return;
+      return null;
     }
     if (binding?.state !== "bound" || binding.userId !== requireRunnerSlotUserId(userId)) {
       throw new Error("Hosted standby slot is not bound to the runtime user.");
     }
+    return binding;
   }
 
   private assertRunnerSlotNamespace(slotName: string): void {
@@ -1148,12 +1149,11 @@ export class RunnerContainer extends Container {
   async startSupervisedInvocation(
     payload: HostedExecutionContainerSupervisedInvocationRequest,
   ): Promise<{ accepted: true }> {
-    this.authorizeBoundUser(payload.userId);
+    const target = this.authorizeBoundUser(payload.userId);
     const parsed = parseHostedExecutionContainerInvokeInput(payload);
     const request = parsed.job.request;
     if (request.userId !== payload.userId) throw new Error("Hosted runtime member mismatch.");
-    const target = this.requireRunnerSlotStore().read();
-    if (target.state !== "bound") throw new Error("Hosted runtime slot is not bound.");
+    if (target?.state !== "bound") throw new Error("Hosted runtime slot is not bound.");
     const identity = { attemptId: request.attemptId, generation: request.leaseGeneration };
     const authority = await commandHostedRuntimeOwner({
       source: this.environment, userId: payload.userId,
@@ -1169,7 +1169,8 @@ export class RunnerContainer extends Container {
     // an ambiguous invocation; reconciliation inspects this exact target.
     if (receipts.register(identity, { workspaceVersion: request.workspaceVersion,
       platformAiUsageAllowed: authority.owner.platformAiUsageAllowed }) === "existing") return { accepted: true };
-    const result = this.invoke(payload);
+    this.authorizeBoundUser(parsed.userId);
+    const result = this.invokeParsed(parsed);
     this.ctx.waitUntil(result.then(async () => {
       if (!receipts.complete(identity)) return;
       const recorded = await recordHostedRuntimeOwnerCompletion({
@@ -1286,9 +1287,12 @@ export class RunnerContainer extends Container {
     payload: HostedExecutionContainerInvokeRequest,
   ): Promise<HostedExecutionRunnerJobResult> {
     this.authorizeBoundUser(payload.userId);
+    return this.invokeParsed(parseHostedExecutionContainerInvokeInput(payload));
+  }
+
+  private async invokeParsed(input: HostedExecutionContainerInvokeInput): Promise<HostedExecutionRunnerJobResult> {
     this.noteContainerInteraction();
     const invocationInteractionGeneration = this.containerInteractionGeneration;
-    const input = parseHostedExecutionContainerInvokeInput(payload);
     const routeUserId = readHostedExecutionRunnerJobUserId(input.job);
     if (
       this.workspaceInvocationNoPointerAbort

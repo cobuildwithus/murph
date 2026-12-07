@@ -8,7 +8,7 @@ import {
   type HostedCryptoDomain,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
-import { HostedBillingStatus, type HostedLinqDailyState, type Prisma } from "@prisma/client";
+import { HostedBillingStatus, type HostedLinqDailyState, Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -961,23 +961,9 @@ async function createDirectPreparationTransitionFixture(input: {
 } = {}) {
   mocks.enforceDirectMailboxPreparation = true;
   const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
-  const hostedLinqDeliveryFindMany = vi.fn().mockResolvedValue([{
-    groupJoinOutreach: {
-      id: "hgrpjoa_activation_transition",
-      offer: {
-        group: {
-          id: "hgrp_activation_transition",
-          joinCode: "join_activation_transition",
-          runtimeMember: { suspendedAt: null },
-          runtimeMemberId: "member_group_runtime",
-        },
-        revokedAt: null,
-      },
-    },
-    groupJoinOutreachId: "hgrpjoa_activation_transition",
-    id: "hld_group_opener_activation_transition",
-    linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-    phoneNumberLookupKey: createHostedPhoneLookupKey("+15550000000"),
+  const readGroupJoinOutreachQuery = vi.fn().mockResolvedValue([{
+    joinCode: "join_activation_transition",
+    outreachId: "hgrpjoa_activation_transition",
   }]);
   const hostedInviteCreate = vi.fn().mockImplementation(async ({ data }) => data);
   const groupOffer = {
@@ -1007,7 +993,7 @@ async function createDirectPreparationTransitionFixture(input: {
     hostedLinqDelivery: {
       create: vi.fn().mockResolvedValue({ id: "delivery_created" }),
       findFirst: vi.fn().mockResolvedValue(null),
-      findMany: hostedLinqDeliveryFindMany,
+      findMany: vi.fn().mockResolvedValue([]),
       findUnique: vi.fn().mockResolvedValue(null),
       update: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -1033,6 +1019,16 @@ async function createDirectPreparationTransitionFixture(input: {
     },
     hostedMemberRouting,
     hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
+  });
+  const defaultQueryRaw = prisma.$queryRaw.getMockImplementation() as
+    | ((...args: unknown[]) => unknown)
+    | undefined;
+  prisma.$queryRaw.mockImplementation(async (query: readonly string[], ...values: unknown[]) => {
+    const sql = Array.isArray(query) ? query.join(" ").toLowerCase() : "";
+    if (sql.includes("hosted_group_join_outreach")) {
+      return readGroupJoinOutreachQuery(query, ...values);
+    }
+    return defaultQueryRaw ? defaultQueryRaw(query, ...values) : [];
   });
   if (input.existingPhone) {
     const findUnique = vi.mocked(prisma.hostedMemberIdentity!.findUnique!);
@@ -1075,7 +1071,7 @@ async function createDirectPreparationTransitionFixture(input: {
 
   return {
     hostedInviteCreate,
-    hostedLinqDeliveryFindMany,
+    readGroupJoinOutreachQuery,
     hostedMemberRouting,
     prisma,
     providerDomainsAfterTransactionStart,
@@ -4004,7 +4000,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const { resolveHostedLinqDirectPreparationMemberId } = await vi.importActual<
       typeof import("@/src/lib/hosted-onboarding/webhook-provider-linq")
     >("@/src/lib/hosted-onboarding/webhook-provider-linq");
-    const { prisma, hostedMemberRouting, hostedLinqDeliveryFindMany, providerDomainsAfterTransactionStart, restoreRootMock } =
+    const { prisma, hostedMemberRouting, readGroupJoinOutreachQuery, providerDomainsAfterTransactionStart, restoreRootMock } =
       await createDirectPreparationTransitionFixture();
     const record = await hostedMemberRouting.findUnique({ where: { memberId: "member_123" } });
     if (!record) throw new Error("Expected the existing routing fixture.");
@@ -4027,7 +4023,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     } });
     hostedMemberRouting.findUnique.mockClear();
     hostedMemberRouting.upsert.mockClear();
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockImplementation(
       resolveHostedLinqDirectPreparationMemberId,
     );
@@ -4072,9 +4068,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("does not reuse a missing continuation member when direct preparation can discover it", async () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
-    const { prisma, hostedLinqDeliveryFindMany, providerDomainsAfterTransactionStart, restoreRootMock } =
+    const { prisma, readGroupJoinOutreachQuery, providerDomainsAfterTransactionStart, restoreRootMock } =
       await createDirectPreparationTransitionFixture();
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce("member_123");
@@ -4672,29 +4668,22 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.signalHostedMailboxAppendRuntime.mockRejectedValueOnce(
       new Error("Temporal unavailable"),
     );
-    const eligibleGroupDeliveries = [{
-      groupJoinOutreach: {
-        id: "hgrpjoa_later_eligible",
-        offer: {
-          group: {
-            id: "hgrp_later_eligible",
-            joinCode: "join_later_eligible",
-            runtimeMember: { suspendedAt: null },
-            runtimeMemberId: "member_group_runtime",
-          },
-          revokedAt: null,
-        },
-      },
-      groupJoinOutreachId: "hgrpjoa_later_eligible",
-      id: "hld_group_opener_later_eligible",
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      phoneNumberLookupKey: createHostedPhoneLookupKey("+15550000000"),
-    }];
-    const hostedLinqDeliveryFindMany = vi.fn()
+    const readGroupJoinOutreachQuery = vi.fn()
       .mockResolvedValueOnce([])
-      .mockResolvedValue(eligibleGroupDeliveries);
+      .mockResolvedValue([{
+        joinCode: "join_later_eligible",
+        outreachId: "hgrpjoa_later_eligible",
+      }]);
     const hostedInviteCreate = vi.fn().mockImplementation(async ({ data }) => data);
-    const groupOffer = eligibleGroupDeliveries[0]!.groupJoinOutreach.offer;
+    const groupOffer = {
+      group: {
+        id: "hgrp_later_eligible",
+        joinCode: "join_later_eligible",
+        runtimeMember: { suspendedAt: null },
+        runtimeMemberId: "member_group_runtime",
+      },
+      revokedAt: null,
+    };
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedGroupMember: {
@@ -4714,7 +4703,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedLinqDelivery: {
         create: vi.fn().mockResolvedValue({ id: "delivery_created" }),
         findFirst: vi.fn().mockResolvedValue(null),
-        findMany: hostedLinqDeliveryFindMany,
+        findMany: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn().mockResolvedValue(null),
         update: vi.fn().mockResolvedValue({}),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -4741,6 +4730,16 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMemberRouting,
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
+    const defaultQueryRaw = prisma.$queryRaw.getMockImplementation() as
+      | ((...args: unknown[]) => unknown)
+      | undefined;
+    prisma.$queryRaw.mockImplementation(async (query: readonly string[], ...values: unknown[]) => {
+      const sql = Array.isArray(query) ? query.join(" ").toLowerCase() : "";
+      if (sql.includes("hosted_group_join_outreach")) {
+        return readGroupJoinOutreachQuery(query, ...values);
+      }
+      return defaultQueryRaw ? defaultQueryRaw(query, ...values) : [];
+    });
     prisma.$transaction = vi.fn(async (
       callback: (transaction: typeof prisma) => Promise<unknown>,
     ) => callback(prisma));
@@ -4760,7 +4759,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       signature: null,
       timestamp: null,
     })).rejects.toThrow("Temporal unavailable");
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(1);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledTimes(1);
@@ -4779,7 +4778,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       reason: "duplicate-webhook-event",
     });
     expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(2);
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(1);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(hostedMemberRouting.upsert).toHaveBeenCalledTimes(1);
@@ -4810,7 +4809,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "sent-signup-link",
     });
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(3);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(2);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(2);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
@@ -4822,7 +4821,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("re-prepares an explicit-null direct preflight before active group routing", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -4851,7 +4850,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(mocks.resolveHostedFamilyPhoneInvitePreparation)
         .toHaveBeenCalledOnce();
       expect(mocks.resolveHostedFamilyInviteTokenForInbound).toHaveBeenCalledOnce();
-      expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(2);
+      expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
       expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
       expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
       expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledTimes(1);
@@ -4868,7 +4867,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("prepares stable inactive group-reply routing before the webhook transaction", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -4904,7 +4903,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         isFullHostedMemberRoutingRecordQuery(query)
       )).toHaveLength(1);
       expect(providerDomainsAfterTransactionStart).toEqual([]);
-      expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(2);
+      expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
       expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
       expect(mocks.appendHostedMailboxEnvelopeWithSourceMessageTx)
         .not.toHaveBeenCalled();
@@ -5165,9 +5164,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   });
 
   it("admits ordinary conversation without unused identity preparation", async () => {
-    const { prisma, hostedLinqDeliveryFindMany, restoreRootMock } =
+    const { prisma, readGroupJoinOutreachQuery, restoreRootMock } =
       await createDirectPreparationTransitionFixture({ existingPhone: true });
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValue("member_123");
     const projection = vi.spyOn(memberIdentityStore, "projectHostedMemberIdentityState");
     const identityRoots = vi.spyOn(memberIdentityStore, "readHostedMemberIdentityControlRootKeyIds");
@@ -5295,7 +5294,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("preserves a Family candidate-signing failure before transactional owners", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5331,7 +5330,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(1);
       expect(mocks.acceptHostedFamilyInviteFromPhoneTx).not.toHaveBeenCalled();
-      expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+      expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
       expect(hostedInviteCreate).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(hostedMemberRouting.upsert).not.toHaveBeenCalled();
@@ -5347,7 +5346,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("fails closed when an active direct member repeatedly receives explicit-null preparation", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5377,7 +5376,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         .toHaveBeenCalledTimes(2);
       expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(2);
       expect(mocks.resolveHostedFamilyInviteTokenForInbound).not.toHaveBeenCalled();
-      expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+      expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(hostedInviteCreate).not.toHaveBeenCalled();
       expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
@@ -5396,7 +5395,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     async (authority) => {
       const {
         hostedInviteCreate,
-        hostedLinqDeliveryFindMany,
+        readGroupJoinOutreachQuery,
         hostedMemberRouting,
         prisma,
         restoreRootMock,
@@ -5443,7 +5442,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           .toHaveBeenCalledTimes(1);
         expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(1);
         expect(mocks.resolveHostedFamilyInviteTokenForInbound).not.toHaveBeenCalled();
-        expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+        expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
         expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
         expect(hostedInviteCreate).not.toHaveBeenCalled();
         expect(mocks.appendHostedMailboxEnvelopeWithSourceMessageTx)
@@ -8152,77 +8151,33 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     ) {
       throw new Error("Expected group-outreach lookup keys.");
     }
-    const hostedLinqDeliveryFindMany = vi.fn(async ({ where }: {
-      where?: {
-        AND?: Array<{
-          OR?: Array<{
-            linqChatLookupKey?: { in?: string[] };
-          }>;
-        }>;
-        groupJoinOutreach?: {
-          is?: {
-            participantPhoneLookupKey?: { in?: string[] };
-          };
-        };
-        messageLookupKey?: { in?: string[] };
-        source?: string;
-        template?: string;
-      };
-    }) => {
-      const participantPhoneLookupKeys =
-        where?.groupJoinOutreach?.is?.participantPhoneLookupKey?.in ?? [];
-      const linqChatLookupKeys = where?.AND
-        ?.flatMap((condition) => condition.OR ?? [])
-        .flatMap((condition) => condition.linqChatLookupKey?.in ?? [])
-        ?? [];
-      const messageLookupKeys = where?.messageLookupKey?.in ?? [];
-      return where?.source === "hosted_group_join_outreach"
-        && where?.template === "group_join_outreach"
-        && participantPhoneLookupKeys.includes(participantPhoneLookupKey)
-        && linqChatLookupKeys.includes(linqChatLookupKey)
-          ? [{
-              groupJoinOutreach: {
-                id: newerGroupJoinOutreachId,
-                offer: {
-                  group: {
-                    id: newerGroupId,
-                    joinCode: newerGroupJoinCode,
-                    runtimeMember: { suspendedAt: null },
-                    runtimeMemberId: "member_group_runtime_newer",
-                  },
-                  revokedAt: null,
-                },
-              },
-              groupJoinOutreachId: newerGroupJoinOutreachId,
-              id: "hld_group_opener_newer",
-              linqChatLookupKey,
-              messageLookupKey: providerNewerGroupOutreachLookupKey,
-              phoneNumberLookupKey: participantPhoneLookupKey,
-            }, {
-              groupJoinOutreach: {
-                id: groupJoinOutreachId,
-                offer: {
-                  group: {
-                    id: groupId,
-                    joinCode: groupJoinCode,
-                    runtimeMember: { suspendedAt: null },
-                    runtimeMemberId: "member_group_runtime",
-                  },
-                  revokedAt: null,
-                },
-              },
-              groupJoinOutreachId,
-              id: "hld_group_opener",
-              linqChatLookupKey,
-              messageLookupKey: providerGroupOutreachLookupKey,
-              phoneNumberLookupKey: participantPhoneLookupKey,
-            }].filter((delivery) =>
-              messageLookupKeys.includes(delivery.messageLookupKey)
-            )
-          : [];
+    const readGroupJoinOutreachQuery = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const compiled = Prisma.sql(strings, ...values);
+      if (!compiled.sql.toLowerCase().includes("hosted_group_join_outreach")) {
+        return [];
+      }
+      if (
+        !compiled.values.includes("hosted_group_join_outreach")
+        || !compiled.values.includes("group_join_outreach")
+        || !compiled.values.includes(participantPhoneLookupKey)
+        || !compiled.values.includes(linqChatLookupKey)
+      ) {
+        return [];
+      }
+      return [{
+        joinCode: newerGroupJoinCode,
+        messageLookupKey: providerNewerGroupOutreachLookupKey,
+        outreachId: newerGroupJoinOutreachId,
+      }, {
+        joinCode: groupJoinCode,
+        messageLookupKey: providerGroupOutreachLookupKey,
+        outreachId: groupJoinOutreachId,
+      }]
+        .filter((entry) => compiled.values.includes(entry.messageLookupKey))
+        .map(({ joinCode, outreachId }) => ({ joinCode, outreachId }));
     });
     const prismaMocks = {
-      $queryRaw: vi.fn().mockResolvedValue([]),
+      $queryRaw: readGroupJoinOutreachQuery,
       hostedGroupJoinOutreach: {
         findFirst: vi.fn().mockResolvedValue({
           offer: {
@@ -8251,7 +8206,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedLinqDelivery: {
         create: vi.fn().mockResolvedValue({ id: "hld_signup" }),
         findFirst: vi.fn().mockResolvedValue(null),
-        findMany: hostedLinqDeliveryFindMany,
+        findMany: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn().mockResolvedValue(null),
         update: vi.fn().mockResolvedValue(undefined),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),

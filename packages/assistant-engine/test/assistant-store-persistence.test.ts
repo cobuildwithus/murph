@@ -312,15 +312,8 @@ describe('assistant store persistence seams', () => {
       transcriptPath,
     })
 
-    const runtimeEvents = await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)
-    expect(runtimeEvents).toContainEqual(
-      expect.objectContaining({
-        component: 'state',
-        entityId: session.sessionId,
-        entityType: 'session',
-        kind: 'session.upserted',
-        level: 'info',
-      }),
+    expect(await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)).not.toContainEqual(
+      expect.objectContaining({ kind: 'session.upserted' }),
     )
   })
 
@@ -548,9 +541,7 @@ describe('assistant store persistence seams', () => {
     await writeFile(sidecar, 'obsolete fixture')
     await writeAssistantSession(paths, session)
     await expect(readFile(sidecar)).rejects.toMatchObject({ code: 'ENOENT' })
-    expect(await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)).toEqual([
-      expect.objectContaining({ kind: 'session.upserted', entityId: session.sessionId }),
-    ])
+    expect(await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)).toEqual([])
   })
 
   it('leaves a stale legacy secret sidecar committed when a Codex session write fails', async () => {

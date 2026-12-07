@@ -67,6 +67,7 @@ import {
   isAssistantOutboxReplyBubbleSuccessor,
   listAssistantCronPendingDeliveryIntentIds,
   listAssistantOutboxIntents,
+  listAssistantOutboxIntentsForTurns,
   markAssistantOutboxIntentMirrorTerminalById,
   markAssistantOutboxMessageVolumeReceiptRecorded,
   normalizeAssistantDeliveryError,
@@ -224,6 +225,17 @@ export interface CollectHostedAssistantDeliverySideEffectsInput {
   workspace?: Pick<HostedWorkspaceState, "checkpointedAt"> | null;
 }
 
+function readStoredOutboxIntentsForCollection(request: {
+  includeBackgroundDueIntents: boolean;
+  preferredEffectIds: readonly string[];
+  preferredIntentIds: readonly string[];
+  vaultRoot: string;
+}) {
+  return request.includeBackgroundDueIntents || request.preferredEffectIds.length > 0
+    ? listAssistantOutboxIntents(request.vaultRoot)
+    : listAssistantOutboxIntentsForTurns(request.vaultRoot, request.preferredIntentIds);
+}
+
 export async function collectHostedAssistantDeliverySideEffects(
   input: CollectHostedAssistantDeliverySideEffectsInput,
 ): Promise<HostedAssistantDeliveryEffect[]> {
@@ -235,7 +247,7 @@ export async function collectHostedAssistantDeliverySideEffects(
     vaultRoot: input.vaultRoot,
   };
   const now = new Date();
-  const storedIntents = await listAssistantOutboxIntents(request.vaultRoot);
+  const storedIntents = await readStoredOutboxIntentsForCollection(request);
   if (request.includeBackgroundDueIntents) {
     queueHostedAssistantPendingMessageVolumeReceipts({
       effectsPort: input.messageVolumeReceiptPort ?? null,
@@ -1906,11 +1918,16 @@ function readHostedAssistantDeliveryCandidateCreatedAt(
 
 export async function resolveHostedAssistantOutboxNextWakeAt(input: {
   now?: Date;
+  preferredIntentIds?: readonly string[];
+  persistedWakeAt?: string | null;
   vaultRoot: string;
 }): Promise<string | null> {
+  let wakeAt = input.persistedWakeAt ?? null;
+  if (input.preferredIntentIds?.length === 0) return wakeAt;
   const now = input.now ?? new Date();
-  const intents = await listAssistantOutboxIntents(input.vaultRoot);
-  let wakeAt: string | null = null;
+  const intents = input.preferredIntentIds
+    ? await listAssistantOutboxIntentsForTurns(input.vaultRoot, input.preferredIntentIds)
+    : await listAssistantOutboxIntents(input.vaultRoot);
 
   for (const boundaryIntents of groupHostedAssistantDeliveryBoundaryIntents(
     intents,

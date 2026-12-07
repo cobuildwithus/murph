@@ -1,5 +1,6 @@
 import "server-only";
 
+import { committedHostedMailboxWake } from "../hosted-mailbox/projection";
 import { createHash } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
@@ -30,10 +31,7 @@ const CURRENT_SENDER_DAILY_METRIC_ID_NAMESPACE =
 type HostedCurrentSenderDailyMetricPrismaClient = Pick<PrismaClient, "$transaction">;
 
 export interface HostedGroupCurrentSenderDailyMetricAdmission {
-  mailboxWake: {
-    expectedUserId: string;
-    mailboxItemId: string;
-  } | null;
+  mailboxWake: ReturnType<typeof committedHostedMailboxWake> | null;
   result: HostedRuntimeGroupDailyMetricReportResult;
 }
 
@@ -136,10 +134,7 @@ async function appendDailyMetricReportTx(input: {
     return unavailableDailyMetricAdmission("report_conflict");
   }
   return {
-    mailboxWake: {
-      expectedUserId: input.wake.userId,
-      mailboxItemId: input.wake.eventId,
-    },
+    mailboxWake: committedHostedMailboxWake(append.item, input.wake.userId),
     result: { status: "accepted" },
   };
 }

@@ -68,6 +68,7 @@ const mocks = vi.hoisted(() => ({
   hasPendingAssistantOutboxMessageVolumeReceipt: vi.fn(),
   listAssistantCronPendingDeliveryIntentIds: vi.fn(),
   listAssistantOutboxIntents: vi.fn(),
+  listAssistantOutboxIntentsForTurns: vi.fn(),
   linqProviderFetchAttemptCount: vi.fn(() => 1),
   markAssistantOutboxIntentMirrorTerminalById: vi.fn(),
   markAssistantOutboxMessageVolumeReceiptRecorded: vi.fn(),
@@ -127,6 +128,7 @@ vi.mock("@murphai/assistant-engine", async () => {
     listAssistantCronPendingDeliveryIntentIds:
       mocks.listAssistantCronPendingDeliveryIntentIds,
     listAssistantOutboxIntents: mocks.listAssistantOutboxIntents,
+    listAssistantOutboxIntentsForTurns: mocks.listAssistantOutboxIntentsForTurns,
     markAssistantOutboxIntentMirrorTerminalById:
       mocks.markAssistantOutboxIntentMirrorTerminalById,
     markAssistantOutboxMessageVolumeReceiptRecorded:
@@ -584,6 +586,7 @@ beforeEach(() => {
   mocks.readAssistantOutboxIntent.mockResolvedValue(null);
   mocks.listAssistantCronPendingDeliveryIntentIds.mockResolvedValue([]);
   mocks.listAssistantOutboxIntents.mockResolvedValue([]);
+  mocks.listAssistantOutboxIntentsForTurns.mockImplementation((vaultRoot) => mocks.listAssistantOutboxIntents(vaultRoot));
   mocks.readAssistantVaultFileMedia.mockReturnValue(null);
   mocks.readVerifiedAssistantVaultFileBytes.mockResolvedValue(
     new Uint8Array([1, 2, 3]),
@@ -20100,6 +20103,7 @@ it.each(["telegram", "linq"] as const)("hydrates approved %s files after a cold 
 it.each(["telegram", "linq"] as const)("recovers interrupted %s file delivery with fresh preparation through the real outbox dispatcher", async (channel) => {
   const actual = await vi.importActual<typeof import("@murphai/assistant-engine/assistant-outbox")>("@murphai/assistant-engine/assistant-outbox");
   mocks.listAssistantOutboxIntents.mockImplementation(actual.listAssistantOutboxIntents);
+  mocks.listAssistantOutboxIntentsForTurns.mockImplementation(actual.listAssistantOutboxIntentsForTurns);
   mocks.dispatchAssistantOutboxIntent.mockImplementation(actual.dispatchAssistantOutboxIntent);
   mocks.readAssistantOutboxIntentMirrorState.mockImplementation(actual.readAssistantOutboxIntentMirrorState);
   mocks.readAssistantOutboxIntent.mockImplementation(actual.readAssistantOutboxIntent);

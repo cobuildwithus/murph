@@ -50,8 +50,9 @@ async function handleGameChatRequest(input: Input): Promise<HostedGameToolRespon
     try { input = { ...input, audience: await readGameChatAudience(input.memberId) }; }
     catch { return { action: input.request.action, result: { status: "unavailable", error: "Game chat sharing is unavailable." } }; }
   }
-  const actor = await prisma.$transaction((tx) => authorizeGameChatActorTx(input, tx));
-  if (!actor) return { action: input.request.action, result: { status: "unavailable", error: "Use the game’s exact group chat with Murph, or start in the app." } };
+  const authorized = await prisma.$transaction((tx) => authorizeGameChatActorTx(input, tx));
+  if (!authorized) return { action: input.request.action, result: { status: "unavailable", error: "Use the game’s exact group chat with Murph, or start in the app." } };
+  const actor = authorized.actor;
   let playerMemberIds: readonly string[];
   try { playerMemberIds = input.audience?.memberIds ?? await requireExactGameChat(input.memberId, input.multiplayer); }
   catch { return { action: input.request.action, result: { status: "unavailable", error: "Use the game’s exact group chat with Murph, or start in the app." } }; }
@@ -66,9 +67,7 @@ async function handleGameChatRequest(input: Input): Promise<HostedGameToolRespon
       authorize: async (tx, messageRef) => {
         const scoped: Input = { audience: input.audience, multiplayer: input.multiplayer, memberId: input.memberId, runtimeIdentity: input.runtimeIdentity, playerMemberIds,
           request: { action: "game_photo", photo, origin: { kind: "accepted_input", assistantInputId: messageRef } } };
-        const sourceActor = await authorizeGameChatActorTx(scoped, tx);
-        const wake = sourceActor ? await readHostedMailboxConversationWakeByAssistantInputId({ assistantInputId: messageRef, availableAt: new Date(), memberId: input.memberId, prisma: tx }) : null;
-        return { actor: sourceActor, wake };
+        return authorizeGameChatActorTx(scoped, tx);
       },
     });
     if (photoResult.status !== "ok") return { action: input.request.action, result: photoResult };
@@ -83,7 +82,7 @@ async function handleGameChatRequest(input: Input): Promise<HostedGameToolRespon
       chatAudience: input.audience,
       update,
       beforeMutationTx: async (tx) => {
-        if (await authorizeGameChatActorTx({ ...input, playerMemberIds }, tx) !== actor) throw new TypeError("Game player authority changed.");
+        if ((await authorizeGameChatActorTx({ ...input, playerMemberIds }, tx))?.actor !== actor) throw new TypeError("Game player authority changed.");
       },
     });
     // GameView is a personal app view. Never pass it into the shared runtime.
@@ -196,7 +195,7 @@ async function handleScheduledGameRead(input: Input): Promise<HostedGameToolResp
 }
 
 /** A free player may agree to their game without gaining personal AI access. */
-export async function authorizeGameChatActorTx(input: Input, tx: Prisma.TransactionClient): Promise<string | null> {
+async function authorizeGameChatActorTx(input: Input, tx: Prisma.TransactionClient) {
   if (input.request.origin.kind !== "accepted_input") return null;
   await requireHostedRuntimeCallbackTx(tx, input.memberId, input.runtimeIdentity);
   await requireHostedRuntimeActiveAccessForUpdateTx(input.memberId, { prisma: tx });
@@ -218,7 +217,7 @@ export async function authorizeGameChatActorTx(input: Input, tx: Prisma.Transact
   const players = input.audience?.memberIds ?? await readGameChatPlayerIds(input.memberId, tx);
   if (!players.includes(actor) || (input.playerMemberIds && !sameRoomIdentities(players, input.playerMemberIds))) return null;
   if (!supportsGameChatRoster(input, players)) return null;
-  return await canRunGameChatRequestTx(input, players, tx) ? actor : null;
+  return await canRunGameChatRequestTx(input, players, tx) ? { actor, wake } : null;
 }
 
 /** Reads/creation may precede a game; all other effects require its current room. */
