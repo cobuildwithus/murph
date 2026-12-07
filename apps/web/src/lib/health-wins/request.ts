@@ -13,7 +13,9 @@ const memberId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u);
 const candidateId = z.string().min(1).max(256);
 const option = z.string().min(1).max(100);
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const card = z.strictObject({ candidateId, option, specRevision: z.union([uuid, digest]).optional() });
+const card = z.strictObject({
+  candidateId, option, specRevision: z.union([uuid, digest]).optional(), showsExperimentNightlyValues: z.boolean().optional(),
+});
 const bpm = z.number().min(30).max(230);
 const seconds = z.number().int().nonnegative().max(6 * 60 * 60);
 const heartRateSummary = z.strictObject({ avgBpm: bpm, lowBpm: bpm, peakBpm: bpm });
