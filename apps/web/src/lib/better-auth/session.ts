@@ -1,4 +1,5 @@
 import "server-only";
+import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { recordSignedInRuntimeActivity } from "../hosted-execution/runtime-return";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -29,31 +30,33 @@ export async function readHostedAuthSession(input: {
   credential: string; transport: HostedAuthTransport; refresh?: boolean;
   purpose?: "account-deletion";
 }) {
-  const headers = input.transport === "browser"
-    ? new Headers({ cookie: `${hostedAuthCookieName(process.env.NODE_ENV === "production")}=${input.credential}` })
-    : new Headers({ authorization: `Bearer ${input.credential}` });
-  const auth = createSessionAuth(input);
-  const result = await auth.api.getSession({ headers, query: { disableRefresh: !input.refresh }, returnHeaders: true });
-  if (!result.response) return { session: null, headers: result.headers };
-  const { session, user } = result.response;
-  const row = await input.prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "session", id: session.id } } });
-  if (!row) return { session: null, headers: result.headers };
-  const current = await openAuthRecord(row, input.prisma);
-  if (current.userId !== user.id || current.token !== session.token
-    || !(current.expiresAt instanceof Date) || current.expiresAt <= new Date()) return { session: null, headers: result.headers };
-  const member = await readHostedMemberCoreState({ memberId: user.id, prisma: input.prisma });
-  if (!member) return { session: null, headers: result.headers };
-  // Suspension fences runtime access, but must not prevent an authenticated
-  // owner from finishing deletion after a provider failure.
-  if (input.purpose !== "account-deletion") assertHostedMemberNotSuspended(member);
-  if (input.transport === "browser" && !input.purpose) await recordSignedInRuntimeActivity(input.prisma, user.id);
-  const proof: HostedAuthSessionProof = {
-    credentialDigest: credentialDigest(input.credential), expiresAt: current.expiresAt, row,
-  };
-  return { headers: result.headers, session: {
-    member, sessionId: row.id, expiresAt: current.expiresAt,
-    primaryAuthenticatedAt: current.primaryAuthenticatedAt instanceof Date ? current.primaryAuthenticatedAt : null, proof,
-  } };
+  return runWithHostedDomainRootUnwrapCache(async () => {
+    const headers = input.transport === "browser"
+      ? new Headers({ cookie: `${hostedAuthCookieName(process.env.NODE_ENV === "production")}=${input.credential}` })
+      : new Headers({ authorization: `Bearer ${input.credential}` });
+    const auth = createSessionAuth(input);
+    const result = await auth.api.getSession({ headers, query: { disableRefresh: !input.refresh }, returnHeaders: true });
+    if (!result.response) return { session: null, headers: result.headers };
+    const { session, user } = result.response;
+    const row = await input.prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "session", id: session.id } } });
+    if (!row) return { session: null, headers: result.headers };
+    const current = await openAuthRecord(row, input.prisma);
+    if (current.userId !== user.id || current.token !== session.token
+      || !(current.expiresAt instanceof Date) || current.expiresAt <= new Date()) return { session: null, headers: result.headers };
+    const member = await readHostedMemberCoreState({ memberId: user.id, prisma: input.prisma });
+    if (!member) return { session: null, headers: result.headers };
+    // Suspension fences runtime access, but must not prevent an authenticated
+    // owner from finishing deletion after a provider failure.
+    if (input.purpose !== "account-deletion") assertHostedMemberNotSuspended(member);
+    if (input.transport === "browser" && !input.purpose) await recordSignedInRuntimeActivity(input.prisma, user.id);
+    const proof: HostedAuthSessionProof = {
+      credentialDigest: credentialDigest(input.credential), expiresAt: current.expiresAt, row,
+    };
+    return { headers: result.headers, session: {
+      member, sessionId: row.id, expiresAt: current.expiresAt,
+      primaryAuthenticatedAt: current.primaryAuthenticatedAt instanceof Date ? current.primaryAuthenticatedAt : null, proof,
+    } };
+  });
 }
 
 interface SessionRecheck {

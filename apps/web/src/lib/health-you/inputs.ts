@@ -677,7 +677,7 @@ function appendLatestMarkers(
   }
 }
 
-type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear">;
+type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
 /**
  * Murph's typical range for a result, only where its lab printed no range at all, readable or not. A result the lab
  * left unflagged on a report where it flagged others is one it passed, so the range may only agree with that. The
@@ -687,10 +687,10 @@ function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, u
   if (row.referenceRange) return undefined;
   const unflagged = !row.flag || row.flag === "unknown";
   const passed = unflagged && ["normal", "abnormal", "mixed"].includes(row.parentResultStatus);
-  const { biologicalSex: sex, birthYear } = member;
-  return typicalRange(key,
-    { value, unit, flag: passed ? "normal" : row.flag, fasting: row.fastingStatus === "fasting", name: row.analyte },
-    { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear });
+  const { biologicalSex: sex, birthYear, birthYearPrecision } = member;
+  return typicalRange(key, { value, unit, flag: passed ? "normal" : row.flag, fasting: row.fastingStatus === "fasting",
+    name: row.analyte, lab: row.labName },
+  { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" });
 }
 
 function readLabs(

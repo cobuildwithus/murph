@@ -1,4 +1,5 @@
 import "server-only";
+import { after } from "next/server";
 import { Prisma } from "@prisma/client";
 import { formatTimeZoneDateTimeParts } from "@murphai/contracts";
 import { buildHostedVaultShareProjectionScopeKey } from "@murphai/hosted-execution/vault-share";
@@ -78,10 +79,11 @@ async function boardGameFacts(db: Db, viewerId: string, otherId: string, room: s
 }
 
 export async function readPairBoard(viewerId: string, otherId: string): Promise<PairBoard | null> {
-  return (await readProfilePairBoard(viewerId, otherId, false))?.board ?? null;
+  const prepared = await prepareProfilePairBoard(viewerId, otherId, false);
+  return (await prepared?.read())?.board ?? null;
 }
 
-export async function readProfilePairBoard(viewerId: string, otherId: string, includeSleepTimes: boolean) {
+export async function prepareProfilePairBoard(viewerId: string, otherId: string, includeSleepTimes: boolean) {
   if (!isGameBoardEnabled()) return null;
   const db = getPrisma();
   const binding = await resolvePairBoard(db, viewerId, otherId);
@@ -91,8 +93,6 @@ export async function readProfilePairBoard(viewerId: string, otherId: string, in
   if (!facts) return null;
   const shared = await readHostedGroupBoardData({ ...binding, viewerId, otherId, now, prisma: db, ...(includeSleepTimes && { includeSleepTimes }) });
   if (!shared) return null;
-  const current = await resolvePairBoard(db, viewerId, otherId);
-  if (!current || current.groupId !== binding.groupId || current.runtimeMemberId !== binding.runtimeMemberId) return null;
   const through = formatTimeZoneDateTimeParts(now, binding.timeZone).dayKey;
   const window = { from: addDays(through, -89), through };
   const stepsWindow = { ...window, through: lastSettledStepDay(now, binding.timeZone) };
@@ -110,7 +110,11 @@ export async function readProfilePairBoard(viewerId: string, otherId: string, in
       people, crowns: boardCrowns(people) };
     return { board, sleepTimes: data.people.find(p => p.memberId === otherId)?.sleepTimes };
   };
-  return { ...present(shared), atDisclosure: async (tx: Db) => {
+  return { read: async () => {
+    const current = await resolvePairBoard(db, viewerId, otherId);
+    if (!current || current.groupId !== binding.groupId || current.runtimeMemberId !== binding.runtimeMemberId) return null;
+    return present(shared);
+  }, atDisclosure: async (tx: Db) => {
     const room = await resolvePairBoard(tx, viewerId, otherId).catch(error => {
       if (isHostedOnboardingError(error) && error.code === "GAME_NOT_FOUND") return null;
       throw error;
@@ -148,7 +152,7 @@ async function revokeEarlierPairShares(tx: Db, viewerId: string, otherId: string
 export async function savePairBoardSharing(viewerId: string, otherId: string, input: {
   expectedMembershipId: string | null; expectedSharingRevision?: string; numbers: readonly BoardMetric[];
   beforeMutationTx: (tx: Prisma.TransactionClient) => Promise<void>;
-}, signal?: AbortSignal): Promise<PairBoard | null> {
+}): Promise<PairBoard | null> {
   if (!isGameBoardEnabled()) throw gameNotFound();
   const db = getPrisma();
   const binding = await resolvePairBoard(db, viewerId, otherId);
@@ -195,6 +199,6 @@ export async function savePairBoardSharing(viewerId: string, otherId: string, in
     }
     throw error;
   }
-  await finishHostedGroupJoin({ result, memberId: viewerId, prisma: db, signal });
+  after(async () => { await finishHostedGroupJoin({ result, memberId: viewerId, prisma: db }); });
   return readPairBoard(viewerId, otherId);
 }

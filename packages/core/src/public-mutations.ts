@@ -155,6 +155,7 @@ export interface ApplyCanonicalWriteBatchInput {
   summary: string;
   occurredAt?: DateInput;
   audit: CanonicalMutationAuditInput;
+  onBeforeCommit?: (() => void) | null;
   rawCopies?: CanonicalRawCopyInput[];
   rawContents?: CanonicalRawContentInput[];
   textWrites?: CanonicalTextWriteInput[];
@@ -287,6 +288,7 @@ export async function applyCanonicalWriteBatch(
     summary: input.summary,
     occurredAt: input.occurredAt,
     audit: input.audit,
+    onBeforeCommit: input.onBeforeCommit,
     mutate: async ({ batch }) => {
       for (const rawCopy of rawCopies) {
         await batch.stageRawCopy({

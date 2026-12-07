@@ -35,6 +35,7 @@ let defaultSupplementsQueriesInstance: ReturnType<
 > | null = null;
 
 export function createSupplementsQueries(client: ProductLabelsQueryClient): {
+  getSupplementByIds: ReturnType<typeof createProductLabelsQueries>["getByIds"];
   getSupplementById: (input: {
     id: string;
     includeOffMarket: boolean;
@@ -56,6 +57,7 @@ export function createSupplementsQueries(client: ProductLabelsQueryClient): {
   });
 
   return {
+    getSupplementByIds: queries.getByIds,
     getSupplementById: queries.getById,
     getSupplementByUpc: queries.getByUpc,
     searchSupplements: queries.search,
@@ -68,6 +70,10 @@ export async function searchSupplements(input: {
   includeOffMarket: boolean;
 }): Promise<SupplementSearchItem[]> {
   return await defaultSupplementsQueries().searchSupplements(input);
+}
+
+export function getSupplementByIds(input: { ids: string[]; includeOffMarket: boolean }) {
+  return defaultSupplementsQueries().getSupplementByIds(input);
 }
 
 export async function getSupplementById(input: {

@@ -99,7 +99,7 @@ const DEFAULT_MILES_PER_DAY = 3;
 /** The verified number's NANP area code or calling code picks a region; the number goes no further. */
 export function phoneRouteRegion(identity: Pick<HostedMemberIdentityState, 'phoneNumber' | 'phoneNumberVerifiedAt'> | null): string | null {
   if (!identity?.phoneNumberVerifiedAt) return null;
-  const areaCode = gameAreaCode(identity);
+  const areaCode = gameAreaCode(identity.phoneNumber);
   if (areaCode) return AREA_CODES[areaCode] ?? null;
   const digits = /^\+([2-9]\d{3,14})$/u.exec(identity.phoneNumber ?? '')?.[1];
   const code = digits && [3, 2, 1].map(length => digits.slice(0, length)).find(prefix => COUNTRIES[prefix]);

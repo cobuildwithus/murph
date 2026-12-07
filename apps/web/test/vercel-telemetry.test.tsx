@@ -496,6 +496,10 @@ test("redactPrivateAnalyticsUrl canonicalizes allowlisted routes", () => {
     redactPrivateAnalyticsUrl("/settings?clinicalRecords=failed#clinicalRecordsIntent=not-a-claim"),
     "/settings",
   );
+  assert.equal(
+    redactPrivateAnalyticsUrl("https://join.example.test/connect/medical-records?provider=sample-portal"),
+    "https://join.example.test/connect/medical-records",
+  );
 });
 
 test("Vercel telemetry has one fail-closed root owner", () => {

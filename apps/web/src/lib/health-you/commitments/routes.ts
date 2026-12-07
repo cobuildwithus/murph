@@ -14,7 +14,7 @@ import { readCommitmentFacts } from "../read";
 import { isIdea, MAX_LENGTH_WEEKS } from "./catalog";
 import { commitmentDetail } from "./page";
 import {
-  actOnCommitment, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment, type Action,
+  actOnCommitment, memberToday, readCommitment, readCommitmentReminders, setReminders, snoozeIdea, startCommitment, type Action,
 } from "./store";
 
 type Context = { params: Promise<Record<string, string | undefined>> };
@@ -54,9 +54,9 @@ async function detail(auth: HostedNativeMemberAuth, commitmentId: string, signal
   const memberId = auth.member.id;
   const { today } = await memberToday(memberId);
   const { item } = await readCommitment(memberId, commitmentId, today, signal);
-  const [facts, { reminders }] = await Promise.all([
+  const [facts, reminders] = await Promise.all([
     readCommitmentFacts(memberId, signal, item.spec.idea === "runs" ? today : undefined),
-    readCommitments(memberId, today, signal),
+    readCommitmentReminders(memberId),
   ]);
   return commitmentDetail(item, facts, today, reminders);
 }

@@ -378,6 +378,7 @@ describe("PrismaDeviceSyncControlPlaneStore device-sync signals", () => {
     expect(queryRawCalls).toEqual([]);
     expect(findManyCalls).toEqual([{
       orderBy: { id: "desc" },
+      select: { connectionId: true, kind: true, eventType: true, sourceProviderSlug: true, occurredAt: true, createdAt: true },
       take: 300,
       where: {
         connectionId: { in: ["dsc_123"] },

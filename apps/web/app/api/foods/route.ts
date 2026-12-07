@@ -1,5 +1,6 @@
 import {
   getFoodById,
+  getFoodByIds,
   getFoodByUpc,
   type FoodSearchItem,
   searchFoods,
@@ -14,6 +15,7 @@ export const dynamic = "force-dynamic";
 const handlers = createProductLabelsRouteHandlers<FoodSearchItem>({
   bareGtinQueryPriority: "upc",
   getById: getFoodById,
+  getByIds: getFoodByIds,
   getByUpc: getFoodByUpc,
   numericExactIdPrefix: "fdc:",
   projectNutritionItem: toFoodNutritionSearchItem,

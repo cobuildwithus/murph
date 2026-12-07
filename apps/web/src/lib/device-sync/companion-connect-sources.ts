@@ -26,9 +26,9 @@ export async function resolveCompanionConnectRows(
   let settingsSources: HostedDeviceSyncSettingsSource[] = [];
   try {
     if (options.toDisconnect) {
-      settingsSources = (await buildHostedDeviceSyncSettingsResponse({ member, toDisconnect: true })).sources;
+      settingsSources = (await buildHostedDeviceSyncSettingsResponse({ catalog: true, member, toDisconnect: true })).sources;
     } else if (await readHostedHealthDataConsentState({ memberId: member.id, prisma: getPrisma() }) === "granted") {
-      settingsSources = (await buildHostedDeviceSyncSettingsResponse({ member })).sources;
+      settingsSources = (await buildHostedDeviceSyncSettingsResponse({ catalog: true, member })).sources;
     }
   } catch (error) {
     if (!isHostedOnboardingError(error)

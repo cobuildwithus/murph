@@ -285,7 +285,7 @@ export class PrismaDeviceSyncControlPlaneStore
   }
 
   async listMemberConnectionStatuses(input: {
-    limit: number;
+    limit?: number;
     provider: string;
     status: "active" | "all" | "not_disconnected";
     userId: string;
@@ -440,7 +440,7 @@ export class PrismaDeviceSyncControlPlaneStore
     connectionIds: readonly string[];
     sourceProviderSlug?: string | null;
     limit?: number;
-  }): Promise<HostedSignalRecord[]> {
+  }) {
     return this.signals.listRecentConnectionStatusSignals(input);
   }
 

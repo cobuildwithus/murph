@@ -172,6 +172,7 @@ import {
   pruneAssistantTranscriptRetention,
   replaceTranscriptEntries,
 } from '../src/assistant/store/persistence.js'
+import * as transcriptStore from '../src/assistant/store.js'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.js'
 import { resolveAssistantTranscriptPath } from '../src/assistant/store/persistence.js'
 import {
@@ -381,7 +382,7 @@ describe('assistant Codex turn planning', () => {
       }
       const baseline = await resolveAssistantRouteTurnPlan(planInput)
       expect(baseline.turnContextPrompt?.includes('Pending optional follow-ups')).toBe(count > 0)
-      for (const branch of ['followUp', 'refresh', 'currentState'] as const) {
+      for (const branch of ['followUp', 'currentState'] as const) {
         let followUpSettled!: () => void
         const followUpDone = new Promise<void>((resolve) => {
           followUpSettled = resolve
@@ -399,13 +400,6 @@ describe('assistant Codex turn planning', () => {
           setImmediate(followUpSettled)
           return result
         })
-        planningMocks.refreshAssistantContextSnapshotBestEffort.mockImplementation(async () => {
-          if (branch === 'refresh') {
-            await followUpDone
-            clock += 73
-          }
-          return { pendingDirtyDomains: [], refreshed: false, skipped: true }
-        })
         planningMocks.readAssistantContextSnapshotPrompt.mockImplementation(async () => {
           if (branch === 'currentState') {
             await followUpDone
@@ -417,12 +411,12 @@ describe('assistant Codex turn planning', () => {
         const plan = await resolveAssistantRouteTurnPlan(planInput)
         expect(plan.planningDiagnostics).toMatchObject({
           followUpContextElapsedMs: branch === 'followUp' ? 41 : 0,
-          assistantContextSnapshotRefreshElapsedMs: branch === 'refresh' ? 73 : 0,
+          assistantContextSnapshotRefreshElapsedMs: null,
           assistantContextSnapshotElapsedMs: branch === 'currentState' ? 29 : 0,
-          routePlanningMeasuredElapsedMs: branch === 'followUp' ? 41 : branch === 'refresh' ? 73 : 29,
+          routePlanningMeasuredElapsedMs: branch === 'followUp' ? 41 : 29,
           routePlanningUnaccountedElapsedMs: 0,
           routePlanningSlowestStage: branch === 'followUp' ? 'follow_up_context'
-            : branch === 'refresh' ? 'assistant_context_snapshot_refresh' : 'assistant_context_snapshot',
+            : 'assistant_context_snapshot',
         })
         for (const key of ['systemPrompt', 'developerInstructions', 'turnContextPrompt'] as const) {
           expect(Buffer.from(plan[key] ?? '')).toEqual(Buffer.from(baseline[key] ?? ''))
@@ -454,9 +448,9 @@ describe('assistant Codex turn planning', () => {
     const now = vi.spyOn(Date, 'now').mockImplementation(() => clock)
     const followUp = vi.spyOn(followUps, 'resolveAssistantFollowUpTurnContext')
     let releaseFollowUp!: () => void
-    let releaseRefresh!: () => void
+    let releaseSnapshot!: () => void
     let followUpStarted = false
-    let refreshStarted = false
+    let snapshotStarted = false
     let overlapped = false
     try {
       const session = createSession()
@@ -469,7 +463,7 @@ describe('assistant Codex turn planning', () => {
       }
       followUp.mockImplementation(async () => {
         followUpStarted = true
-        if (refreshStarted) overlapped = true
+        if (snapshotStarted) overlapped = true
         await new Promise<void>((resolve) => {
           releaseFollowUp = resolve
         })
@@ -480,15 +474,14 @@ describe('assistant Codex turn planning', () => {
           requiresExplicitHistory: false,
         }
       })
-      planningMocks.refreshAssistantContextSnapshotBestEffort.mockImplementation(async () => {
-        refreshStarted = true
+      planningMocks.readAssistantContextSnapshotPrompt.mockImplementation(async () => {
+        snapshotStarted = true
         if (followUpStarted) overlapped = true
         await new Promise<void>((resolve) => {
-          releaseRefresh = resolve
+          releaseSnapshot = resolve
         })
-        return { pendingDirtyDomains: [], refreshed: false, skipped: true }
+        return null
       })
-      planningMocks.readAssistantContextSnapshotPrompt.mockResolvedValue(null)
 
       const pending = resolveAssistantRouteTurnPlan({
         executionContext: null,
@@ -502,22 +495,22 @@ describe('assistant Codex turn planning', () => {
 
       await vi.waitFor(() => {
         expect(followUpStarted).toBe(true)
-        expect(refreshStarted).toBe(true)
+        expect(snapshotStarted).toBe(true)
       })
       expect(overlapped).toBe(true)
       clock += 30
       releaseFollowUp()
       await new Promise((resolve) => setImmediate(resolve))
       clock += 45
-      releaseRefresh()
+      releaseSnapshot()
       const plan = await pending
 
       expect(plan.planningDiagnostics.followUpContextElapsedMs).toBe(30)
-      expect(plan.planningDiagnostics.assistantContextSnapshotRefreshElapsedMs).toBe(75)
+      expect(plan.planningDiagnostics.assistantContextSnapshotElapsedMs).toBe(75)
       expect(plan.planningDiagnostics.routePlanningElapsedMs).toBe(75)
       expect(plan.planningDiagnostics.routePlanningMeasuredElapsedMs).toBe(75)
       expect(plan.planningDiagnostics.routePlanningUnaccountedElapsedMs).toBe(0)
-      expect(plan.planningDiagnostics.routePlanningSlowestStage).toBe('assistant_context_snapshot_refresh')
+      expect(plan.planningDiagnostics.routePlanningSlowestStage).toBe('assistant_context_snapshot')
     } finally {
       followUp.mockRestore()
       now.mockRestore()
@@ -644,35 +637,15 @@ describe('assistant Codex turn planning', () => {
     }
   })
 
-  it('bounds snapshot refresh inside direct provider planning and skips it for groups', async () => {
+  it('reads the direct snapshot once and leaves refresh to idle maintenance', async () => {
     planningMocks.readAssistantCliSurfaceBootstrapContext.mockResolvedValue(
       'bootstrap contract',
     )
     planningMocks.readAssistantContextSnapshotPrompt.mockResolvedValue(
       'VALUE_FREE_DEGRADED_SNAPSHOT',
     )
-    let refreshContinuationChecks = 0
-    planningMocks.refreshAssistantContextSnapshotBestEffort.mockImplementationOnce(
-      async (input?: { shouldYield?: (() => boolean) | null }) => {
-        if (!input?.shouldYield) {
-          throw new Error('Expected a foreground snapshot refresh budget.')
-        }
-        while (input.shouldYield() !== true) {
-          refreshContinuationChecks += 1
-        }
-        return {
-          pendingDirtyDomains: ['blood_tests'],
-          refreshed: false,
-          skipped: false,
-        }
-      },
-    )
-
     const directPlan = await planTurn()
-
-    expect(refreshContinuationChecks).toBe(64)
-    expect(planningMocks.refreshAssistantContextSnapshotBestEffort)
-      .toHaveBeenCalledTimes(1)
+    expect(planningMocks.refreshAssistantContextSnapshotBestEffort).not.toHaveBeenCalled()
     expect(planningMocks.readAssistantContextSnapshotPrompt)
       .toHaveBeenCalledTimes(1)
     expect(directPlan.currentStatePrompt).toContain('VALUE_FREE_DEGRADED_SNAPSHOT')
@@ -3629,7 +3602,7 @@ describe('assistant Codex turn planning', () => {
       ...createHostedToolContext(),
       assistantConfigurationTool: { request: vi.fn() },
       automationTool: { request: vi.fn() },
-      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       connectedApps: { request: vi.fn() },
       familyPlanTool: { request: vi.fn() },
       groupTool: { request: vi.fn() },
@@ -3742,6 +3715,7 @@ describe('assistant Codex turn planning', () => {
       'computer_open',
       'connected_apps_manage',
       'create_clinical_records_connect_link',
+      'search_clinical_records_directory',
       'family_plan',
       'labs',
       'pending_vault_files',
@@ -3850,12 +3824,12 @@ describe('assistant Codex turn planning', () => {
     ['initial', false],
     ['system', false],
   ] as const)(
-    'gates Clinical Records connect links on eligible current-turn %s input',
+    'gates Clinical Records connect links and directory search on eligible current-turn %s input',
     async (source, expectedAvailable) => {
       mockOrdinaryPromptContext()
       const hostedToolContext: AssistantHostedToolContext = {
         ...createHostedToolContext(),
-        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       }
 
       const plan = await planTurn({
@@ -3878,6 +3852,9 @@ describe('assistant Codex turn planning', () => {
 
       expect(plan.dynamicTools.some((tool) =>
         tool.name === 'create_clinical_records_connect_link'
+      )).toBe(expectedAvailable)
+      expect(plan.dynamicTools.some((tool) =>
+        tool.name === 'search_clinical_records_directory'
       )).toBe(expectedAvailable)
     },
   )
@@ -4203,7 +4180,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           personalizationTool: { request: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           physicalNotes: { send: vi.fn() },
@@ -4323,7 +4300,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           pollTool: { request: vi.fn() },
         },
@@ -5072,7 +5049,11 @@ describe('assistant Codex turn planning', () => {
         },
       ])
 
+      const readTail = vi.spyOn(transcriptStore, 'listAssistantTranscriptTailEntries')
+      const readFull = vi.spyOn(transcriptStore, 'listAssistantTranscriptEntries')
       const replyPlan = await buildPlan(boundSession, 'Sure')
+      expect(readTail).toHaveBeenCalledOnce()
+      expect(readFull).not.toHaveBeenCalled()
 
       expect(replyPlan.resume?.codexThreadId).toBe('thread-ordinary-replies')
       expect(JSON.stringify(replyPlan)).toContain(offer)
@@ -5138,6 +5119,10 @@ describe('assistant Codex turn planning', () => {
       } })
       expect((await buildPlan(missing, 'Continue')).planningDiagnostics.threadRotationReason)
         .toBe('transcript_bookmark_missing')
+
+      expect(readFull).toHaveBeenCalled()
+      readTail.mockRestore()
+      readFull.mockRestore()
 
       // An unreadable transcript is not an empty one, so it gives no boundary.
       const transcriptPath = resolveAssistantTranscriptPath(

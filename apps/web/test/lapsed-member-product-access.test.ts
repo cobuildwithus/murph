@@ -128,10 +128,7 @@ describe("lapsed member product access with real guards and companion services",
     expect(edge.enroll).not.toHaveBeenCalled(); expect(edge.welcome).not.toHaveBeenCalled();
     expect(edge.wake).not.toHaveBeenCalled(); expect(edge.completion).not.toHaveBeenCalled();
     expect(db.hostedMember.update).not.toHaveBeenCalled();
-    expect(db.hostedMember.updateMany).toHaveBeenCalledExactlyOnceWith({
-      where: { id: member.id, billingStatus: { in: ["incomplete", "not_started"] } },
-      data: { pendingActivationTimeZone: "UTC" },
-    });
+    expect(db.hostedMember.updateMany).not.toHaveBeenCalled();
     expect(member.billingStatus).toBe(billingStatus);
   });
 
@@ -185,7 +182,7 @@ describe("lapsed member product access with real guards and companion services",
     edge.consent.mockRejectedValueOnce(new Error("synthetic consent denial"));
     await expect(registerCompanionPushRoute(await requireHostedMemberAuthFromBearerToken(request("/api/companion/push-route")), address)).rejects.toThrow("synthetic consent denial");
     member.billingStatus = "active";
-    db.hostedThreadContainer.findUnique.mockResolvedValue({ memberId: member.id });
+    member.threadContainer = { owner: { billingStatus: "active", suspendedAt: null, accountGroupMemberships: [] } };
     await expect(recordCompanionHeartbeat(member.id, "foreground")).rejects.toThrow("private member conversation");
     expect(db.hostedMember.update).not.toHaveBeenCalled(); expect(db.companionPushRoute.upsert).not.toHaveBeenCalled();
   });
@@ -195,7 +192,7 @@ describe("lapsed member product access with real guards and companion services",
       status: "active", group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
     }] };
     db.hostedMember.findUnique.mockImplementation(async ({ where }: { where: { OR?: unknown } }) => where.OR ? null : sponsored);
-    await expect(assertActiveHostedMemberAccessAllowed({ memberId: member.id })).resolves.toBeUndefined();
+    await expect(assertActiveHostedMemberAccessAllowed({ memberId: member.id })).resolves.toMatchObject({ threadContainer: null });
     await expect(readActiveHostedMemberAccessState({ memberId: member.id })).resolves.not.toBeNull();
     expect(db.hostedMember.findUnique.mock.calls.filter(([query]) => query.where.OR)).toEqual([]);
   });

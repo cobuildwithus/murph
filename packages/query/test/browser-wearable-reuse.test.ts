@@ -114,10 +114,10 @@ function replicaSourceFixture(mixed: boolean) {
   return { vaultRoot: vault.vaultRoot, sourceBundleHash };
 }
 
-// SHA-256 of the complete serialized replicas produced by the generation-23 builder.
+// SHA-256 of the complete serialized replicas produced by the generation-24 builder.
 test.each([
-  [false, 1, "94e47256f17f3bc555053bcc93dd96e4b3a7ca963688b7df94a9369acdd9bbbc"],
-  [true, 2, "4628a44b992628d80aa1d61a23c0471e97d0319124e7af55136ad6e2b24756f0"],
+  [false, 1, "7d06fb986e3d02888032d4daa13863638a9d28636b7d4242f6c8ad2c51343e57"],
+  [true, 2, "28eb37f7e0561434becfbc1759722ca6873e4b186fcbb85ff70976860cbcafcb"],
 ] as const)("strict source and replica preserve the published bytes (hidden wearable inputs: %s)", async (mixed, collections, digest) => {
   const { vaultRoot, sourceBundleHash } = replicaSourceFixture(mixed);
   const collected = vi.spyOn(candidates, "collectWearableDataset");

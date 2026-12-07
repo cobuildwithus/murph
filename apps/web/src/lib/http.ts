@@ -106,6 +106,7 @@ export interface JsonRouteHelpers {
   jsonOk(payload: unknown, status?: number, headers?: HeadersInit): NextResponse;
   withJsonError<TArgs extends unknown[]>(
     handler: (...args: TArgs) => Promise<Response>,
+    logOptions?: Pick<JsonRouteHelpersOptions, "sanitizeLogString">,
   ): (...args: TArgs) => Promise<Response>;
 }
 
@@ -348,6 +349,7 @@ export function createJsonRouteHelpers(
     error: unknown,
     headers?: HeadersInit,
     routeContext?: JsonRouteLogContext | null,
+    sanitizeLogString = options.sanitizeLogString,
   ): NextResponse =>
     createJsonErrorResponse(error, {
       defaultHeaders: options.defaultHeaders,
@@ -356,7 +358,7 @@ export function createJsonRouteHelpers(
       logMessage: options.logMessage,
       logDetails: options.logDetails,
       routeContext,
-      sanitizeLogString: options.sanitizeLogString,
+      sanitizeLogString,
       warnLogDetails: options.warnLogDetails,
       matchers: options.matchers,
     });
@@ -374,12 +376,13 @@ export function createJsonRouteHelpers(
     jsonOk,
     withJsonError<TArgs extends unknown[]>(
       handler: (...args: TArgs) => Promise<Response>,
+      logOptions?: Pick<JsonRouteHelpersOptions, "sanitizeLogString">,
     ): (...args: TArgs) => Promise<Response> {
       return async (...args) => {
         try {
           return await handler(...args);
         } catch (error) {
-          return jsonErrorWithContext(error, undefined, describeJsonRouteLogContext(args));
+          return jsonErrorWithContext(error, undefined, describeJsonRouteLogContext(args), logOptions?.sanitizeLogString);
         }
       };
     },
@@ -407,7 +410,7 @@ export function mergeJsonHeaders(
   return merged;
 }
 
-function requireJsonObject(body: unknown): Record<string, unknown> {
+export function requireJsonObject(body: unknown): Record<string, unknown> {
   if (!isRecord(body)) {
     throw new InvalidJsonObjectBodyError();
   }

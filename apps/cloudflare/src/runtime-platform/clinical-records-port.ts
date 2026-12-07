@@ -3,6 +3,7 @@ import type {
 } from "@murphai/assistant-runtime/hosted-runtime-contracts";
 import {
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_FETCH_DOCUMENT_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_FETCH_PAGE_RESPONSE_MAX_BYTES,
   ORACLE_LIFETIME_PAGE_CALLBACK_MS, ORACLE_LIFETIME_PAGE_HEADER,
@@ -63,6 +64,25 @@ export function createHostedWebClinicalRecordsPort(input: {
         );
       }
       return result;
+    },
+    async searchDirectory(request, options) {
+      const {
+        hostedClinicalRecordsDirectorySearchRequestSchema,
+        hostedClinicalRecordsDirectorySearchResponseSchema,
+      } = await import("@murphai/hosted-execution/clinical-records");
+      const payload = await fetchHostedWebControlPlaneJson({
+        body: hostedClinicalRecordsDirectorySearchRequestSchema.parse(request),
+        boundUserId: input.boundUserId,
+        description: "Hosted clinical records directory search",
+        fetchImpl: input.fetchImpl,
+        replayOnceOnRetryableFailure: true,
+        route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsDirectorySearch,
+        sensitiveResponseBody: { maxBytes: HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES },
+        signal: options?.signal ?? null,
+        timeoutMs: input.timeoutMs,
+        transport: input.transport,
+      });
+      return hostedClinicalRecordsDirectorySearchResponseSchema.parse(payload);
     },
     async fetchDocument(request, options) {
       const {

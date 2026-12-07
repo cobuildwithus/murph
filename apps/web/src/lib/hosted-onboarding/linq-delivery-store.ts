@@ -2566,76 +2566,77 @@ async function applyLatestHostedLinqDeliveryReceiptsForOwnedMessagesTx(input: {
   advanced: boolean;
   receipt: HostedLinqDeliveryReceiptData | null;
 }> {
-  const receipts: HostedLinqDeliveryReceiptData[] = [];
-  let advanced = false;
-  let timingRefined = false;
-  for (const messageId of input.messageIds) {
-    const messageLookupKeys =
-      createHostedLinqMessageLookupKeyReadCandidates(messageId);
-    const providerReceipts = await input.prisma.hostedLinqProviderEvent.findMany({
-      where: {
-        deliveryStatus: {
-          in: ["delivered", "failed"],
-        },
-        messageLookupKey: {
-          in: messageLookupKeys,
-        },
-      },
-      orderBy: [
-        { providerCreatedAt: "desc" },
-        { eventId: "desc" },
-      ],
-      select: {
-        deliveryStatus: true,
-        eventId: true,
-        failureCode: true,
-        failureReason: true,
-        phoneNumberLookupKey: true,
-        providerCreatedAt: true,
-        service: true,
-      },
-      take: 20,
-    });
-    const receipt = selectLatestHostedLinqReceiptData(providerReceipts);
-    if (!receipt) {
-      continue;
-    }
-    receipts.push(receipt);
-    const message = await input.prisma.hostedLinqDeliveryMessage.findFirst({
-      where: {
-        deliveryId: input.deliveryId,
-        messageLookupKey: { in: messageLookupKeys },
-      },
-      select: { id: true },
-    });
-    if (!message) {
-      continue;
-    }
-    const deliveredAt = await readFirstHostedLinqDeliveryAtTx({
-      messageLookupKeys,
-      prisma: input.prisma,
-    });
-    if (deliveredAt) {
-      const refined = await input.prisma.hostedLinqDeliveryMessage.updateMany({
-        where: {
-          id: message.id,
-          messageLookupKey: { in: messageLookupKeys },
-          OR: [{ deliveredAt: null }, { deliveredAt: { gt: deliveredAt } }],
-        },
-        data: { deliveredAt },
-      });
-      timingRefined = refined.count === 1 || timingRefined;
-    }
-    const updated = await input.prisma.hostedLinqDeliveryMessage.updateMany({
-      where: {
-        id: message.id,
-        messageLookupKey: { in: messageLookupKeys },
-        OR: buildHostedLinqDeliveryMessageReceiptOrderingWhere(receipt),
-      },
-      data: buildHostedLinqDeliveryMessageReceiptUpdate(receipt),
-    });
-    advanced = updated.count === 1 || advanced;
+  const parts = [...new Set(input.messageIds)].map((messageId, ordinal) => ({
+    ordinal,
+    keys: createHostedLinqMessageLookupKeyReadCandidates(messageId),
+  })).filter(part => part.keys.length > 0);
+  if (!parts.length) return { advanced: false, receipt: null };
+
+  type ReceiptRow = Parameters<typeof selectLatestHostedLinqReceiptData>[0][number] & {
+    ordinal: number;
+    messageId: string | null;
+    deliveredAt: Date | null;
+  };
+  // Keep the latest twenty events per logical message across all lookup-key versions.
+  // The minimum delivery time includes receipts older than that status window.
+  const rows = await input.prisma.$queryRaw<ReceiptRow[]>(Prisma.sql`
+    SELECT part.ordinal, owned.id AS "messageId", receipt.*
+    FROM (VALUES ${Prisma.join(parts.map(part => Prisma.sql`(${part.ordinal}::int, ARRAY[${Prisma.join(part.keys)}]::text[])`))}) AS part(ordinal, keys)
+    CROSS JOIN LATERAL (
+      SELECT event_id AS "eventId", delivery_status AS "deliveryStatus",
+             failure_code AS "failureCode", failure_reason AS "failureReason",
+             phone_number_lookup_key AS "phoneNumberLookupKey", provider_created_at AS "providerCreatedAt", service,
+             MIN(COALESCE((payload_sanitized_json->>'delivered_at')::timestamp, provider_created_at))
+               FILTER (WHERE delivery_status = 'delivered') OVER () AS "deliveredAt"
+      FROM hosted_linq_provider_event WHERE message_lookup_key = ANY(part.keys) AND delivery_status IN ('delivered', 'failed')
+      ORDER BY provider_created_at DESC, event_id DESC LIMIT 20
+    ) receipt
+    LEFT JOIN LATERAL (
+      SELECT id FROM hosted_linq_delivery_message WHERE delivery_id = ${input.deliveryId} AND message_lookup_key = ANY(part.keys)
+      ORDER BY ordinal, id LIMIT 1
+    ) owned ON true
+    ORDER BY part.ordinal, receipt."providerCreatedAt" DESC, receipt."eventId" DESC
+  `);
+  const grouped = new Map<number, ReceiptRow[]>();
+  for (const row of rows) {
+    const group = grouped.get(row.ordinal);
+    if (group) group.push(row);
+    else grouped.set(row.ordinal, [row]);
   }
+
+  const receipts: HostedLinqDeliveryReceiptData[] = [];
+  const timings: Prisma.Sql[] = [];
+  const updates: Prisma.Sql[] = [];
+  for (const { ordinal, keys } of parts) {
+    const group = grouped.get(ordinal);
+    if (!group?.length) continue;
+    const receipt = selectLatestHostedLinqReceiptData(group);
+    if (!receipt) continue;
+    receipts.push(receipt);
+    const { messageId, deliveredAt } = group[0]!;
+    if (!messageId) continue;
+    const identity = Prisma.sql`${messageId}::text, ARRAY[${Prisma.join(keys)}]::text[]`;
+    if (deliveredAt) timings.push(Prisma.sql`(${identity}, ${deliveredAt}::timestamp)`);
+    const { eventLookupKey } = createHostedLinqProviderEventProgress(receipt);
+    updates.push(Prisma.sql`(${identity}, ${receipt.providerCreatedAt}::timestamp, ${eventLookupKey}::text,
+      ${receipt.deliveryStatus}::text, ${receipt.service}::text, ${receipt.failureCode}::text, ${receipt.failureReason}::text)`);
+  }
+  const timingRefined = timings.length > 0 && await input.prisma.$executeRaw(Prisma.sql`
+    UPDATE hosted_linq_delivery_message AS m SET delivered_at = v.at, updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
+    FROM (VALUES ${Prisma.join(timings)}) AS v(id, keys, at)
+    WHERE m.id = v.id AND m.delivery_id = ${input.deliveryId} AND m.message_lookup_key = ANY(v.keys)
+      AND (m.delivered_at IS NULL OR m.delivered_at > v.at)
+  `) > 0;
+  const advanced = updates.length > 0 && await input.prisma.$executeRaw(Prisma.sql`
+    UPDATE hosted_linq_delivery_message AS m SET last_receipt_at = v.at, last_provider_event_id = v.event,
+      status = v.status, service = v.service, failed_at = CASE WHEN v.status = 'failed' THEN v.at END,
+      failure_code = CASE WHEN v.status = 'failed' THEN v.code END,
+      failure_reason = CASE WHEN v.status = 'failed' THEN v.reason END, updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
+    FROM (VALUES ${Prisma.join(updates)}) AS v(id, keys, at, event, status, service, code, reason)
+    WHERE m.id = v.id AND m.delivery_id = ${input.deliveryId} AND m.message_lookup_key = ANY(v.keys)
+      AND (m.last_receipt_at IS NULL OR m.last_receipt_at < v.at OR
+        (m.last_receipt_at = v.at AND (m.last_provider_event_id IS NULL OR m.last_provider_event_id < v.event)))
+  `) > 0;
 
   if (!advanced && !timingRefined) {
     return {

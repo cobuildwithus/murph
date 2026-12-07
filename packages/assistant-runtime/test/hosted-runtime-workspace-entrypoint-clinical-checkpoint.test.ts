@@ -218,6 +218,7 @@ test("starts independent clinical runs before checkpoint while preserving genera
             workspacePort: createWorkspacePort({ checkpointRequests: [], events, workspace: createWorkspaceState() }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun({ runId, generation }) {
               events.push(`read:${runId}:${generation}`);
               if (runId === "clinical_run_b") retrieval.resolve();
@@ -1116,6 +1117,7 @@ test("waits for freshly imported clinical-records.sync-requested in default mode
             }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun() {
               events.push("clinical:readRun");
               return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
@@ -1229,6 +1231,7 @@ test("waits for restored clinical-records.sync-requested on a clean default star
             }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun() {
               events.push("clinical:readRun");
               return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
@@ -1353,6 +1356,7 @@ test("serves foreground conversation wakes immediately while clinical retrieval 
             }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun() {
               events.push("clinical:readRun");
               return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
@@ -1462,6 +1466,7 @@ test("aborts in-flight clinical retrieval promptly on shutdownSignal and checkpo
             }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun() {
               events.push("clinical:readRun");
               return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
@@ -1586,6 +1591,7 @@ test("delivers a foreground reply before clinical retrieval, then continues clin
             }),
           }),
           clinicalRecordsPort: {
+            searchDirectory: vi.fn(),
             async readRun() {
               events.push("clinical:readRun");
               return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };

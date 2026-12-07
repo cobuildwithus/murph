@@ -42,8 +42,7 @@ describe("stateless custom connection gateway", () => {
     expect(mocks.upstream).not.toHaveBeenCalled();
   });
   it.each(["off", "needs_sign_in", "stale_generation", "stale_catalog", "other_member", "inactive"])("denies %s before upstream I/O", async (kind) => {
-    if (kind === "inactive") mocks.active.mockResolvedValue(false);
-    else if (kind === "other_member") mocks.read.mockRejectedValue(new ConnectionError("not_found", 404));
+    if (kind === "inactive" || kind === "other_member") mocks.read.mockRejectedValue(new ConnectionError("not_found", 404));
     else mocks.read.mockResolvedValue({ ...row, ...(kind === "stale_generation" ? { generation: 4 } : kind === "stale_catalog" ? { catalog: "new" } : { status: kind }) });
     const response = await handleConnectionMcp(request("tools/call", { name: "read_notes", arguments: {} }), coordinates);
     expect(response.status).toBe(404);
@@ -108,6 +107,7 @@ describe("stateless custom connection gateway", () => {
     mocks.update.mockRejectedValue(new Error("database unavailable"));
     const response = await handleConnectionMcp(request("tools/call", { name: "read_notes", arguments: {} }), coordinates);
     expect((await response.json()).result).toEqual({ content: [{ type: "text", text: "Synthetic note" }] });
+    expect(mocks.active).not.toHaveBeenCalled();
     expect(mocks.update).toHaveBeenCalledTimes(1);
   });
 });

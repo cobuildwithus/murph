@@ -93,7 +93,6 @@ import {
   shouldIgnoreHostedLinqForLocalInboundGuard,
 } from "./linq";
 import {
-  getHostedLinqChatSummary,
   type HostedLinqChatRosterObservation,
 } from "./linq-client";
 import {
@@ -334,15 +333,10 @@ export async function resolveHostedLinqDirectPreparationMemberId(input: {
     return null;
   }
 
-  const identityCandidate = await lookupHostedLinqIdentityCoreCandidate({
-    audience: "direct",
-    contact: participantContact,
-    prisma: input.prisma,
-  });
-  const homeChatCandidate = await lookupHostedLinqHomeChatCoreCandidate({
-    chatId: summary.chatId,
-    prisma: input.prisma,
-  });
+  const [identityCandidate, homeChatCandidate] = await Promise.all([
+    lookupHostedLinqIdentityCoreCandidate({ audience: "direct", contact: participantContact, prisma: input.prisma }),
+    lookupHostedLinqHomeChatCoreCandidate({ chatId: summary.chatId, prisma: input.prisma }),
+  ]);
   const identityMemberId = identityCandidate?.memberId ?? null;
   const homeChatMemberId = homeChatCandidate?.memberId ?? null;
   const pendingContactCore = identityMemberId || homeChatMemberId
@@ -1334,6 +1328,7 @@ function hasSameHostedLinqMessageEdit(
 type HostedOnboardingLinqWebhookPlannerInput = {
   preparedGroupLineMove?: PreparedHostedLinqGroupMoveIngress;
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
   affirmativeReaction?: boolean;
   event: HostedLinqWebhookEvent;
   firstContactAdmissionDecision?: HostedLinqFirstContactAdmissionDecision | null;
@@ -1452,6 +1447,7 @@ export async function planHostedOnboardingLinqWebhook(
     }
     return planHostedLinqExistingThreadRouteWebhook({
       preparedGameInvite: input.preparedGameInvite,
+      inactiveRoster: input.inactiveRoster,
       ...(input.affirmativeReaction ? { affirmativeReaction: true } : {}),
       accountLookupKey,
       accountLookupKeys: threadRouteAccountLookupKeys,
@@ -1466,6 +1462,7 @@ export async function planHostedOnboardingLinqWebhook(
   if (isHostedLinqGroupChat(messageEvent)) {
     return planHostedLinqUnboundGroupChatWebhook({
       preparedGameInvite: input.preparedGameInvite,
+      inactiveRoster: input.inactiveRoster,
       ...(input.affirmativeReaction ? { affirmativeReaction: true } : {}),
       context,
       event: input.event,
@@ -3354,6 +3351,7 @@ async function resolveIncomingHostedLinqHomeLineRouteBindingTx(input: {
  */
 async function planHostedLinqExistingThreadRouteWebhook(input: {
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
   accountLookupKey: string | null;
   accountLookupKeys: readonly string[];
   affirmativeReaction?: boolean;
@@ -3424,6 +3422,7 @@ async function planHostedLinqExistingThreadRouteWebhook(input: {
 
   return planHostedLinqExplicitThreadRouteWebhook({
       preparedGameInvite: input.preparedGameInvite,
+      inactiveRoster: input.inactiveRoster,
     ...(input.affirmativeReaction ? { affirmativeReaction: true } : {}),
     accountLookupKey: routeAccountLookupKey,
     context: input.context,
@@ -3437,6 +3436,7 @@ async function planHostedLinqExistingThreadRouteWebhook(input: {
 
 async function planHostedLinqExplicitThreadRouteWebhook(input: {
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
   accountLookupKey?: string | null;
   affirmativeReaction?: boolean;
   context: ReturnType<typeof resolveHostedOnboardingLinqMessageContext>;
@@ -3504,7 +3504,7 @@ async function planHostedLinqExplicitThreadRouteWebhook(input: {
   })).allowed;
   if (!containerAccessActive && !summary.isFromMe) {
     await renewHostedThreadContainerParticipantAccessFromRosterTx({
-      chatId: summary.chatId,
+      observation: input.inactiveRoster,
       containerMemberId: input.route.containerMemberId,
       prisma: input.prisma,
       verifiedInboundParticipant,
@@ -3885,6 +3885,7 @@ async function planHostedLinqUnboundGroupChatWebhook(
  */
 async function planHostedLinqGroupChatWebhook(input: {
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
   affirmativeReaction?: boolean;
   context: ReturnType<typeof resolveHostedOnboardingLinqMessageContext>;
   event: HostedLinqWebhookEvent;
@@ -4310,6 +4311,7 @@ async function planHostedLinqGroupChatWebhook(input: {
   const plan = routeEnsured
     ? await planHostedLinqExplicitThreadRouteWebhook({
       preparedGameInvite: input.preparedGameInvite,
+      inactiveRoster: input.inactiveRoster,
         ...(input.affirmativeReaction ? { affirmativeReaction: true } : {}),
         accountLookupKey,
         context: input.context,
@@ -4323,6 +4325,7 @@ async function planHostedLinqGroupChatWebhook(input: {
       })
     : await planHostedLinqExistingThreadRouteWebhook({
       preparedGameInvite: input.preparedGameInvite,
+      inactiveRoster: input.inactiveRoster,
         ...(input.affirmativeReaction ? { affirmativeReaction: true } : {}),
         accountLookupKey,
         accountLookupKeys: input.threadRouteAccountLookupKeys,
@@ -4987,7 +4990,7 @@ function hostedLinqGroupRosterUnavailable() {
 }
 
 async function renewHostedThreadContainerParticipantAccessFromRosterTx(input: {
-  chatId: string;
+  observation?: HostedLinqChatRosterObservation | null;
   containerMemberId: string;
   prisma: Prisma.TransactionClient;
   verifiedInboundParticipant: VerifiedHostedLinqInboundParticipant | null;
@@ -5011,12 +5014,17 @@ async function renewHostedThreadContainerParticipantAccessFromRosterTx(input: {
   });
   if (!activeParticipant) return;
 
-  let observation: HostedLinqChatRosterObservation;
-  try {
-    observation = await getHostedLinqChatSummary({ chatId: input.chatId, timeoutMs: 1_500 });
-  } catch {
-    throw hostedLinqGroupRosterUnavailable();
+  const observation = input.observation;
+  if (observation === undefined) {
+    throw hostedOnboardingError({
+      code: "HOSTED_THREAD_ROUTE_PREPARATION_REQUIRED",
+      details: { preparationTarget: "inactive_linq_roster" },
+      httpStatus: 503,
+      message: "Current Linq roster evidence is required.",
+      retryable: true,
+    });
   }
+  if (!observation) throw hostedLinqGroupRosterUnavailable();
   const senderLookupKeys = new Set(createHostedLinqParticipantContactLookupKeyReadCandidates(participant.contact));
   const senderPresent = observation.handles.some(handle => {
     if (handle.isMe || (handle.status && handle.status.trim().toLowerCase() !== "active")) return false;

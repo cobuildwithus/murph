@@ -21,7 +21,7 @@ type Offer = z.infer<typeof offerSchema>;
 type PhotoResult = HostedGameToolResponse["result"];
 type Input = {
   multiplayer?: boolean; actor: string; containerMemberId: string; playerMemberIds: readonly string[]; messageRef: string; photo: HostedGamePhoto;
-  authorize: (tx: Prisma.TransactionClient, messageRef: string) => Promise<{ actor: string | null; wake: HostedExecutionConversationMessageWake | null }>;
+  authorize: (tx: Prisma.TransactionClient, messageRef: string) => Promise<{ actor: string | null; wake: HostedExecutionConversationMessageWake | null } | null>;
 };
 const rejected = (error: string): PhotoResult => ({ status: "rejected", error });
 
@@ -60,7 +60,7 @@ export async function handleGameChatPhoto(input: Input): Promise<PhotoResult> {
 }
 
 async function preparePhotoTx(input: Input, tx: Prisma.TransactionClient): Promise<Prepared> {
-  await requireSourceActor(input, tx, input.messageRef);
+  const currentWake = await requireSourceActor(input, tx, input.messageRef);
   await tx.$queryRaw`SELECT member_id FROM game_profile WHERE member_id = ${input.actor} FOR UPDATE`;
   const profile = await tx.gameProfile.findUnique({ where: { memberId: input.actor }, select: { chatPhotoIntroducedAt: true, chatPhotoOffer: true } });
   if (!profile) return { result: rejected("game_player_unavailable") };
@@ -75,7 +75,7 @@ async function preparePhotoTx(input: Input, tx: Prisma.TransactionClient): Promi
   const posting = await readGamePhotoPostingStateTx(tx, input.photo.gameId, input.actor);
   if (!posting || posting.checkInKind === "heart_rate") return { result: rejected("photo_check_in_unavailable") };
   if (!posting.scheduled) return { result: rejected(`DAY_CLOSED: ${posting.offDayMessage}`) };
-  const selection = await selectGamePhoto(input, tx, profile.chatPhotoOffer, posting);
+  const selection = await selectGamePhoto(input, tx, profile.chatPhotoOffer, posting, currentWake);
   if ("result" in selection) return selection;
   if (input.photo.operation === "offer") return recordPhotoIntroduction(input, tx, profile.chatPhotoIntroducedAt, posting, selection.offer);
   return decideSave(input, tx, posting, selection);
@@ -95,7 +95,7 @@ async function decideSave(input: Input, tx: Prisma.TransactionClient, posting: P
 
 type Posting = NonNullable<Awaited<ReturnType<typeof readGamePhotoPostingStateTx>>>;
 type Selection = { result: PhotoResult } | { offer: Offer; source: NonNullable<ReturnType<typeof gamePhotoAttachment>> };
-async function selectGamePhoto(input: Input, tx: Prisma.TransactionClient, saved: unknown, posting: Posting): Promise<Selection> {
+async function selectGamePhoto(input: Input, tx: Prisma.TransactionClient, saved: unknown, posting: Posting, currentWake: HostedExecutionConversationMessageWake): Promise<Selection> {
   const existing = offerSchema.safeParse(saved);
   const previous = existing.success ? existing.data : null;
   if (Boolean(input.photo.sourceMessageRef) !== Boolean(input.photo.attachmentOrdinal)) return { result: rejected("select_a_photo") };
@@ -103,7 +103,7 @@ async function selectGamePhoto(input: Input, tx: Prisma.TransactionClient, saved
   const attachmentOrdinal = input.photo.attachmentOrdinal ?? previous?.attachmentOrdinal;
   if (!sourceMessageRef || !attachmentOrdinal) return { result: rejected("select_a_photo") };
   if (!input.photo.sourceMessageRef && !isUsablePendingOffer(previous, input, posting)) return { result: rejected("photo_offer_expired") };
-  const wake = await requireSourceActor(input, tx, sourceMessageRef);
+  const wake = sourceMessageRef === input.messageRef ? currentWake : await requirePhotoActor(input, tx, sourceMessageRef);
   const source = wake ? gamePhotoAttachment(wake, attachmentOrdinal) : null;
   if (!source || !wake) return { result: rejected("photo_unavailable_resend_or_use_app") };
   const dayStartsAt = dayStartInstant(addDays(posting.player.dayOne!, posting.dayIndex), posting.player.timeZone).getTime();
@@ -135,9 +135,13 @@ function photoEntryId(input: Input, offer: Offer): string {
 }
 
 async function requireSourceActor(input: Input, tx: Prisma.TransactionClient, messageRef: string) {
-  const current = await input.authorize(tx, input.messageRef);
-  const source = messageRef === input.messageRef ? current : await input.authorize(tx, messageRef);
-  if (current.actor !== input.actor || source.actor !== input.actor || !source.wake) throw new Error("Game photo sender authority changed.");
+  const current = await requirePhotoActor(input, tx, input.messageRef);
+  return messageRef === input.messageRef ? current : requirePhotoActor(input, tx, messageRef);
+}
+
+async function requirePhotoActor(input: Input, tx: Prisma.TransactionClient, messageRef: string) {
+  const source = await input.authorize(tx, messageRef);
+  if (source?.actor !== input.actor || !source.wake) throw new Error("Game photo sender authority changed.");
   return source.wake;
 }
 

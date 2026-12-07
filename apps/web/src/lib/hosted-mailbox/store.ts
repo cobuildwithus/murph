@@ -2303,7 +2303,11 @@ export async function readHostedMailboxConversationWakeByAssistantInputId(input:
   }
 
   const rows = await prisma.hostedMailboxItem.findMany({
-    select: { id: true },
+    select: {
+      id: true, userId: true, lane: true, laneSeq: true, dedupeKey: true, kind: true,
+      occurredAt: true, payloadSchema: true, payloadInlineCiphertext: true, payloadRef: true,
+      payloadBytes: true, consumedAt: true, expiresAt: true, createdAt: true, updatedAt: true,
+    },
     take: 2,
     where: {
       assistantInputLookupKey: { in: assistantInputLookupKeys },
@@ -2317,11 +2321,9 @@ export async function readHostedMailboxConversationWakeByAssistantInputId(input:
     return null;
   }
 
-  const wake = await readHostedMailboxWakeByItemId({
-    availableAt,
-    mailboxItemId: rows[0].id,
-    prisma,
-  });
+  const wake = await readHostedMailboxItemWake(prisma, projectHostedMailboxItem(rows[0], {
+    payloadAvailabilityAt: availableAt,
+  }));
   return wake?.kind === "conversation.message" ? wake : null;
 }
 

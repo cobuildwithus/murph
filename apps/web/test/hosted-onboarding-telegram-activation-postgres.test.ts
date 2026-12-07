@@ -333,7 +333,8 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           },
           where: { memberId },
         });
-        expect(finalRouting?.telegramUserIdEncrypted).not.toBe(
+        // Unchanged same-root direct Telegram messages skip redundant AES-GCM resealing.
+        expect(finalRouting?.telegramUserIdEncrypted).toBe(
           initialRouting.telegramUserIdEncrypted,
         );
         await expect(observer.hostedMailboxItem.count({

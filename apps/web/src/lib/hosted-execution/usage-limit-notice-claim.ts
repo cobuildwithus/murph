@@ -29,6 +29,7 @@ import {
   lockHostedThreadRouteByThreadIdentityTx,
 } from "../hosted-routing/thread-route-store";
 import { readGameChatAllowanceBeneficiary } from "../hosted-onboarding/member-access";
+import { readHostedGroupSponsorshipRefillSettlesAt } from "../hosted-groups/group-sponsorship-authorization";
 
 export type HostedAiUsageLimitNoticeAuthorizedDeliveryClaim =
   | HostedAiUsageLimitNoticeDeliveryClaim
@@ -59,22 +60,33 @@ export async function startAuthorizedHostedAiUsageLimitNoticeDispatchTx(input: {
   const noticeNotEligible = new Error(
     "Hosted AI usage-limit notice allowance period is no longer blocked.",
   );
+  // An automatic refill admitted moments ago is normally paid within a
+  // minute or two. Its grant changes the ledger version, which retires this
+  // notice, so the room hears nothing. If it has not landed by then, the
+  // retry tells the room as usual.
+  const holdBeneficiaryMemberId = await readHostedAiUsageLimitNoticeBeneficiary({
+    ...input,
+    prisma: input.prisma,
+  });
+  const refillSettlesAt = holdBeneficiaryMemberId
+    ? await readHostedGroupSponsorshipRefillSettlesAt({
+        beneficiaryMemberId: holdBeneficiaryMemberId,
+        now: input.attemptedAt,
+        prisma: input.prisma,
+      })
+    : null;
+  if (refillSettlesAt) {
+    return { retryAt: refillSettlesAt, status: "in_flight" };
+  }
+
   const claim = () => input.prisma.$transaction(async (prisma) => {
     return await startHostedAiUsageLimitNoticeDispatchTx({
       assertDispatchAuthority: async (claimPrisma) => {
-        // The route remains this actual conversation. Only capacity belongs to
-        // the frozen usage beneficiary (or the current admission beneficiary).
-        const usage = await claimPrisma.hostedAiUsage.findFirst({
-          where: { id: input.sourceRef, memberId: input.memberId },
-          select: { allowanceBeneficiaryMemberId: true },
+        const beneficiaryMemberId = await readHostedAiUsageLimitNoticeBeneficiary({
+          ...input,
+          prisma: claimPrisma,
         });
-        const beneficiaryMemberId = usage
-          ? usage.allowanceBeneficiaryMemberId ?? input.memberId
-          : await readGameChatAllowanceBeneficiary({ memberId: input.memberId, now: input.attemptedAt, prisma: claimPrisma }) ?? input.memberId;
-        if (usage?.allowanceBeneficiaryMemberId && beneficiaryMemberId !==
-          (await readGameChatAllowanceBeneficiary({ memberId: input.memberId, now: input.attemptedAt, prisma: claimPrisma }) ?? input.memberId)) {
-          // The incurred spend still belongs to the frozen owner, but an old
-          // owner's limit must not interrupt this room's new allowance.
+        if (!beneficiaryMemberId) {
           throw noticeNotEligible;
         }
         if (!await lockHostedAiUsageLimitNoticeCapacityEpochTx({
@@ -142,6 +154,38 @@ export async function startAuthorizedHostedAiUsageLimitNoticeDispatchTx(input: {
       throw error;
     }
   }
+}
+
+/**
+ * The member whose capacity this notice is about. The route remains this
+ * actual conversation; only capacity belongs to the frozen usage beneficiary
+ * (or the current admission beneficiary). Null when the frozen owner no
+ * longer funds this room: its old limit must not interrupt the new allowance.
+ */
+async function readHostedAiUsageLimitNoticeBeneficiary(input: {
+  attemptedAt: Date;
+  memberId: string;
+  prisma: PrismaClient | Prisma.TransactionClient;
+  sourceRef: string;
+}): Promise<string | null> {
+  const usage = await input.prisma.hostedAiUsage.findFirst({
+    where: { id: input.sourceRef, memberId: input.memberId },
+    select: { allowanceBeneficiaryMemberId: true },
+  });
+  const readCurrentBeneficiary = async () => await readGameChatAllowanceBeneficiary({
+    memberId: input.memberId,
+    now: input.attemptedAt,
+    prisma: input.prisma,
+  }) ?? input.memberId;
+  if (!usage) {
+    return await readCurrentBeneficiary();
+  }
+  if (!usage.allowanceBeneficiaryMemberId) {
+    return input.memberId;
+  }
+  return usage.allowanceBeneficiaryMemberId === await readCurrentBeneficiary()
+    ? usage.allowanceBeneficiaryMemberId
+    : null;
 }
 
 function isHostedAiUsageLimitNoticeClaimSerializationConflict(

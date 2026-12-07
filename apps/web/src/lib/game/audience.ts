@@ -8,7 +8,7 @@ import { getPrisma } from "../prisma";
 import { createHostedGameAudienceLookupKeys } from "../hosted-onboarding/contact-privacy";
 import { createHostedLinqParticipantContact, createHostedLinqParticipantContactLookupKeyReadCandidates, type HostedLinqParticipantContact } from "../hosted-onboarding/linq-participant-contact";
 import { lookupHostedGroupParticipantMemberIdsByHandles } from "../hosted-groups/participant-member";
-import { readHostedMemberIdentity } from "../hosted-onboarding/hosted-member-identity-store";
+import { readHostedMemberVerifiedPhoneNumbers } from "../hosted-onboarding/hosted-member-identity-store";
 import { readHostedMemberVerifiedEmailSnapshots } from "../hosted-onboarding/hosted-member-store";
 import type { GameInviteTarget } from "./command";
 import { reject } from "./rules";
@@ -44,13 +44,13 @@ export function gameAudienceKeys(contacts: readonly Pick<HostedLinqParticipantCo
   return createHostedGameAudienceLookupKeys(JSON.stringify(handles));
 }
 
-export async function readGameVerifiedContacts(memberId: string): Promise<HostedLinqParticipantContact[]> {
+export async function readGameVerifiedContacts(memberId: string, verifiedPhone?: Promise<string | null>): Promise<HostedLinqParticipantContact[]> {
   const prisma = getPrisma();
-  const [identity, emails] = await Promise.all([
-    readHostedMemberIdentity({ memberId, prisma }),
+  const [number, emails] = await Promise.all([
+    verifiedPhone ?? readHostedMemberVerifiedPhoneNumbers({ memberIds: [memberId], prisma }).then(phones => phones.get(memberId)),
     readHostedMemberVerifiedEmailSnapshots({ memberIds: [memberId], prisma }),
   ]);
-  const phone = identity?.phoneNumberVerifiedAt ? createHostedLinqParticipantContact({ kind: "phone", value: identity.phoneNumber }) : null;
+  const phone = createHostedLinqParticipantContact({ kind: "phone", value: number });
   const email = createHostedLinqParticipantContact({ kind: "email", value: emails[0]?.verifiedEmail?.address });
   return [phone, email].filter((contact): contact is HostedLinqParticipantContact => contact !== null);
 }

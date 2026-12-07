@@ -38,6 +38,8 @@ type Profile = {
 };
 type ProfileWhere = {
   memberId?: string | { in?: string[]; gt?: string }; everyoneJoinedAt?: { not: null }; member?: { suspendedAt: null };
+  blocksMade?: { none: { blockedMemberId: string } };
+  blocksReceived?: { none: { blockerMemberId: string } };
   OR?: ProfileWhere[];
 };
 type ProfileQuery = { where: ProfileWhere; select: Record<string, unknown>; take?: number };
@@ -46,6 +48,8 @@ const matches = (row: Profile, where: ProfileWhere): boolean =>
   (typeof where.memberId !== "string" || row.memberId === where.memberId) &&
   (typeof where.memberId !== "object" || (!where.memberId.in || where.memberId.in.includes(row.memberId)) &&
     (!where.memberId.gt || row.memberId > where.memberId.gt)) &&
+  (!where.blocksMade || !blocks.some(b => b.blockerMemberId === row.memberId && b.blockedMemberId === where.blocksMade?.none.blockedMemberId)) &&
+  (!where.blocksReceived || !blocks.some(b => b.blockedMemberId === row.memberId && b.blockerMemberId === where.blocksReceived?.none.blockerMemberId)) &&
   (!where.everyoneJoinedAt || row.everyoneJoinedAt !== null) &&
   (!where.member || row.member.suspendedAt === null) &&
   (!where.OR || where.OR.some(part => matches(row, part)));

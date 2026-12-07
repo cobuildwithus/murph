@@ -72,7 +72,7 @@ it("returns the resolver's phone-startable list and shared relay copy without co
   expect(relays).toBe(7);
   expect(body.sources[0].path).toBe("apple_health");
   expect(await (await GET(request(true, "?ignored=value"))).json()).toEqual(body);
-  expect(mocks.settings).toHaveBeenCalledWith({ member });
+  expect(mocks.settings).toHaveBeenCalledWith({ member, catalog: true });
 });
 
 it("names each source's own status slug, and none for a wearable that comes in through Apple Health", async () => {

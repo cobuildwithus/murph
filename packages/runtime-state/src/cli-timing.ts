@@ -291,7 +291,7 @@ const commandGroups: Readonly<Record<string, string>> = {
   "event": "adverse-effect add|dedupe-device-imports|delete|edit|encounter add|exposure add|import-json|import-jsonl|list|medication-intake add|note add|observation add|payload-schema|procedure add|scaffold|show|supplement-intake add|symptom add",
   "exercise": "facets|list|show",
   "experiment": "checkpoint|context log|edit|followup due|list|outcome analyze|outcome write|progress|progress-card|session attach|session detach|session log|show|start|stop",
-  "export": "pack create|pack list|pack materialize|pack prune|pack show",
+  "export": "medical-summary|pack create|pack list|pack materialize|pack prune|pack show",
   "family": "import-json|list|save|scaffold|show",
   "food": "delete|edit|import-json|list|rename|save|scaffold|schedule|search-labels|search-labels-batch|show|unschedule",
   "genetics": "import-json|list|save|scaffold|show",

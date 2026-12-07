@@ -100,7 +100,7 @@ vi.mock("@/src/lib/device-sync/meal-photo-ingestion", () => ({
 }));
 
 vi.mock("@/src/lib/hosted-workspace/store", () => ({
-  readHostedWorkspace: mocks.readHostedWorkspace,
+  readHostedBrowserVaultReplicaState: mocks.readHostedWorkspace,
 }));
 
 vi.mock("@/src/lib/hosted-address-book/projection", async (importOriginal) => ({

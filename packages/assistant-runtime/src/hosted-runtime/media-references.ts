@@ -215,12 +215,14 @@ export async function publishHostedWorkspaceMediaReferencesForSnapshot(input: {
 // Canonical writes can still roll back until their receipt is acknowledged.
 // Preserve earlier references; only snapshot reconciliation may reclaim them.
 export async function publishHostedWorkspaceMediaReferences(input: {
+  receiptPaths?: ReadonlySet<string>;
   inboxCapture?: InboxCaptureRecord;
   mediaStore: HostedRuntimeMediaStore;
   signal?: AbortSignal | null;
   vaultRoot: string;
 }): Promise<HostedMediaReference[]> {
   const { existingCatalogue, entries } = await prepareHostedWorkspaceMediaReferences(input, input.inboxCapture ?? "workspace");
+  if (entries.length === 0) return entries;
   const byPath = new Map(existingCatalogue.entries.map(entry => [entry.relativePath, entry]));
   for (const entry of entries) byPath.set(entry.relativePath, entry);
   await writeHostedMediaReferenceCatalogue({
@@ -231,6 +233,7 @@ export async function publishHostedWorkspaceMediaReferences(input: {
 }
 
 async function prepareHostedWorkspaceMediaReferences(input: {
+  receiptPaths?: ReadonlySet<string>;
   mediaStore: HostedRuntimeMediaStore;
   signal?: AbortSignal | null;
   vaultRoot: string;
@@ -244,15 +247,17 @@ async function prepareHostedWorkspaceMediaReferences(input: {
   const existingByPath = new Map(existingCatalogue.entries.map(entry => [entry.relativePath, entry]));
   const now = Date.now();
   const currentMonth = new Date(now).toISOString().slice(0, 7);
-  const nextEntries = existingCatalogue.entries.filter(entry => entry.mediaKind === "integration-ingest");
+  const { receiptPaths } = input;
+  const relevantEntries = receiptPaths ? existingCatalogue.entries.filter(entry => receiptPaths.has(entry.relativePath)) : existingCatalogue.entries;
+  const nextEntries = relevantEntries.filter(entry => entry.mediaKind === "integration-ingest");
   if (nextEntries.some(entry => (hostedColdIngestMonth(entry.relativePath) ?? "") >= currentMonth)) {
     throw new Error("Cold ingest month is not closed; retry with a current workspace clock.");
   }
 
   let candidates: HostedMediaCandidate[];
   if (typeof source === "string") {
-    candidates = await collectWorkspaceMediaCandidates(vaultRoot, signal, source, existingByPath, now);
-    for (const entry of existingCatalogue.entries) {
+    candidates = await collectWorkspaceMediaCandidates(vaultRoot, signal, source, existingByPath, now, input.receiptPaths);
+    for (const entry of relevantEntries) {
       assertHostedMediaReferenceLive(signal);
       if (!entry.retirementPending && isHostedCanonicalPhotoPath(entry.relativePath)
         && await hostedPhotoReferenceMayBeLive(vaultRoot, entry)) nextEntries.push(entry);
@@ -263,6 +268,7 @@ async function prepareHostedWorkspaceMediaReferences(input: {
   let uploadedMediaCount = 0;
 
   for (const candidate of candidates) {
+    if (input.receiptPaths && !input.receiptPaths.has(candidate.relativePath)) continue;
     assertHostedMediaReferenceLive(input.signal);
     const existing = existingByPath.get(candidate.relativePath);
     const localRef = await prepareHostedMediaReferenceFromLocalFile({
@@ -513,9 +519,11 @@ async function collectWorkspaceMediaCandidates(
   source: "snapshot" | "workspace",
   existingByPath: ReadonlyMap<string, HostedMediaReference>,
   now: number,
+  receiptPaths?: ReadonlySet<string>,
 ): Promise<HostedMediaCandidate[]> {
-  const inventory = await collectHostedMediaEventInventory(vaultRoot, signal);
-  const inbox = await collectInboxHostedMediaCandidates({ vaultRoot, signal, durableRawInboxRefs: inventory.durableRawInboxRefs });
+  const needsInbox = !receiptPaths || [...receiptPaths].some(path => path.startsWith(RAW_INBOX_PREFIX));
+  const inventory = await collectHostedMediaEventInventory(vaultRoot, signal, receiptPaths);
+  const inbox = !needsInbox ? [] : await collectInboxHostedMediaCandidates({ vaultRoot, signal, durableRawInboxRefs: inventory.durableRawInboxRefs });
   const candidates = dedupeHostedMediaCandidates([
     ...inbox,
     ...collectCaptureHostedMediaCandidates(inventory.latestEvents),
@@ -677,7 +685,7 @@ async function collectHostedMediaEventInventory(
   const shardPaths = await listEventLedgerShardPaths(vaultRoot);
   // Every revision can preserve an inbox attachment, including an invalid event.
   // Only events with capture or photo references can publish other media.
-  const containing = receiptPaths ? ["inbox"] : undefined;
+  const containing = receiptPaths && [...receiptPaths].every(path => path.startsWith(RAW_INBOX_PREFIX)) ? ["inbox"] : undefined;
   // Small vaults often have a single shard. Reuse its decoded rows for both passes.
   assertHostedMediaReferenceLive(signal);
   const singleShard = shardPaths.length === 1
@@ -690,11 +698,11 @@ async function collectHostedMediaEventInventory(
       if (++count % 256 === 0) await yieldToEventLoop();
       for (const rawRef of collectEventRawReferencePaths(rawRecord)) {
         const storedPath = normalizeHostedMediaVaultPath(rawRef, "");
-        if (!storedPath) continue;
-        if (storedPath.startsWith(RAW_INBOX_PREFIX) && (!receiptPaths || receiptPaths.has(storedPath))) {
+        if (!storedPath || (receiptPaths && !receiptPaths.has(storedPath))) continue;
+        if (storedPath.startsWith(RAW_INBOX_PREFIX)) {
           durableRawInboxRefs.add(storedPath);
         }
-        if (!receiptPaths && typeof rawRecord.id === "string"
+        if (typeof rawRecord.id === "string"
           && (storedPath.startsWith(RAW_CAPTURES_PREFIX) || isHostedCanonicalPhotoPath(storedPath))) {
           mediaEventIds.add(rawRecord.id);
         }

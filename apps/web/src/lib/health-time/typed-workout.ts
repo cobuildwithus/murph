@@ -1,5 +1,5 @@
 import { ambulatoryWorkout as ambulatory } from "@murphai/health-metrics/wearable-provider-catalog";
-import { distance, lookup, model } from "../health-you/engine/model";
+import { distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { qualify, type Rejection } from "./qualification";
 import { bounded, catalog, type Fact, type PacedPin, type Plan, type TimedAction, type WorkoutInput } from "./types";
 
@@ -29,14 +29,17 @@ export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000
 }
 
 /** Convert authenticated durations to tariff units at the entrance to pricing. */
-export function workoutPricingAction(input: WorkoutInput): TimedAction | null {
+export function workoutPricingAction(input: WorkoutInput, pinReceiptVersion: number): TimedAction | null {
   const elapsedMs = input.interval[1] - input.interval[0];
   const minutes = Math.round(elapsedMs / 60000);
-  if (!bounded(elapsedMs,60000,480*60000)) return null;
-  const movingMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
-  const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? movingMs/60000 : minutes;
-  return { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
+  if (!validSessionMinutes(elapsedMs / 60000)) return null;
+  const tariffMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
+  const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? tariffMs/60000 : minutes;
+  const action = { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
     bins:input.zoneMs?.map(duration => duration / 60000) ?? input.bins };
+  // Expanded weeks accept a pace-qualified run as the original session for its moving minutes.
+  const runMinutes = pinReceiptVersion >= 4 && absoluteRun(action, elapsedMs)?.vig;
+  return validSessionMinutes(runMinutes) ? {...action, dose: runMinutes, original: true} : action;
 }
 
 export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Rejection {
@@ -52,8 +55,11 @@ export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Reject
 }
 
 function eligiblePace(pin: PacedPin, action: TimedAction) {
-  return action.zones_allowed_on_day !== false && action.proof !== "recorder_summary" &&
+  const pace = action.zones_allowed_on_day !== false &&
     paceEligible(pin, action.provider) ? absoluteRun(action,action.interval[1]-action.interval[0]) : null;
+  // The legacy combined-lane fallback never granted recorder pace. Slower summaries keep their recorded tariff.
+  if (action.proof === "recorder_summary" && (!pin.pace_providers || !pace?.vig)) return null;
+  return pace;
 }
 
 function ambulatoryFact(pin: PacedPin, action: TimedAction): Fact | Rejection {

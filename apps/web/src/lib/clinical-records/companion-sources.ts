@@ -9,25 +9,35 @@ import { clinicalLogoPath } from "./provider-logos";
 export async function readCompanionSources(auth: HostedNativeMemberAuth) {
   // Removal stamps disconnectedAt. NULLS FIRST keeps all counted rows ahead of history.
   const prisma = getPrisma();
-  const apple = await prisma.appleClinicalEnrollment.findUnique({ where: { memberId: auth.member.id },
-    include: { _count: { select: { charts: true } } } });
-  const rows = await prisma.clinicalRecordConnection.findMany({
-    where: { memberId: auth.member.id },
-    orderBy: [{ disconnectedAt: { sort: "desc", nulls: "first" } }, { updatedAt: "desc" }, { id: "asc" }],
-    take: 100,
-    select: {
-      id: true, providerDirectoryEntryId: true, displayName: true, status: true,
-      requiresProcessorApprovals: true, refreshTokenEncrypted: true, connectedAt: true, lastCheckedAt: true, lastErrorCode: true,
-      retrievalRuns: { orderBy: { generation: "desc" }, take: 1, select: lifecycleRunSelect },
-    },
-  });
+  const [apple, rows] = await Promise.all([
+    prisma.appleClinicalEnrollment.findUnique({
+      where: { memberId: auth.member.id }, include: { _count: { select: { charts: true } } },
+    }),
+    prisma.clinicalRecordConnection.findMany({
+      where: { memberId: auth.member.id },
+      orderBy: [{ disconnectedAt: { sort: "desc", nulls: "first" } }, { updatedAt: "desc" }, { id: "asc" }],
+      take: 100,
+      select: {
+        id: true, providerDirectoryEntryId: true, displayName: true, status: true,
+        requiresProcessorApprovals: true, refreshTokenEncrypted: true, connectedAt: true, lastCheckedAt: true, lastErrorCode: true,
+        retrievalRuns: { orderBy: { generation: "desc" }, take: 1, select: lifecycleRunSelect },
+      },
+    }),
+  ]);
   const canAdd = hasImportCapacity(rows.filter(row => row.status !== "disconnected").length);
   const approvalDependentSources = new Set(rows.filter(row =>
     row.requiresProcessorApprovals && ["active", "error"].includes(row.status)
     && (row.refreshTokenEncrypted || row.retrievalRuns.some(run => !run.completedAt)
       || row.lastErrorCode === "processor-admission-blocked")
   ).map(row => row.id));
-  const missingApprovals = (apple !== null || approvalDependentSources.size > 0) && !await hasClinicalProcessorApprovals(auth.member.id, prisma);
+  const hasDaily = rows.some(row => row.status !== "disconnected" && row.refreshTokenEncrypted);
+  const [approved, queued, member] = await Promise.all([
+    apple || approvalDependentSources.size ? hasClinicalProcessorApprovals(auth.member.id, prisma) : true,
+    apple ? prisma.appleClinicalBatch.findFirst({ where: { memberId: auth.member.id, status: "queued",
+      enrollmentId: apple.enrollmentId, expiresAt: { gt: new Date() } }, select: { batchId: true } }) : null,
+    hasDaily ? prisma.hostedMember.findUniqueOrThrow({ where: { id: auth.member.id }, select: { clinicalRecordMessageMode: true } }) : null,
+  ]);
+  const missingApprovals = !approved;
   const sources = rows.map(row => {
     const run = row.retrievalRuns[0];
     const { unknownStatus, ...projection } = classifyClinicalSource(row.status, run, row.lastErrorCode, canAdd);
@@ -45,8 +55,7 @@ export async function readCompanionSources(auth: HostedNativeMemberAuth) {
   const appleSources = apple ? [{
     id: apple.enrollmentId, providerId: "apple-health", name: "Apple Health", kind: "apple_health",
     chartCount: apple._count.charts, subtitle: `${apple._count.charts} ${apple._count.charts === 1 ? "chart" : "charts"}`,
-    state: await prisma.appleClinicalBatch.findFirst({ where: { memberId: auth.member.id, status: "queued",
-      enrollmentId: apple.enrollmentId, expiresAt: { gt: new Date() } }, select: { batchId: true } }) ? "getting_records" : apple.lastState,
+    state: queued ? "getting_records" : apple.lastState,
     reason: missingApprovals ? "processor_approval_required" : null,
     lastImport: apple.lastAddedCount === null ? null : { addedCount: apple.lastAddedCount, labResultCount: null },
     actions: [], logoPath: null, connectedAt: apple.connectedAt.toISOString(),
@@ -54,10 +63,5 @@ export async function readCompanionSources(auth: HostedNativeMemberAuth) {
     updates: "one_time",
   }] : [];
   const allSources = [...sources, ...appleSources];
-  if (!sources.some(source => source.updates === "daily")) return { sources: allSources, canAdd };
-  const member = await prisma.hostedMember.findUniqueOrThrow({
-    where: { id: auth.member.id },
-    select: { clinicalRecordMessageMode: true },
-  });
-  return { sources: allSources, canAdd, messageMode: member.clinicalRecordMessageMode };
+  return { sources: allSources, canAdd, ...(member && { messageMode: member.clinicalRecordMessageMode }) };
 }

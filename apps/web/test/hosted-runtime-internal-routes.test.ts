@@ -540,9 +540,9 @@ describe("hosted runtime internal web routes", () => {
       return value;
     };
     mocks.getPrisma.mockReturnValue(prisma);
-    mocks.requireHostedCloudflareCallbackRequest.mockImplementationOnce(async () => {
+    mocks.requireHostedCloudflareCallbackJsonRequest.mockImplementationOnce(async (request: Request) => {
       elapsed += 30;
-      return "member_routes_1";
+      return { userId: "member_routes_1", payload: await request.json() };
     });
     mocks.requireHostedRuntimeCallbackTx.mockImplementationOnce(async () => { elapsed += 40; });
     mocks.hostedRuntimeMailboxMemberFindUnique.mockImplementationOnce(async () => {
@@ -674,7 +674,7 @@ describe("hosted runtime internal web routes", () => {
     const payload = parseHostedMailboxFetchResponse(await response.json());
 
     expect(response.status).toBe(200);
-    expect(mocks.requireHostedCloudflareCallbackRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.requireHostedCloudflareCallbackJsonRequest).toHaveBeenCalledTimes(1);
     expect(mocks.fetchHostedRuntimeMailboxProjection).toHaveBeenCalledTimes(1);
     expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
     expect(mocks.readHostedMemberAssistantModelPreference).not.toHaveBeenCalled();
@@ -1421,7 +1421,9 @@ describe("hosted runtime internal web routes", () => {
     expect(mocks.readHostedMailboxConsumedSeqByLane).toHaveBeenCalledTimes(cursorReads);
     expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledTimes(usageReads);
     if (usageReads) {
+      expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
       expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
+        memberState: buildRuntimeMailboxAccessRecord(),
         mode: "read_first",
         prisma: expect.objectContaining({ kind: "prisma" }),
         userId: "member_routes_1",

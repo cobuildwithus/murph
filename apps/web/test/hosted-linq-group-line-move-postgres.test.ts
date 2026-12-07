@@ -128,7 +128,7 @@ describe.skipIf(!enabled)("Linq group line move consumers on migrated PostgreSQL
       await runWithHostedDomainRootProviderCallsDisabled(() => measured.$transaction(prisma => replaceHostedLinqGroupLineMoveRouteTx({ prepared: adoption, prisma })));
       const adoptionStatements = queries.filter(query => !/^\s*(BEGIN|COMMIT|ROLLBACK)\b/u.test(query)).length;
       expect({ heldStatements, adoptionPreparationStatements, adoptionStatements }).toEqual({
-        heldStatements: 7, adoptionPreparationStatements: 7, adoptionStatements: 17,
+        heldStatements: 7, adoptionPreparationStatements: 7, adoptionStatements: 14,
       });
       expect(provider.retrieve).not.toHaveBeenCalled();
     } finally { await measured.$disconnect(); }
