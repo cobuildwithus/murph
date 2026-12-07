@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-06",
+  "order": 100,
+  "item": {
+    "id": "medical-summary-pdf",
+    "kind": "feature",
+    "priority": 3,
+    "title": "Take a medical summary to your next visit",
+    "summary": "Ask Murph in a private iMessage or Telegram chat for a PDF of your medical records.",
+    "details": "The summary brings together recorded allergies, conditions, medications, recent visits and lab results with the lab’s own flags and ranges.",
+    "relevanceTags": ["medical-records"],
+    "sourcePullRequests": [5703]
+  }
+}

@@ -90,10 +90,13 @@ Within a member vault, a completed direct SMART retrieval can corroborate an App
 
 The clinical receipt retains both evidence locations, their integrity bindings and the import's outward counts. Default vault, assistant and Browser reads show the direct parent. A subsequent direct correction, withdrawal or reinstatement governs that presentation. An exact lookup through the old Apple ID shows the direct fact with labelled physical source detail. Edits and deletes operate on the requested physical event. Explicit raw vault inspection retains each source. Direct document enrichment continues to follow its existing source parent.
 
+The companion and CLI render the same printable medical summary. Generation 24 stores bounded label and detail cells, condition status groups, and lab table cells in the labs shard. The PDF prioritizes flagged results and shows up to six additional results. Only results explicitly marked in range by the lab count toward the in-range footnote. Clinical history comes from typed records and embedded FHIR resources. Vitals come from measurement events. The print date uses the member’s time zone when known and UTC otherwise. The embedded fonts support the micro sign in units. Characters outside their coverage, including many non-Latin scripts, can appear as boxes or be lost when copying text.
+
 The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 
 | Method and path | Body | Response |
 | --- | --- | --- |
+| GET `summary-pdf` | — | Inline `application/pdf`, `Cache-Control: no-store`. Empty records return 404 `SUMMARY_EMPTY`. A missing, stale or older publication schedules a refresh and returns retryable 503 `SUMMARY_NOT_READY`. An invalid summary leaves the other lab rows readable and requests a refresh on export. Unexpected read or render failures use the logged clinical 500 response. The bearer session and health-data consent are checked again before release. |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
 | POST `providers/search` | `{ query?, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; an absent `query` is empty; a `providerId` returns only that portal's grouped row and no doctors, or nothing when the id is unknown, gone or off for this member; `query` is then not searched |
 | POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |

@@ -1,13 +1,14 @@
 ---
 name: health-records
-description: Where clinical documents and health files a member sends are saved, how to read them, how to keep photos that track a body change, and how to find a doctor or hospital to connect. Meals use food-journal.
+description: Export a medical summary PDF, find where clinical documents and health files a member sends are saved and how to read them, keep photos that track a body change, and find a doctor or hospital to connect. Meals use food-journal.
 ---
 
 # Health records the member sends
 
-Recover as much structure as the source supports, mark what is uncertain, and
-record where each fact came from when the command has a field for it. A lab
-value belongs in a lab record, never only in memory or a note.
+Save supported facts, uncertainty and sources in the available fields. Put lab
+values in lab records.
+
+Medical summary PDF: if this chat cannot send files, offer iMessage or Telegram. Otherwise run `vault-cli export medical-summary` and pass a nonempty ref to `murph.send_vault_file`.
 
 ## Where each kind goes
 

@@ -42,6 +42,15 @@ describe('assistant dynamic context prompt blocks', () => {
     expect(unavailable.stableRouteCapabilityPrompt).toBe(ordinary.stableRouteCapabilityPrompt)
   })
 
+  it('routes medical summary exports to private records and offers supported delivery on email', () => {
+    const direct = buildAssistantSystemPromptLayers({ ...baseConversationInput, channel: 'email', conversationScope: 'direct' })
+    const group = buildAssistantSystemPromptLayers({ ...baseConversationInput, channel: 'email', conversationScope: 'group' })
+    const routing = direct.blocks.find(block => block.id === 'route.member-content-saving')?.text
+    expect(routing).toMatch(/medical summary.*health-records/u)
+    expect(direct.blocks.find(block => block.id === 'route.vault-file-sends')?.text).toMatch(/medical summary PDF.*iMessage or Telegram/u)
+    expect(group.blocks.some(block => block.id === 'route.vault-file-sends')).toBe(false)
+  })
+
   it('routes a current roleplay request for review only in direct chat', () => {
     const layers = (conversationScope: 'direct' | 'group') => buildAssistantSystemPromptLayers({
       ...baseConversationInput, hostedRuntime: true, ordinaryInboundTurn: true, conversationScope,

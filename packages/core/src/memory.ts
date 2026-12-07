@@ -4,6 +4,8 @@ import {
   forgetMemoryRecord,
   memoryDocumentRelativePath,
   parseMemoryDocument,
+  parseFrontmatterDocument,
+  memoryDisplayNameSchema,
   renderMemoryDocument,
   setMemoryDisplayName as setMemoryDocumentDisplayName,
   setMemoryDemographics as setMemoryDocumentDemographics,
@@ -35,6 +37,7 @@ import {
   canonicalPathResourceForVault,
   withCanonicalResourceLocks,
 } from "./operations/index.ts";
+import { isVaultError } from "./errors.ts";
 import { resolveVaultPath } from "./path-safety.ts";
 import { commitAuditedCanonicalWrite } from "./audited-write.ts";
 import { createHash } from "node:crypto";
@@ -121,6 +124,23 @@ export async function readMemoryDocument(
     sourcePath: resolved.relativePath,
     updatedAt: document.frontmatter.updatedAt,
   };
+}
+
+/** Fallback for vaults that predate display names in structured memory. */
+export async function readLegacyProfileName(vaultRoot: string) {
+  let markdown: string;
+  try {
+    markdown = await readUtf8File(vaultRoot, "bank/profile.md");
+  } catch (error) {
+    if (isVaultError(error) && error.code === "VAULT_FILE_MISSING") return null;
+    throw error;
+  }
+  const { attributes } = parseFrontmatterDocument(markdown);
+  const name = memoryDisplayNameSchema.safeParse(attributes.displayName);
+  const updatedAt = typeof attributes.updatedAt === "string" ? Date.parse(attributes.updatedAt) : NaN;
+  return name.success && Number.isFinite(updatedAt)
+    ? { displayName: name.data, occurredAt: new Date(updatedAt).toISOString() }
+    : null;
 }
 
 export async function getMemoryRecord(

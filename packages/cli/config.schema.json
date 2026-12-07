@@ -13240,6 +13240,24 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "medical-summary": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "options": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "requestId": {
+                          "description": "Optional caller-supplied request id for audit correlation.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      }
+                    }
+                  }
+                },
                 "pack": {
                   "type": "object",
                   "additionalProperties": false,
