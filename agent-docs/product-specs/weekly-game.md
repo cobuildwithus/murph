@@ -1280,7 +1280,7 @@ templates and non-null source refs before the drain
 batch limit, so an older compatible drain ignores new challenge receipts.
 Deploy this Web backend before the iOS build that calls it. Hosted-runtime
 schemas and tools are unchanged. This backend foundation does not yet expose a
-member-facing control; the complete app release owns its public changelog entry.
+member-facing control.
 
 The previous Web release rejects rows without `deadlineAt`. Once a new case
 exists, this Web release is the rollback floor. Recover with this release or

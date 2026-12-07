@@ -50,7 +50,7 @@ const baseDiagnostic = {
 } as const
 const failureRpc = { success: false, contentItems: [{ type: 'inputText', text: 'product feedback candidate unavailable' }] }
 const audit: Feedback = {
-  kind: 'feature_request', relatedChangelogItemIds: [],
+  kind: 'feature_request',
   summary: `${HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX} Rounded usage coverage is incomplete; prefer bounded reads.`,
 }
 
@@ -122,7 +122,7 @@ function privateDirectContext(): AssistantHostedToolContext {
 }
 
 function expectNoPrivateContent(value: unknown) {
-  expect(JSON.stringify(value)).not.toMatch(/SYNTHETIC_PRIVATE|synthetic-member|synthetic-input|synthetic-changelog|2030-01-07|Usage optimization audit:|Scheduled usage feedback requires/u)
+  expect(JSON.stringify(value)).not.toMatch(/SYNTHETIC_PRIVATE|synthetic-member|synthetic-input|2030-01-07|Usage optimization audit:|Scheduled usage feedback requires/u)
 }
 
 afterEach(async () => {
@@ -134,15 +134,12 @@ afterEach(async () => {
 describe('scheduled audit rejection through the real parser, recorder and failure owner', () => {
   const cases = [
     { name: 'wrong kind', feedback: { ...audit, kind: 'feature_interest' as const }, rejection: 'wrong_kind' },
-    { name: 'changelog links', feedback: { ...audit, relatedChangelogItemIds: ['synthetic-changelog'] }, rejection: 'changelog_linked' },
     { name: 'missing prefix', feedback: { ...audit, summary: privateValue }, rejection: 'missing_prefix' },
     { name: 'overlong summary', feedback: { ...audit,
       summary: `${HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX}${'x'.repeat(1800)}` }, rejection: 'summary_too_long' },
     { name: 'empty report', feedback: { ...audit, summary: `${HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX} \n\t` }, rejection: 'empty_report' },
     { name: 'combined invalid rules', feedback: { kind: 'frustration' as const,
-      relatedChangelogItemIds: ['synthetic-changelog'], summary: privateValue }, rejection: 'wrong_kind' },
-    { name: 'links before missing prefix', feedback: { ...audit,
-      relatedChangelogItemIds: ['synthetic-changelog'], summary: privateValue }, rejection: 'changelog_linked' },
+      summary: privateValue }, rejection: 'wrong_kind' },
   ] as const
 
   it.each(cases)('attributes $name without changing RPC, classification or effects', async ({ feedback, rejection }) => {
@@ -214,7 +211,7 @@ describe('scheduled audit rejection through the real parser, recorder and failur
   it('leaves ordinary feedback and support callback failures unattributed', async () => {
     const ordinary = createRecorder(false)
     const accepted = await dispatch(dispatchInput({ kind: 'feature_interest',
-      relatedChangelogItemIds: ['synthetic-changelog'], summary: privateValue }, ordinary.recorder))
+      summary: privateValue }, ordinary.recorder))
     expect(accepted).toEqual(toolTextResult(true, 'product feedback candidate accepted'))
     expect(ordinary.accept).not.toHaveBeenCalled()
     expect(ordinary.support).not.toHaveBeenCalled()
@@ -228,7 +225,7 @@ describe('scheduled audit rejection through the real parser, recorder and failur
 
     const support = createRecorder(false)
     support.support.mockRejectedValue(new Error(privateValue))
-    const feedback = { kind: 'frustration', relatedChangelogItemIds: [], summary: `Support escalation: ${privateValue}` }
+    const feedback = { kind: 'frustration', summary: `Support escalation: ${privateValue}` }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = await dispatch(dispatchInput(feedback, support.recorder, 'submit_product_feedback', privateDirectContext()))
       expect(result.rpcResult).toEqual(failureRpc)
@@ -279,7 +276,7 @@ describe('scheduled audit rejection through the real parser, recorder and failur
     })
     const composed = [prompt, MURPH_WEEKLY_USAGE_OPTIMIZER_AUTOMATION.instructions,
       MURPH_SUBMIT_PRODUCT_FEEDBACK_TOOL.description, JSON.stringify(MURPH_SUBMIT_PRODUCT_FEEDBACK_TOOL.inputSchema)].join('\n')
-    expect(composed).toContain('submit exactly one kind=feature_request report with no relatedChangelogItemIds')
+    expect(composed).toContain('submit exactly one kind=feature_request report with summary beginning')
     expect(composed).toContain('never retry an ambiguous submission')
     expect(composed).toContain('"kind":"skip"')
     for (const value of [key, ...HOSTED_USAGE_OPTIMIZATION_AUDIT_REJECTIONS]) expect(composed).not.toContain(value)

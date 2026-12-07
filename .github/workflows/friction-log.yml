@@ -91,7 +91,7 @@ jobs:
             ## Evidence
 
             - Direct: The Frog reconciliation workflow reports the linked issue and pull-request state.
-            - Coverage: The workflow guard checks the generated body, deployment disposition, and changelog declaration.
+            - Coverage: The workflow guard checks the generated body and deployment disposition.
 
             ## Non-obvious affected surfaces
 
@@ -115,11 +115,6 @@ jobs:
 
             - Deployment: not applicable
             - Reason: This bookkeeping-only pull request does not change code, configuration, or runtime deploy boundaries.
-
-            ## Changelog
-
-            - Changelog: not applicable
-            - Reason: This pull request only reconciles internal developer-friction bookkeeping and has no member-visible product behavior.
           FROG_PR_BRANCH: frog/sync
           GH_TOKEN: ${{ steps.frog-app-token.outputs.token }}
         run: |

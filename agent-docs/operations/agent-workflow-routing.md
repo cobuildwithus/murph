@@ -31,7 +31,7 @@ can hold implementation, Product UX, and verification decisions.
 `AGENTS.md`'s task router selects domain docs. These workflow owners apply:
 
 - `completion-workflow.md`: evidence, candidate/final review, PR description,
-  changelog decision, and handoff.
+  and handoff.
 - `verification-and-runtime.md`: local checks, exact-head CI, direct pushes,
   executor boundaries, and current commands. Read the delivery-path section
   first, then the relevant matrix row or runtime procedure.

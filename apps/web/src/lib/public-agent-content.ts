@@ -54,7 +54,6 @@ Murph is for adults who want practical, ongoing help understanding their own hea
 - [Contact](${MURPH_PUBLIC_SITE_URL}/contact): support and privacy contact guidance
 - [Security](${MURPH_PUBLIC_SITE_URL}/security): hosted security model
 - [Privacy policy](${MURPH_PUBLIC_SITE_URL}/legal/privacy): data practices and rights
-- [Changelog](${MURPH_PUBLIC_SITE_URL}/changelog): recent product changes
 - [Open-source repository](https://github.com/cobuildwithus/murph): code and contributor guidance
 - [Sitemap](${MURPH_PUBLIC_SITE_URL}/sitemap.xml): public page inventory
 

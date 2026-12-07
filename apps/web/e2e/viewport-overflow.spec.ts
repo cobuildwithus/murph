@@ -15,7 +15,6 @@ const ROUTES = [
   "/",
   "/clubs",
   "/security",
-  "/changelog",
   "/compare",
   "/compare/murph-vs-bodybuddy",
   "/compare/murph-vs-commonhealth",

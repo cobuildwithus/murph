@@ -1412,7 +1412,6 @@ remain canonical after any transport error.
 | SM-06 iOS reminder ownership | Four account-boundary tests fail five assertions; overlap fails two; initial-load and pre-await reservation each fail four | Twelve reminder tests pass within the 288-test run; initial-load gating, duplicate reads, failure/cancellation/auth recovery, account isolation, admission ownership and retry covered |
 | Web types | Not a baseline comparison | `pnpm --dir apps/web typecheck` passed |
 | Complexity | Existing member-message handler hotspot 21 | Guard passed for five authored source files; hotspot unchanged; reminder helper maximum 4 |
-| Changelog | Internal diagnostics/warmup need no public note; duplicate upstream parser note removed | Member-visible reminder correction has `game-reminder-choices-stay-saved`; production archive rendering: four tests pass |
 | Document checks | New single reference | Drift/gardening and source-reference checks pass; retired paths are explicitly marked |
 | Native full-suite proof follow-up | First main CI exposed shared Home-cache residue and an incorrect one-request assumption for idempotent ticket acknowledgements | [iOS #480](https://github.com/cobuildwithus/murph-ios/pull/480) isolates the image fixture and forces concurrent exact-ticket replay; 79 affected tests pass with no production changes |
 

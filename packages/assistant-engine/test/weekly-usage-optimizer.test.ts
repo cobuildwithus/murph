@@ -15,7 +15,6 @@ const messageInput = {
 }
 const feedback = {
   kind: 'feature_request' as const,
-  relatedChangelogItemIds: [],
   summary: 'Usage optimization audit: Conversations consumed about $4; large search output warrants smaller result batches. Tool sizes are bytes, not tokens. Two model changes confirmed; older tool coverage unavailable.',
 }
 function recorder(memberId = 'synthetic-member', occurrenceAt = messageInput.scheduledOccurrenceAt) {
@@ -74,11 +73,10 @@ describe('weekly usage optimizer', () => {
     expect(first.readProductFeedback()).toBeNull()
   })
 
-  it('does not grant support escalation, changelog interest or unbounded scheduled feedback', async () => {
+  it('does not grant support escalation or unbounded scheduled feedback', async () => {
     const current = recorder()
     for (const invalid of [
       { ...feedback, kind: 'frustration' as const, summary: 'Support escalation: send an email.' },
-      { ...feedback, relatedChangelogItemIds: ['new-feature'] },
       { ...feedback, summary: 'An unrelated product report.' },
       { ...feedback, summary: 'Usage optimization audit:' },
       { ...feedback, summary: 'Usage optimization audit:' + 'x'.repeat(1800) },

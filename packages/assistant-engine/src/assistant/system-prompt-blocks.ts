@@ -80,7 +80,7 @@ export const ASSISTANT_PROMPT_BLOCK_DEFINITIONS = {
   "route.phone-calls": { layer: "route", audience: "private" },
   "route.connected-apps.direct": { layer: "route", audience: "private" },
   "route.connected-apps.group": { layer: "route", audience: "group", boundary: true },
-  "route.product-updates": { layer: "route", audience: "private-or-group" },
+  "route.feature-catalog": { layer: "route", audience: "private-or-group" },
   "route.product-feedback.direct": { layer: "route", audience: "private" },
   "route.product-feedback.group": { layer: "route", audience: "group" },
   "route.style-settings.direct": { layer: "route", audience: "private" },

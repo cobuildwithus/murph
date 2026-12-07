@@ -164,7 +164,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("writes fore
     const feedback = {
       idempotencyKey: "feedback-after-member-delivery",
       kind: "feature_request" as const,
-      relatedChangelogItemIds: [],
       summary: "Speculative: support the missing Murph path.",
     };
     let resolveFeedback: (value: {
@@ -241,7 +240,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("writes fore
     const feedback = {
       idempotencyKey: "feedback-after-failed-delivery",
       kind: "feature_request" as const,
-      relatedChangelogItemIds: [],
       summary: "Speculative: support the missing Murph path.",
     };
     const recordProductFeedback = vi.fn();
@@ -285,7 +283,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("writes fore
     const feedback = {
       idempotencyKey: "synthetic-weekly-usage-occurrence",
       kind: "feature_request" as const,
-      relatedChangelogItemIds: [],
       summary: "Usage optimization audit: Bounded reads can reduce repeated tool output.",
     };
     const authorization = {
@@ -422,7 +419,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("writes fore
       } },
       { name: "ordinary feedback with committed scope", candidate: { ...feedback, summary: "Please improve reminder filtering." }, authorization },
       { name: "support feedback with an audit prefix", candidate: { ...feedback, kind: "frustration" as const }, authorization },
-      { name: "an audit with changelog references", candidate: { ...feedback, relatedChangelogItemIds: ["synthetic-changelog-item"] }, authorization },
     ])("does not bypass member delivery for $name", async (testCase) => {
       const recordProductFeedback = vi.fn();
       mocks.runHostedAssistantAutomationLane.mockImplementationOnce(async (laneInput) => {
@@ -445,7 +441,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("writes fore
     const supportFeedback = {
       idempotencyKey: "support-escalation-in-turn",
       kind: "frustration" as const,
-      relatedChangelogItemIds: [],
       summary: "Support escalation: a connected source does not finish connecting.",
     };
     const recordProductFeedback = vi.fn(async () => ({

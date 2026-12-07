@@ -23,7 +23,7 @@ lives only in the hosted secret `ORACLE_SMART_CLIENT_ID`.
 | O2 keys and config | Public JWKS, signer resolution, flags and allowlist (all off) | Merged |
 | O3 writer | Oracle start, hidden `oracle-sandbox` entry, `oracle:sandbox:offline` proof | Merged |
 | O4 directory | Importer `--oracle-input`, Oracle entries and `sources`, weekly workflow step | In review |
-| O5 copy and docs | Assistant wording, intake spec, `agent-docs/references/oracle-health-patient-access.md`, unbranded changelog | Pending |
+| O5 copy and docs | Assistant wording, intake spec, `agent-docs/references/oracle-health-patient-access.md` | Pending |
 
 ## Decisions (as built in O1/O2)
 

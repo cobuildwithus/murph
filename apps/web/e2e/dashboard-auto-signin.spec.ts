@@ -50,7 +50,7 @@ for (const viewport of [
 }
 
 test("public pages do not automatically open sign-in", async ({ page }) => {
-  await page.goto("/changelog", { waitUntil: "load" });
-  await expect(page.getByRole("heading", { name: "What’s new with Murph", exact: true })).toBeVisible();
+  await page.goto("/security", { waitUntil: "load" });
+  await expect(page.getByRole("heading", { level: 1, name: "How Murph protects your health data." })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });

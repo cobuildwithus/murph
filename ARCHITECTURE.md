@@ -594,7 +594,7 @@ retirement contract. Its historical immutable ID is not a seed:
 reconciliation archives active or paused persisted copies, and a claimed
 occurrence fails closed before lifecycle or model work. Direct product-update
 questions remain supported through the ordinary conversation prompt and its
-canonical public changelog and feature-catalog feeds; retirement removes only
+public feature-catalog feed; retirement removes only
 the unsolicited recurring note.
 
 Web then captures the current roster and exact active grants, decrypts the
@@ -2397,7 +2397,7 @@ All workspace packages are private. Package manifests define their supported ent
   limit and reports omitted remainders by kind without trying to attribute
   unread rows to a member. Both indexed queries share one window filter, and
   the row read selects only kind, member id, and summary; it never reads the
-  member relation, internal feedback id, changelog metadata,
+  member relation, internal feedback id,
   health data, contact data, or raw conversation; summary text entered email
   scope only because capture already bounds it to a product-only summary that
   passed the deterministic contact-detail and secret-token scrub. Recipients

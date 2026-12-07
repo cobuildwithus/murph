@@ -782,20 +782,19 @@ export function sanitizeHostedProductFeedbackSummary(value: string): string {
 export interface HostedRuntimeProductFeedbackRecord {
   idempotencyKey: string;
   kind: HostedProductFeedbackKind;
-  relatedChangelogItemIds: string[];
   summary: string;
 }
 
 export const HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX = "Support escalation:";
 export const HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX = "Usage optimization audit:";
 export const HOSTED_USAGE_OPTIMIZATION_AUDIT_REJECTIONS = [
-  "wrong_kind", "changelog_linked", "missing_prefix", "summary_too_long", "empty_report",
+  "wrong_kind", "missing_prefix", "summary_too_long", "empty_report",
 ] as const;
 export type HostedUsageOptimizationAuditRejection =
   (typeof HOSTED_USAGE_OPTIMIZATION_AUDIT_REJECTIONS)[number];
 
 export function isHostedUsageOptimizationAuditFeedback(
-  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "relatedChangelogItemIds" | "summary">,
+  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "summary">,
   onRejection?: (reason: HostedUsageOptimizationAuditRejection) => void,
 ): boolean {
   // Observe the existing short-circuit rules once, without a second validator.
@@ -804,7 +803,6 @@ export function isHostedUsageOptimizationAuditFeedback(
     return false;
   };
   return (feedback.kind === "feature_request" || reject("wrong_kind"))
-    && (feedback.relatedChangelogItemIds.length === 0 || reject("changelog_linked"))
     && (feedback.summary.startsWith(HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX) || reject("missing_prefix"))
     && (feedback.summary.length <= 1800 || reject("summary_too_long"))
     && (feedback.summary.slice(HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX.length).trim().length > 0 || reject("empty_report"));
@@ -819,13 +817,9 @@ export function isHostedProductSupportEscalationSummary(
 }
 
 export function isHostedProductSupportEscalationFeedback(
-  feedback: Pick<
-    HostedRuntimeProductFeedbackRecord,
-    "kind" | "relatedChangelogItemIds" | "summary"
-  >,
+  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "summary">,
 ): boolean {
   return feedback.kind === "frustration"
-    && feedback.relatedChangelogItemIds.length === 0
     && isHostedProductSupportEscalationSummary(feedback.summary);
 }
 
