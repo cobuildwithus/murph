@@ -1,6 +1,7 @@
 import { sanitizeHostedOnboardingLogString } from "../src/lib/hosted-onboarding/http";
 import {
   checkProviderWebhookSubscription,
+  describeProviderWebhookError,
   describeProviderWebhookProblem,
   PROVIDER_WEBHOOK_ADAPTERS,
   type ProviderWebhookAdapter,
@@ -12,7 +13,8 @@ import {
  * Owner-run with production credentials in the environment. Prints how each
  * provider's live webhook subscription differs from Murph's code-owned list;
  * with `--apply`, adds the missing types to the existing subscription and
- * checks again. It never removes a type or creates an endpoint.
+ * checks again. It never creates an endpoint or removes a type a subscription
+ * names; a Telegram webhook on Telegram's default set gets the listed types.
  * Returns whether every configured provider ends in sync.
  */
 export async function syncProviderWebhooks(input: {
@@ -36,7 +38,7 @@ export async function syncProviderWebhooks(input: {
       try {
         log(`${adapter.provider}: ${await adapter.sync({ env })}`);
       } catch (error) {
-        log(`${adapter.provider}: apply failed: ${readErrorMessage(error)}`);
+        log(`${adapter.provider}: apply failed, ${describeProviderWebhookError(error)}: ${readErrorMessage(error)}`);
       }
       problems = await check() ?? [];
       report(adapter.provider, problems, log);

@@ -527,18 +527,21 @@ test("next.config traces generated Health Commons route files without the monoli
   );
 });
 
-test("the medical summary route traces its fonts, PDFKit profile and Unicode data", () => {
+test("the medical summary route traces its fonts and Unicode data", () => {
   const includes = productionNextConfig.outputFileTracingIncludes?.["/api/clinical-records/companion/summary-pdf"];
   assert.ok(includes);
   const paths = globSync(includes, { cwd: path.join(repoRoot, "apps/web") });
-  for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf",
-    "pdfkit/js/data/sRGB_IEC61966_2_1.icc", "unicode-properties/data.trie"]) {
+  for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf", "unicode-properties/data.trie"]) {
     assert.ok(paths.some(file => file.endsWith("/" + asset)), `Missing PDF trace asset: ${asset}`);
   }
-  // Vercel rejects a function that holds a file under a symlinked directory.
-  for (const file of paths) {
-    const absolute = path.join(repoRoot, "apps/web", file);
-    assert.equal(realpathSync(absolute), absolute, `PDF trace asset is reached through a symlink: ${file}`);
+});
+
+test("no traced include reaches a file through a symlink, which Vercel cannot package", () => {
+  for (const [route, includes] of Object.entries(productionNextConfig.outputFileTracingIncludes ?? {})) {
+    for (const file of globSync(includes, { cwd: path.join(repoRoot, "apps/web") })) {
+      const absolute = path.join(repoRoot, "apps/web", file);
+      assert.equal(realpathSync(absolute), absolute, `${route} traces ${file} through a symlink`);
+    }
   }
 });
 

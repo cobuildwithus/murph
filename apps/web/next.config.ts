@@ -358,9 +358,8 @@ export function buildHostedWebNextConfig(
     outputFileTracingIncludes: {
       "/api/clinical-records/companion/summary-pdf": [
         "./app/fonts/Fraunces-600.ttf", "./app/fonts/DMSans-400.ttf", "./app/fonts/DMSans-600.ttf",
-        // Real store paths: apps/web/node_modules/pdfkit is a pnpm symlink, and a
-        // traced file under a symlinked directory fails Vercel's function packaging.
-        "../../node_modules/.pnpm/pdfkit@*/node_modules/pdfkit/js/data/*",
+        // A real store path: a traced file under a pnpm symlink such as
+        // apps/web/node_modules/<pkg> fails Vercel's function packaging.
         "../../node_modules/.pnpm/unicode-properties@*/node_modules/unicode-properties/data.trie",
       ],
       "/api/internal/hosted-execution/groups/tool": ["../../agent-docs/assets/murph-character-sheet-v1.png"],
