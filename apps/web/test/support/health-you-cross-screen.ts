@@ -276,7 +276,8 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
   for (const m of [...listed, ...blood.worthALook, ...blood.unchanged]) {
     const page = markers[m.key];
     if (!page) add("results.no-page", m.key);
-    else if (page.value !== m.value || page.unit !== m.unit || page.flag !== m.flag || page.label !== m.label)
+    else if (page.value !== m.value || page.valueText !== m.valueText || page.unit !== m.unit || page.flag !== m.flag
+      || page.label !== m.label)
       add("results.list-vs-page", m.key);
   }
   const byLabel = new Map<string, string[]>();
@@ -286,6 +287,10 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
   for (const [key, page] of Object.entries(markers)) {
     const last = page.history.at(-1);
     if (!last || last.value !== page.value) add("page.history-last", key);
+    // The text the server writes reads back as the value, past its comparator.
+    const written = page.valueText === undefined ? null : parseShown(page.valueText.replace(/^[<>≤≥]/, ""));
+    if (page.valueText !== undefined && (written?.kind !== "number" || Math.abs(written.value - page.value) > written.step + EPS))
+      add("page.value-text", key, page.valueText);
     const range = page.labRange;
     if (range) {
       if (range.unit !== page.unit) add("page.range-unit", key, `${range.unit} / ${page.unit}`);
@@ -379,14 +384,16 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       const pageDate = shownDate(f.markerKey!);
       // A value Murph worked out is the page's newest reading, the one the row reads.
       const worked = !!page.workedOut && !!row && page.value === row.value;
+      // The text the server writes the result in; a view without it is written as the app writes a number.
+      const pageText = page.valueText ?? iosNumber(page.value);
       const read = k && row ? rowDraw(k, row, input!) : null;
       const own = worked ? { key: f.markerKey!, date: pageDate!, flag: page.flag } : null;
       const draw = own ?? read?.draw ?? null, match = own ?? read?.match ?? null;
-      if (page.workedOut && !worked) add("row.worked-out-differs", f.key, `row ${f.value}, page ${iosNumber(page.value)}`);
+      if (page.workedOut && !worked) add("row.worked-out-differs", f.key, `row ${f.value}, page ${pageText}`);
       if (read && !match) {
         // The row's value is on no result page: worked out from other results, or read from a draw the list hides.
         add(k && workedFrom[k] ? "row.value-worked-out" : "row.value-not-on-page", f.key,
-          `row ${f.value} ${f.unit ?? ""} (${row?.source}), page ${iosNumber(page.value)} ${page.unit}${flagged(page) ? " " + page.flag : ""}`);
+          `row ${f.value} ${f.unit ?? ""} (${row?.source}), page ${pageText} ${page.unit}${flagged(page) ? " " + page.flag : ""}`);
       } else if (match && (analyteOf(match.key) !== analyte || match.date !== pageDate)) {
         // The engine never prices a result printed past a value, so a row reads the draw before it.
         add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw" + (page.comparator ? ":comparator" : ""), f.key,
@@ -395,10 +402,10 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       if (read?.partLater && match && !worked) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
       const sameDraw = !!match && analyteOf(match.key) === analyte && match.date === pageDate;
       if (sameDraw && draw && draw.flag !== page.flag) add("row.flag-differs-from-page", f.key, `${draw.flag} / ${page.flag}`);
-      if (sameDraw && iosNumber(page.value) !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${iosNumber(page.value)}"`);
+      if (sameDraw && pageText !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${pageText}"`);
       if (sameDraw && (f.unit ?? "") !== page.unit) add("row.unit-text-differs", f.key, `row "${f.unit}", page "${page.unit}"`);
-      if (!sameDraw && input && iosNumber(page.value) !== f.value)
-        add("row.shows-other-value" + (page.comparator ? ":comparator" : ""), f.key, `row "${f.value}", page "${page.comparator ?? ""}${iosNumber(page.value)}"`);
+      if (!sameDraw && input && pageText !== f.value)
+        add("row.shows-other-value" + (page.comparator ? ":comparator" : ""), f.key, `row "${f.value}", page "${pageText}"`);
 
       const rowFlag = draw?.flag ?? null;
       const labFlagged = rowFlag === "high" || rowFlag === "low";

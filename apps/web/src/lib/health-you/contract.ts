@@ -238,7 +238,12 @@ const comparator = z.enum(["<", "<=", ">", ">="]).optional();
  * result shows the same value. No lab printed it; its flag and range are the latest lab report's range for that test.
  */
 const workedOut = z.literal(true).optional();
-const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag, comparator, workedOut });
+/**
+ * The value as every screen writes it, its comparator included: "0.85", "250", "<0.2". The row that opens the
+ * result writes its value the same way. Absent on a view saved before it.
+ */
+const valueText = s.optional();
+const markerSummary = z.object({ key: s, label: s, value: n, valueText, unit: s, flag: labFlag, comparator, workedOut });
 const blood = z.object({
   latest: maybe(date),
   years: n,
@@ -256,6 +261,7 @@ const marker = z.object({
   key: s,
   label: s,
   value: n,
+  valueText,
   unit: s,
   // Defaults let a cache written before these fields still say the view was ready.
   flag: labFlag.default(null),

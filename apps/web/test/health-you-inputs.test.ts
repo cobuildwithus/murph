@@ -567,6 +567,29 @@ describe("dated private replica projections", () => {
     // The age never reads it.
     expect(read(r).evidence.labs?.find(row => row.date === today)?.comparator).toBe("<");
   });
+  it("writes a lab result one way on its row, its bar and its result: as its lab printed it, up to two decimals", () => {
+    const r = replica();
+    r.metricRows = [];
+    const printed: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "creatinine", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "creatinine", biomarkerKey: null, analyte: "Creatinine",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-c",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: { low: 0.57, high: 1.05 }, unit: "mg/dL", value: 0.85, normalizedUnit: "mg/dL", normalizedValue: 0.85,
+    };
+    const shown = (row: typeof printed) => {
+      r.labResultRows = [row];
+      const views = buildViews(read(r)), factor = views.you.factors.find(f => f.key === "creatinine");
+      return { page: views.markers.creatinine.valueText, row: factor?.value, bar: factor?.bar?.youText,
+        labels: factor?.bar?.labels.map(label => label.text) };
+    };
+    expect(shown(printed)).toEqual({ page: "0.85", row: "0.85", bar: "0.85", labels: ["0.57", "1.05"] });
+    // Converted from µmol/L, the value has no printed precision, so every screen writes one decimal.
+    expect(shown({ ...printed, value: 75, unit: "µmol/L", normalizedValue: 75 / 88.4 }))
+      .toMatchObject({ page: "0.8", row: "0.8", bar: "0.8" });
+    // A result printed past a value carries its comparator.
+    expect(shown({ ...printed, comparator: "<", value: 0.3, normalizedValue: 0.3, referenceRange: { high: 1.05 } }).page).toBe("<0.3");
+  });
   it("reads a result its lab sent with no range on Murph's typical range, never over the lab's own word", () => {
     const r = replica();
     r.metricRows = [];

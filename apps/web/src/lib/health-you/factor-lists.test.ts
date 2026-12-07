@@ -850,9 +850,10 @@ it("writes a lab's limits as the row writes its value, so a range converted from
     const ends = green(row.bar!), at = row.bar!.labels.map(label => label.at);
     expect(written.length === 2 ? ends : [ends[1]]).toEqual(at);
   }
-  // A value that reads like a label it does not equal is told apart by decimals, the label's and the member's both.
+  // A value that reads like a label it does not equal is told apart by one more decimal than the row writes: a
+  // printed 100 is whole, so the label reads "100.2".
   expect(reported("vitamin_d_25oh", "ng/mL", 100, { low: 75 / 2.496, high: 250 / 2.496 }).bar)
-    .toMatchObject({ youText: "100", labels: [{ text: "30" }, { text: "100.16" }] });
+    .toMatchObject({ youText: "100", labels: [{ text: "30" }, { text: "100.2" }] });
 });
 
 it("reads a value Murph works out from a newer draw against the range its lab gave the same test, never that report's flag", () => {

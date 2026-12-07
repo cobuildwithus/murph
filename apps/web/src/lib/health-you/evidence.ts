@@ -31,6 +31,8 @@ export interface MarkerInput {
   comparator?: "<" | "<=" | ">" | ">=";
   /** Murph worked the value out from other results (eGFR from creatinine): no lab printed it. */
   workedOut?: true;
+  /** How many decimals the lab printed, up to two. Absent for a value converted from other units. */
+  decimals?: number;
   modelKey?: string;
 }
 /**
@@ -52,6 +54,8 @@ export function labFlag(value: number, labFlag: string | null, range: LabBounds 
   const below = comparator.startsWith("<");
   return flag === (below ? "low" : "high") || (flag === "normal" && (below ? range.low : range.high) === undefined) ? flag : null;
 }
+/** How many decimals a lab printed a value with, up to two. */
+export const printedDecimals = (value: number) => Math.min(String(value).split(".")[1]?.length ?? 0, 2);
 export type SavedChoice = { value: string | number; date?: string; expired: boolean };
 export interface YouInputs {
   asOf: string;

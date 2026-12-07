@@ -35,7 +35,6 @@ const KNOWN: Record<string, string> = {
   "row.reads-older-draw:comparator": "The engine never prices a result printed with < or > (pricing it changes ages), so the row reads the draw before the one its page shows.",
   "row.shows-other-value:comparator": "The same, in the values the row and the page write.",
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, priced from an older draw (see row.reads-older-draw), lists Healthy.",
-  "row.value-text-differs": "The row writes one decimal (views.ts fmt); the app's result page writes two.",
   "row.flagged-dot-on-green-edge": "A flagged result's dot sits on the green edge: an exclusive limit, or a flag the lab gave against its own range.",
   "row.lab-normal-needs-work-no-gain": "A lab-normal result in green lists Needs work with no gain: factorList ignores the cost when the model's band says out.",
   // Years against lists, and what the app adds up.

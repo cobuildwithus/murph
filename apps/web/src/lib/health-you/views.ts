@@ -183,22 +183,42 @@ function short(v: number, decimals = 1) {
   const whole = fmt(v, decimals);
   return Math.abs(Number(whole.replaceAll(",", ""))) < 1000 ? whole : fmt(v / 1000) + "k";
 }
-/** More decimals than the row writes, to tell apart two values that round to the same text. */
-const finer = (more: number) => (v: number, decimals = 1) => fmt(v, decimals + more);
 /** A lab's limit, written as the row writes its value and whole from 100 like other bar labels: "0.7", "30", "100". */
 const limitText = (v: number, decimals = 1) => short(Math.round(v * 10) >= 1000 ? Math.round(v) : v, decimals);
+type Write = (v: number, decimals?: number) => string;
+/** How many decimals a row writes a value with. */
+type Places = (v: number) => number;
+const onePlace: Places = () => 1;
+/**
+ * A lab result is written as precisely as its lab printed it, up to two decimals, and whole from 100. A value
+ * converted from other units, or worked out from other results, keeps a row's one decimal. Never fewer than one,
+ * so a limit such as 3.8 beside a whole 5 keeps its decimal.
+ */
+const placesFor = (lab: Pick<MarkerInput, "decimals"> | null | undefined): Places =>
+  lab ? (v) => Math.abs(v) >= 100 ? 0 : Math.max(lab.decimals ?? 1, 1) : onePlace;
+/** A row's writers for its value, its bar, its labels and, with `finer`, more decimals than it writes. */
+function writers(places: Places) {
+  const at = (write: (v: number, decimals: number) => string): Write => (v, decimals = places(v)) => write(v, decimals);
+  return { whole: at(fmt), short: at(short), limit: at(limitText), finer: (more: number) => at((v, decimals) => fmt(v, decimals + more)) };
+}
+const shownComparator = { "<": "<", "<=": "≤", ">": ">", ">=": "≥" } as const;
+/** A lab result's value as every screen writes it: "0.85", "250", "<0.2". */
+function labValueText(lab: MarkerInput) {
+  return (lab.comparator ? shownComparator[lab.comparator] : "") + writers(placesFor(lab)).whole(lab.value);
+}
 /** Two values that still read alike with this many more decimals are one place on any bar. */
 const FINEST = 3;
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
-function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number, results: LabResult[]): Omit<Factor, "featured"> {
+function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number, results: LabResult[],
+  write: Write): Omit<Factor, "featured"> {
   // The row opens the one result its readings are listed under, or the result of its own draws.
   const marker = results.find((result) => result.reads === k) ?? results.find((result) => result.group.some((m) => m.modelKey === k));
   const key = publicFactorKey(k);
   const label = youLabel(k)!;
   const group = factorGroup(k);
-  const { value, unit } = displayValue(k, r, input.answers?.get(k));
+  const { value, unit } = displayValue(k, r, input.answers?.get(k), write);
   const rank = factorRank(k, r, input, age);
   const targetText = lookup(aims, k);
   return {
@@ -321,6 +341,7 @@ function bloodViews(input: YouInputs, current: Score | null, factors: Factor[], 
       value: last.value,
       unit: displayUnit(last.unit),
       flag: last.flag,
+      valueText: labValueText(last),
       ...(last.comparator && { comparator: last.comparator }),
       ...(last.workedOut && { workedOut: true as const }),
     };
@@ -525,10 +546,10 @@ function comparable(k: string, now: Contribution, before: Contribution) {
  * tenth, the measurement differs (unit, source, reference or stream), a wearable stream holds under a week
  * of days, or the earlier wording is unknown.
  */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined, write: Write = fmt): Factor["change"] {
   if (!before || !comparable(k, now, before)) return null;
-  const was = displayValue(k, before).value;
-  if (was === displayValue(k, now).value) return null;
+  const was = displayValue(k, before, undefined, write).value;
+  if (was === displayValue(k, now, undefined, write).value) return null;
   // An answer (a habit, smoking, a diagnosis) reads "from never"; only a measured number goes up or down.
   const answer = answerLabel(k, now) !== undefined || ["yes=1", "category", "binary"].includes(now.unit);
   const numeric = !answer && typeof now.value === "number" && typeof before.value === "number";
@@ -601,13 +622,13 @@ function firstAnswer(k: string, value: Contribution["value"]) {
 /**
  * A value as its bar writes it. The row's own value and unit stay whole. Bar text is read small, so it is
  * short: thousands are cut, a percent carries its sign, a whole hour drops its minutes, and a joint answer
- * is its first question's. With `fmt` the number and the answer are written as the row writes them, and
- * with `finer` the number has more decimals.
+ * is its first question's when `first` asks for it. With the row's whole writer the number and the answer are
+ * written as the row writes them, and with its finer one the number has more decimals.
  */
-function barText(k: string, row: Contribution, saved?: SavedChoice, write = short) {
+function barText(k: string, row: Contribution, saved: SavedChoice | undefined, write: Write, first = false) {
   const shown = displayValue(k, row, saved, write);
   if (shown.unit === "%") return shown.value + "%";
-  return (write === short ? firstAnswer(k, row.value)?.text : undefined) ?? shown.value.replace(/h 0m$/, "h");
+  return (first ? firstAnswer(k, row.value)?.text : undefined) ?? shown.value.replace(/h 0m$/, "h");
 }
 
 /**
@@ -618,22 +639,26 @@ function barText(k: string, row: Contribution, saved?: SavedChoice, write = shor
  * - a joint answer on any step but the first that carries its first answer is written whole ("Every day,
  *   living alone"), so a member on a near step is never shown the healthy step's words.
  */
-function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) {
-  const own = barText(k, now, saved), whole = barText(k, now, saved, fmt);
+function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined, places = onePlace) {
+  const w = writers(places);
+  const own = barText(k, now, saved, w.short, true), whole = barText(k, now, saved, w.whole);
   // What a label asked of the member's own text: more decimals, or the whole number.
   let decimals = 0, cut = false;
   return {
+    /** The row's value, and a lab's limit, written as this row writes them. */
+    value: w.whole,
+    limit: w.limit,
     /** `write` writes the label. A label cut to the member's text whole is told apart from it by decimals instead. */
-    label(value: Contribution["value"], write = short) {
-      const edge = { ...now, value, quit: undefined }, text = barText(k, edge, undefined, write);
+    label(value: Contribution["value"], write = w.short) {
+      const edge = { ...now, value, quit: undefined }, text = barText(k, edge, undefined, write, write === w.short);
       if (text !== own || value === now.value || typeof value !== "number") return text;
-      if (text !== barText(k, edge, undefined, fmt) && text !== whole) {
+      if (text !== barText(k, edge, undefined, w.whole) && text !== whole) {
         cut = true;
         return text;
       }
       for (let more = 1; more <= FINEST; more++) {
-        const fine = barText(k, edge, undefined, finer(more));
-        if (fine === barText(k, now, saved, finer(more))) continue;
+        const fine = barText(k, edge, undefined, w.finer(more));
+        if (fine === barText(k, now, saved, w.finer(more))) continue;
         decimals = Math.max(decimals, more);
         return fine;
       }
@@ -643,7 +668,7 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) 
       const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
       const joint = firstAnswer(k, now.value);
       if (joint) return joint.steps.some(code => at(code) < at(now.value)) ? whole : own;
-      return decimals ? barText(k, now, saved, finer(decimals)) : cut ? whole : own;
+      return decimals ? barText(k, now, saved, w.finer(decimals)) : cut ? whole : own;
     },
   };
 }
@@ -696,8 +721,8 @@ type Earlier = NonNullable<ReturnType<typeof earlierReading>>;
  * charges for it, and the two can disagree.
  */
 function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | null) {
-  const now = current.rows[k], limits = lab && labLimits(lab), texts = barTexts(k, now, input.answers?.get(k));
-  const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, limitText), limits);
+  const now = current.rows[k], limits = lab && labLimits(lab), texts = barTexts(k, now, input.answers?.get(k), placesFor(lab));
+  const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, texts.limit), limits);
   if (!scale?.lab || !scale.bar) return null;
   return { scale, bar: { ...scale.bar, you: scale.read(now)!.at, youText: texts.you(scale) },
     better: (before: Earlier) => labMove(k, input, scale, now, before, lab!) };
@@ -716,14 +741,13 @@ function labMove(k: string, input: YouInputs, scale: FactorScale, now: Contribut
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
-  kept: DateReadings) {
+  kept: DateReadings, lab: MarkerInput | null) {
   const now = current.rows[k];
-  const saved = input.answers?.get(k), texts = barTexts(k, now, saved);
+  const saved = input.answers?.get(k), texts = barTexts(k, now, saved, placesFor(lab));
   const scale = factorScale(k, now, current.age, current.sex, texts.label);
-  const point = scale?.read(now, displayValue(k, now, saved).value);
+  const point = scale?.read(now, displayValue(k, now, saved, texts.value).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
-  const lab = labReading(k, now, input, input.asOf);
   // With no age to compare, the row's own years stand in. A reading its lab flags keeps the model's years and gain.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, flagged(lab));
   const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
@@ -733,7 +757,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   // A row says how it moved only beside the bar that shows where healthy is.
   const before = bar && earlierReading(k, now, weeks);
   if (!bar || !shown.scale || !before) return fields;
-  const past = shown.scale.read(before.row), change = factorChange(k, now, before.row);
+  const past = shown.scale.read(before.row), change = factorChange(k, now, before.row, texts.value);
   fields.change = change && { ...change, better: shown.better(before) };
   // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
   if (past && past.at !== bar.you) bar.from = past.at;
@@ -782,8 +806,9 @@ function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], sta
       : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
     return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
   });
+  const labs = new Map(shown.map(([k]) => [k, labReading(k, current.rows[k], input, input.asOf)]));
   const listed = new Map(state === "lifestyle" ? [] : shown.map(([k, r]) =>
-    [k, listFields(k, input, current, r.contribution_tenths, weeks, state === "ready", kept)]));
+    [k, listFields(k, input, current, r.contribution_tenths, weeks, state === "ready", kept, labs.get(k) ?? null)]));
   // A reading's years include what its worked-out value adds, so the pair shows the larger number once.
   for (const [k, reading] of Object.entries(derivedFrom)) {
     const worked = listed.get(k), read = listed.get(reading);
@@ -792,7 +817,8 @@ function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], sta
   const results = labResults(input);
   const factors = shown
     .map(([k, r]) => ({
-      ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real, results),
+      ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real, results,
+        writers(placesFor(labs.get(k))).whole),
       ...listed.get(k),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))
@@ -976,7 +1002,7 @@ function habitLabel(k: string, value: Contribution["value"], question: Habit) {
     ?? Object.entries(question.legacy ?? {}).find(([, code]) => code === value)?.[0];
 }
 
-function displayValue(k: string, r: Contribution, saved?: SavedChoice, write = fmt) {
+function displayValue(k: string, r: Contribution, saved?: SavedChoice, write: Write = fmt) {
   const label = answerLabel(k, r, saved);
   if (label !== undefined) return { value: label, unit: null };
   let value = typeof r.value === "number" ? write(r.value) : r.value,

@@ -36,7 +36,7 @@ import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswe
 import { projectedWorkout } from "../health-time/workout-source";
 import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
-import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
+import { labFlag, printedDecimals, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 import { typicalRange } from "./typical-ranges";
 
@@ -585,6 +585,8 @@ function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canon
   const { comparator } = row;
   return {
     value: row.normalizedValue,
+    // A value the vault converted from other units carries no printed precision.
+    ...(row.value === row.normalizedValue && { decimals: printedDecimals(row.value) }),
     unit: unit === "percent" ? "%" : unit,
     flag: labFlag(row.normalizedValue, row.flag, range, comparator ?? undefined),
     ...(range && { range }),
