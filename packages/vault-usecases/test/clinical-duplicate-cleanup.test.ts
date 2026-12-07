@@ -19,7 +19,6 @@ import {
   chunkClinicalRawRetirement,
   classifyClinicalRawRetirement,
   clinicalPageResourceDigests,
-  countClinicalRecordsRuntimeSubdirs,
   recheckClinicalRawRetirementUnderLocks,
   retireClinicalRawBatches,
   type ClinicalRawRetirementClassification,
@@ -141,7 +140,7 @@ function documentReference(id: string, mediaType: string, opts: { lastUpdated?: 
 interface BatchPageSpec {
   slice: ClinicalFhirRetrievalSlice;
   content: string;
-  attachment?: { resourceId: string; mediaType: string; bytes: Buffer };
+  attachments?: Array<{ resourceId: string; mediaType: string; bytes: Buffer }>;
   rememberLocator?: boolean;
 }
 
@@ -162,16 +161,16 @@ async function importRun(input: {
   const results = [];
   for (const [index, page] of input.pages.entries()) {
     const documentAttachments: ClinicalDocumentAttachment[] = [];
-    const attachments: ClinicalFhirSnapshotAttachment[] = [];
-    if (page.attachment) {
-      const digest = sha256(page.attachment.bytes);
+    const attachments = new Map<string, ClinicalFhirSnapshotAttachment>();
+    for (const attachment of page.attachments ?? []) {
+      const digest = sha256(attachment.bytes);
       const relativePath = `attachments/${digest}.bin`;
       documentAttachments.push({
-        parentPageSha256: sha256(page.content), resourceType: "DocumentReference", resourceId: page.attachment.resourceId,
-        attachmentIndex: 0, status: "downloaded", relativePath, mediaType: page.attachment.mediaType,
-        sha256: digest, byteLength: page.attachment.bytes.length,
+        parentPageSha256: sha256(page.content), resourceType: "DocumentReference", resourceId: attachment.resourceId,
+        attachmentIndex: 0, status: "downloaded", relativePath, mediaType: attachment.mediaType,
+        sha256: digest, byteLength: attachment.bytes.length,
       });
-      attachments.push({ relativePath, contentBase64: page.attachment.bytes.toString("base64") });
+      attachments.set(relativePath, { relativePath, contentBase64: attachment.bytes.toString("base64") });
     }
     const snapshotInput: ClinicalFhirSnapshotImportInput = {
       vaultRoot: input.vaultRoot,
@@ -190,7 +189,7 @@ async function importRun(input: {
       completedRetrievalSlices: [],
       batch: { runId: input.runId, index, ...(previous ? { previous } : {}) },
       pages: [{ queryScopeId: page.slice.queryScopeId, sliceId: page.slice.sliceId, resourceType: page.slice.resourceType, content: page.content }],
-      ...(documentAttachments.length > 0 ? { documentAttachments, attachments } : {}),
+      ...(documentAttachments.length > 0 ? { documentAttachments, attachments: [...attachments.values()] } : {}),
       assertCurrent: async () => {},
     };
     const result = await importClinicalFhirSnapshot(snapshotInput, page.rememberLocator ? 0 : undefined);
@@ -212,7 +211,7 @@ function dailyPages(overrides: { labContent?: string; noteHtml?: Buffer } = {}):
     {
       slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
       content: searchBundle([note]),
-      attachment: { resourceId: "doc-note-1", mediaType: "text/html", bytes: overrides.noteHtml ?? noteHtml },
+      attachments: [{ resourceId: "doc-note-1", mediaType: "text/html", bytes: overrides.noteHtml ?? noteHtml }],
     },
   ];
 }
@@ -395,6 +394,66 @@ describe("clinical raw retirement", () => {
     expect((await classifyClinicalRawRetirement({ vaultRoot })).unreadablePins).toBe(true);
   });
 
+  it("refuses to go on when pin state turns unreadable before the locked recheck", async () => {
+    const vaultRoot = await createVault();
+    await seedDailyRuns(vaultRoot);
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(classification.retirableFileCount).toBeGreaterThan(0);
+    const enrichment = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment");
+    await mkdir(enrichment, { recursive: true });
+    await writeFile(path.join(enrichment, "pending.json"), JSON.stringify({ pending: [sha256("missing-job")] }));
+    await expect(recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification }))
+      .rejects.toThrow("pin state could not be read");
+  });
+
+  it("lists an attachment two documents share once, and retires it once", async () => {
+    const vaultRoot = await createVault();
+    const docA = documentReference("doc-shared-a", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const docB = documentReference("doc-shared-b", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const boilerplate = Buffer.from("<html><body><p>Synthetic shared summary</p></body></html>");
+    const pages = (): BatchPageSpec[] => [{
+      slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+      content: searchBundle([docA, docB]),
+      attachments: [
+        { resourceId: "doc-shared-a", mediaType: "text/html", bytes: boilerplate },
+        { resourceId: "doc-shared-b", mediaType: "text/html", bytes: boilerplate },
+      ],
+    }];
+    await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-11-20T01:00:00.000Z", pages: pages(), bound: false });
+    const [gen2] = await importRun({ vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-11-21T01:00:00.000Z", pages: pages(), bound: false });
+    await importRun({ vaultRoot, runId: "run_gen_7", generation: 7, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages() });
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const sharedPath = `${path.posix.dirname(gen2!.manifestPath)}/attachments/${sha256(boilerplate)}.bin`;
+    expect(retirablePaths(classification).filter((file) => file === sharedPath)).toHaveLength(1);
+
+    await retireAll(vaultRoot, classification);
+    expect(await exists(vaultRoot, sharedPath)).toBe(false);
+    await expectSameVaultReads(vaultRoot, controlVault);
+  });
+
+  it("keeps an attachment with a storage sidecar, and never counts one as a holder", async () => {
+    const vaultRoot = await createVault();
+    const { gen1, gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot, dailyPages(), dailyPages(), false);
+    const attachmentOf = async (batch: { manifestPath: string }) =>
+      (await manifestFiles(batch.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    const [gen1Attachment, gen2Attachment, gen3Attachment, gen7Attachment] = await Promise.all(
+      [gen1[2]!, gen2[2]!, gen3[2]!, gen7[2]!].map(attachmentOf),
+    );
+    expect(retirablePaths(await classifyClinicalRawRetirement({ vaultRoot }))).toContain(gen3Attachment);
+    // Sidecars on every other copy: gen 2 stays for its own sidecar, and gen 3 is left with no holder.
+    for (const file of [gen1Attachment, gen2Attachment, gen7Attachment]) {
+      await writeFile(path.join(vaultRoot, `${file}.storage.json`), "{}");
+    }
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    for (const file of [gen1Attachment, gen2Attachment, gen3Attachment]) expect(retirable).not.toContain(file);
+    expect(classification.keptFileCounts.sidecar).toBeGreaterThanOrEqual(1);
+    expect(classification.keptFileCounts.unproven_attachment).toBe(1);
+  });
+
   it("drops files the locked recheck finds named, and refuses a batch whose manifest changed", async () => {
     const vaultRoot = await createVault();
     const { gen2 } = await seedDailyRuns(vaultRoot);
@@ -425,12 +484,11 @@ describe("clinical raw retirement", () => {
     await expect(classifyClinicalRawRetirement({ vaultRoot, shouldYield: () => true }))
       .rejects.toBeInstanceOf(ClinicalDuplicateCleanupYieldedError);
     await expect(classifyClinicalRawRetirement({ vaultRoot, signal: AbortSignal.abort() })).rejects.toThrow();
-    expect((await countClinicalRecordsRuntimeSubdirs(vaultRoot)).repeatEvidence).toBeGreaterThanOrEqual(1);
   });
 });
 
 describe("chunkClinicalRawRetirement", () => {
-  it("packs whole batches into commits of at most 400 files", () => {
+  it("packs whole batches into commits of about 400 files", () => {
     const batch = (name: string, count: number): RetirableClinicalBatch => ({
       directory: `raw/clinical/fhir/conn/${name}`,
       manifestSha256: sha256(name),

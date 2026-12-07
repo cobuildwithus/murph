@@ -97,16 +97,6 @@ export interface ClinicalRawRetirementClassification {
   keptFileCounts: Partial<Record<ClinicalRawKeepReason, number>>;
 }
 
-export interface ClinicalRecordsRuntimeSubdirFileCounts {
-  root: number;
-  enrichmentJobs: number;
-  enrichmentExtractionCache: number;
-  enrichmentOther: number;
-  repeatEvidence: number;
-  retrievalResume: number;
-  other: number;
-}
-
 type InterruptCheck = () => void;
 
 interface Pins {
@@ -124,7 +114,6 @@ interface ListedFile {
 }
 
 interface RawBatch {
-  connectionId: string;
   directory: string;
   manifestSha256: string;
   fetchedAtMs: number;
@@ -289,25 +278,35 @@ async function collectPins(vaultRoot: string, checkInterrupt: InterruptCheck): P
 // ---------------------------------------------------------------------------
 // Raw batches.
 
-function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFile[] {
-  const files: ListedFile[] = manifest.resourceFiles.map((file) => ({
+/**
+ * Each manifest-listed file once. Documents with identical bytes share one
+ * attachment path; a path listed with two digests makes the batch untouchable.
+ */
+function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFile[] | null {
+  const listed: ListedFile[] = manifest.resourceFiles.map((file) => ({
     relativePath: `${directory}/${file.relativePath}`,
     sha256: file.sha256,
     kind: "page",
   }));
   for (const attachment of manifest.documentAttachments ?? []) {
     if (attachment.status !== "downloaded") continue;
-    files.push({
+    listed.push({
       relativePath: `${directory}/${attachment.relativePath}`,
       sha256: attachment.sha256,
       byteLength: attachment.byteLength,
       kind: "attachment",
     });
   }
-  return files;
+  const byPath = new Map<string, ListedFile>();
+  for (const file of listed) {
+    const existing = byPath.get(file.relativePath);
+    if (existing && existing.sha256 !== file.sha256) return null;
+    byPath.set(file.relativePath, existing ?? file);
+  }
+  return [...byPath.values()];
 }
 
-async function readRawBatch(vaultRoot: string, connectionId: string, directory: string): Promise<RawBatch | null> {
+async function readRawBatch(vaultRoot: string, directory: string): Promise<RawBatch | null> {
   const bytes = await readBoundedVaultFile(vaultRoot, `${directory}/manifest.json`, CLINICAL_RAW_MANIFEST_MAX_BYTES);
   if (!bytes) return null;
   let manifest: ClinicalRawManifest;
@@ -317,13 +316,14 @@ async function readRawBatch(vaultRoot: string, connectionId: string, directory: 
     return null;
   }
   if (`raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}` !== directory) return null;
+  const files = listedFiles(directory, manifest);
+  if (!files) return null;
   return {
-    connectionId,
     directory,
     manifestSha256: sha256Hex(bytes),
     fetchedAtMs: Date.parse(manifest.fetchedAt),
     retired: await vaultFileExists(vaultRoot, `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`),
-    files: listedFiles(directory, manifest),
+    files,
   };
 }
 
@@ -351,7 +351,7 @@ async function collectRawBatches(
     const batches: Array<RawBatch | null> = [];
     for (const job of await listSubdirectories(path.join(root.absolutePath, connectionId))) {
       checkInterrupt();
-      batches.push(await readRawBatch(vaultRoot, connectionId, `raw/clinical/fhir/${connectionId}/${job}`));
+      batches.push(await readRawBatch(vaultRoot, `raw/clinical/fhir/${connectionId}/${job}`));
     }
     byConnection.set(connectionId, batches);
   }
@@ -505,6 +505,9 @@ async function proveCandidate(
     return await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
       ? retirable : "unproven_attachment";
   }
+  // A page with no resources (an empty search window) holds no clinical content, so it
+  // needs no holder. Bundle envelopes (paging links, totals) are not kept; the kept
+  // manifest still records each page's query and digest.
   const digests = clinicalPageResourceDigests(bytes.toString("utf8"));
   return digests !== null && digests.every((digest) => holders.resourceDigests.has(digest))
     ? retirable : "unproven_page";
@@ -581,10 +584,18 @@ export async function withClinicalDuplicateCleanupLocks<T>(vaultRoot: string, ru
   });
 }
 
+class ClinicalRawRetirementPinsUnreadableError extends Error {
+  constructor() {
+    super("Clinical raw retirement pin state could not be read under the cleanup locks.");
+    this.name = "ClinicalRawRetirementPinsUnreadableError";
+  }
+}
+
 /**
  * Rereads the pins under the cleanup locks and drops every file that something
  * now names. Content proof is not redone: raw is immutable and holders are never
- * retired. Returns nothing when the pins cannot be read.
+ * retired. Throws when the pins cannot be read, so the pass backs off instead of
+ * finishing with nothing retired.
  */
 export async function recheckClinicalRawRetirementUnderLocks(input: {
   vaultRoot: string;
@@ -594,7 +605,7 @@ export async function recheckClinicalRawRetirementUnderLocks(input: {
 }): Promise<RetirableClinicalBatch[]> {
   return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
     const pins = await collectPins(input.vaultRoot, createInterruptCheck(input.signal, input.shouldYield));
-    if (pins.unreadable) return [];
+    if (pins.unreadable) throw new ClinicalRawRetirementPinsUnreadableError();
     return input.classification.retirableBatches.flatMap((batch) => {
       const files = batch.files.filter((file) => pinReason(file.relativePath, batch.directory, pins) === null);
       return files.length > 0 ? [{ ...batch, files }] : [];
@@ -602,7 +613,10 @@ export async function recheckClinicalRawRetirementUnderLocks(input: {
   });
 }
 
-/** Groups rechecked batches into commits of at most MAX_FILES_PER_COMMIT files. */
+/**
+ * Groups rechecked batches into commits of about MAX_FILES_PER_COMMIT files. A batch
+ * is never split, so one larger batch is a commit of its own.
+ */
 export function chunkClinicalRawRetirement(batches: readonly RetirableClinicalBatch[]): RetirableClinicalBatch[][] {
   const chunks: RetirableClinicalBatch[][] = [];
   let current: RetirableClinicalBatch[] = [];
@@ -683,67 +697,6 @@ export async function retireClinicalRawBatches(input: {
     });
     return { retiredFileCount: files.length, retiredByteCount };
   });
-}
-
-// ---------------------------------------------------------------------------
-// Runtime-other attribution for the dry-run log.
-
-async function countFilesRecursive(dirPath: string): Promise<number> {
-  let entries;
-  try {
-    entries = await readdir(dirPath, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFileError(error)) return 0;
-    throw error;
-  }
-  let total = 0;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isFile()) total += 1;
-    else if (entry.isDirectory()) total += await countFilesRecursive(path.join(dirPath, entry.name));
-  }
-  return total;
-}
-
-async function countEnrichmentSubdir(enrichmentRoot: string, counts: ClinicalRecordsRuntimeSubdirFileCounts): Promise<void> {
-  for (const entry of await readdir(enrichmentRoot, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isFile()) counts.enrichmentJobs += 1;
-    else if (entry.isDirectory()) {
-      const subPath = path.join(enrichmentRoot, entry.name);
-      if (entry.name.startsWith("extraction-")) counts.enrichmentExtractionCache += await countFilesRecursive(subPath);
-      else counts.enrichmentOther += await countFilesRecursive(subPath);
-    }
-  }
-}
-
-/** Aggregate file counts by fixed subdirectory buckets under `.runtime/operations/clinical-records`. */
-export async function countClinicalRecordsRuntimeSubdirs(vaultRoot: string): Promise<ClinicalRecordsRuntimeSubdirFileCounts> {
-  const counts: ClinicalRecordsRuntimeSubdirFileCounts = {
-    root: 0, enrichmentJobs: 0, enrichmentExtractionCache: 0, enrichmentOther: 0, repeatEvidence: 0, retrievalResume: 0, other: 0,
-  };
-  const runtimeRoot = resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot;
-  let entries;
-  try {
-    entries = await readdir(runtimeRoot, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFileError(error)) return counts;
-    throw error;
-  }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isFile()) {
-      counts.root += 1;
-      continue;
-    }
-    if (!entry.isDirectory()) continue;
-    const subPath = path.join(runtimeRoot, entry.name);
-    if (entry.name === "repeat-evidence") counts.repeatEvidence += await countFilesRecursive(subPath);
-    else if (entry.name === "retrieval-resume") counts.retrievalResume += await countFilesRecursive(subPath);
-    else if (entry.name === "enrichment") await countEnrichmentSubdir(subPath, counts);
-    else counts.other += await countFilesRecursive(subPath);
-  }
-  return counts;
 }
 
 export async function hasClinicalRawEvidence(vaultRoot: string): Promise<boolean> {

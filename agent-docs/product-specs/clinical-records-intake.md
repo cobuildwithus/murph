@@ -1113,7 +1113,8 @@ no row or shard. Published receipts remain available by their original run ID.
 A clinical raw batch may carry `retired.json`
 (`murph.clinical-raw-retirement.v1`). It binds the batch manifest's digest and
 lists manifest resource files and downloaded attachments that were deleted as
-copies of evidence kept elsewhere on the same connection. Validation accepts
+copies of evidence kept elsewhere on the same connection, or as search pages
+that hold no resources. Validation accepts
 those listed files as absent; every other manifest rule still applies. The
 one-time hosted pass that writes it retires only pre-repeat-elision copies that
 no event revision, receipt, repeat locator, active enrichment job or minimized

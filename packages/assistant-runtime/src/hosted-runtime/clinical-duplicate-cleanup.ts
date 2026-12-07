@@ -13,13 +13,11 @@ import {
   LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES,
   chunkClinicalRawRetirement,
   classifyClinicalRawRetirement,
-  countClinicalRecordsRuntimeSubdirs,
   hasClinicalRawEvidence,
   recheckClinicalRawRetirementUnderLocks,
   retireClinicalRawBatches,
   withClinicalDuplicateCleanupLocks,
   type ClinicalRawRetirementClassification,
-  type ClinicalRecordsRuntimeSubdirFileCounts,
   type RetirableClinicalBatch,
 } from "@murphai/vault-usecases/clinical-duplicate-cleanup";
 
@@ -121,7 +119,6 @@ export type HostedClinicalDuplicateCleanupOutcome =
   | {
       status: "dry_run";
       classification: ClinicalRawRetirementClassification;
-      runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
     }
   | {
       status: "applied";
@@ -134,7 +131,6 @@ export type HostedClinicalDuplicateCleanupOutcome =
       retiredBytes: number;
       recheckDroppedFiles: number;
       classification: ClinicalRawRetirementClassification;
-      runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
     };
 
 type AppliedCounts = Pick<
@@ -220,9 +216,13 @@ async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): P
   }
 }
 
-/** Removes this pass's attempt marker and the earlier whole-run pass's markers. */
+/** Once complete, removes this pass's dry-run and attempt markers and the earlier whole-run pass's markers. */
 async function clearStaleMarkersBestEffort(vaultRoot: string): Promise<void> {
-  for (const filename of [CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME, ...LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES]) {
+  for (const filename of [
+    CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
+    CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
+    ...LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES,
+  ]) {
     await rm(clinicalRuntimePath(vaultRoot, filename), { force: true }).catch(() => undefined);
   }
 }
@@ -231,7 +231,6 @@ function emitCleanupSummaryLog(input: {
   userId: string;
   mode: "dry-run" | "apply";
   classification: ClinicalRawRetirementClassification;
-  runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
   applied?: AppliedCounts;
 }): void {
   const { classification: c, applied } = input;
@@ -253,7 +252,6 @@ function emitCleanupSummaryLog(input: {
       clinicalDuplicateCleanupRetirableFiles: c.retirableFileCount,
       clinicalDuplicateCleanupRetirableBytes: c.retirableByteCount,
       clinicalDuplicateCleanupKeptFileCounts: { ...c.keptFileCounts },
-      clinicalDuplicateCleanupRuntimeOtherSubdirFileCounts: { ...input.runtimeOtherSubdirFileCounts },
       ...(applied
         ? {
             clinicalDuplicateCleanupCompleted: applied.completed,
@@ -365,21 +363,20 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       signal: input.signal,
       shouldYield: input.shouldYield,
     });
-    const runtimeOtherSubdirFileCounts = await countClinicalRecordsRuntimeSubdirs(input.vaultRoot);
 
     if (mode === "dry-run") {
-      emitCleanupSummaryLog({ userId: input.userId, mode: "dry-run", classification, runtimeOtherSubdirFileCounts });
+      emitCleanupSummaryLog({ userId: input.userId, mode: "dry-run", classification });
       await writeJsonFileAtomic(
         resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot),
         { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso },
         { mode: 0o600 },
       );
-      return { status: "dry_run", classification, runtimeOtherSubdirFileCounts };
+      return { status: "dry_run", classification };
     }
 
     if (classification.retirableBatches.length === 0) {
       return await finishApplyPass({
-        input, cutoffIso, nowMs: now(), classification, runtimeOtherSubdirFileCounts, preCleanupSnapshotPublished: false,
+        input, cutoffIso, nowMs: now(), classification, preCleanupSnapshotPublished: false,
         counts: {
           completed: false, attemptMarkerWritten: false, stoppedEarly: false,
           retiredCommits: 0, retiredFiles: 0, retiredBytes: 0, recheckDroppedFiles: 0,
@@ -387,7 +384,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       });
     }
 
-    return await applyClinicalRawRetirement({ input, cutoffIso, now, classification, runtimeOtherSubdirFileCounts, progress });
+    return await applyClinicalRawRetirement({ input, cutoffIso, now, classification, progress });
   } catch (error) {
     return await settleCleanupPassError({ error, input, mode, now, progress });
   }
@@ -450,11 +447,10 @@ async function finishApplyPass(params: {
   cutoffIso: string;
   nowMs: number;
   classification: ClinicalRawRetirementClassification;
-  runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
   preCleanupSnapshotPublished: boolean;
   counts: AppliedCounts;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>> {
-  const { input, cutoffIso, nowMs, classification, runtimeOtherSubdirFileCounts, counts } = params;
+  const { input, cutoffIso, nowMs, classification, counts } = params;
   const completed = !counts.stoppedEarly && !classification.unreadablePins;
   let attemptMarkerWritten = false;
   if (completed) {
@@ -464,13 +460,12 @@ async function finishApplyPass(params: {
     attemptMarkerWritten = true;
   }
   const applied = { ...counts, completed, attemptMarkerWritten };
-  emitCleanupSummaryLog({ userId: input.userId, mode: "apply", classification, runtimeOtherSubdirFileCounts, applied });
+  emitCleanupSummaryLog({ userId: input.userId, mode: "apply", classification, applied });
   return {
     status: "applied",
     ...applied,
     preCleanupSnapshotPublished: params.preCleanupSnapshotPublished,
     classification,
-    runtimeOtherSubdirFileCounts,
   };
 }
 
@@ -501,10 +496,9 @@ async function applyClinicalRawRetirement(params: {
   cutoffIso: string;
   now: () => number;
   classification: ClinicalRawRetirementClassification;
-  runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
   progress: CleanupPassProgress;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" | "yielded" }>> {
-  const { input, cutoffIso, now, classification, runtimeOtherSubdirFileCounts, progress } = params;
+  const { input, cutoffIso, now, classification, progress } = params;
   input.signal?.throwIfAborted();
   if (input.shouldYield?.()) return { status: "yielded" };
 
@@ -545,7 +539,7 @@ async function applyClinicalRawRetirement(params: {
   });
 
   return await finishApplyPass({
-    input, cutoffIso, nowMs: now(), classification, runtimeOtherSubdirFileCounts, preCleanupSnapshotPublished: true,
+    input, cutoffIso, nowMs: now(), classification, preCleanupSnapshotPublished: true,
     counts: { ...counts, completed: false, attemptMarkerWritten: false, retiredCommits: progress.retiredCommits },
   });
 }

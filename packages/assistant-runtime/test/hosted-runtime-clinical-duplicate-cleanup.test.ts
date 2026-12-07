@@ -21,6 +21,7 @@ import {
 import type { HostedWorkspaceState } from "@murphai/hosted-execution/runtime-control";
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 import {
+  CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
   LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES,
   classifyClinicalRawRetirement,
   retireClinicalRawBatches,
@@ -628,15 +629,14 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     expect((await validateVault({ vaultRoot: preCommitCopy })).issues).toEqual([]);
   });
 
-  it("dry-run defaults as compiled mode, never writes marker, never mutates raw, and emits aggregate log with runtime-other subdir counts", async () => {
+  it("dry-run defaults as compiled mode, writes only its own marker, never mutates raw, and emits one aggregate log", async () => {
     expect(HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE).toBe("dry-run");
     const vaultRoot = await createTempDir("murph-dry-run-");
     const { gen2Attachment } = await seedThreeGenerationVault(vaultRoot);
-
-    // Add a synthetic extraction-v4 cache file to verify runtime-other attribution
-    const cacheDir = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment/extraction-v4/synthetic-key");
-    await mkdir(cacheDir, { recursive: true });
-    await writeFile(path.join(cacheDir, "page-1.json"), '{"synthetic":true}');
+    const dryRunMarkerPath = path.join(
+      resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot,
+      CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
+    );
 
     const previousStdioLogs = process.env.MURPH_HOSTED_EXECUTION_STDIO_LOGS;
     process.env.MURPH_HOSTED_EXECUTION_STDIO_LOGS = "1";
@@ -668,9 +668,10 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     if (outcome.status !== "dry_run") throw new Error("Expected a dry run.");
     expect(outcome.classification.retirableFileCount).toBeGreaterThanOrEqual(2);
     expect(preSnapshotCalled).toBe(false);
-    // Gen 2 files remain untouched and marker is NOT written
+    // Gen 2 files remain untouched; only the dry-run marker is written, never the completion marker.
     await expect(stat(path.join(vaultRoot, gen2Attachment))).resolves.toBeDefined();
     await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot))).rejects.toThrow();
+    await expect(stat(dryRunMarkerPath)).resolves.toBeDefined();
 
     const parsedLog = loggedLines
       .map((line) => {
@@ -687,10 +688,6 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       clinicalDuplicateCleanupUnreadablePins: false,
       clinicalDuplicateCleanupRetirableBatches: outcome.classification.retirableBatches.length,
       clinicalDuplicateCleanupRetirableFiles: outcome.classification.retirableFileCount,
-      clinicalDuplicateCleanupRuntimeOtherSubdirFileCounts: {
-        enrichmentExtractionCache: 1,
-        repeatEvidence: 1,
-      },
     });
 
     // Dry-run logs once per vault; apply still runs afterwards.
@@ -703,6 +700,42 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       .toEqual({ status: "skipped", reason: "already_completed" });
     const applied = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({ ...boundary, mode: "apply" });
     expect(applied).toMatchObject({ status: "applied", completed: true, retiredCommits: 1 });
+    await expect(stat(dryRunMarkerPath)).rejects.toThrow();
+  });
+
+  it("backs off without completing when pin state turns unreadable before the locked recheck", async () => {
+    const vaultRoot = await createTempDir("murph-recheck-unreadable-");
+    const { gen2Attachment } = await seedThreeGenerationVault(vaultRoot);
+    const pendingPath = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "enrichment/pending.json");
+    const t0 = Date.parse("2026-12-08T00:00:00.000Z");
+
+    const outcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_recheck",
+      mode: "apply",
+      now: () => t0,
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      // Classification read the pins; an index entry without its job file appears before the recheck.
+      publishPreCleanupSnapshot: async () => {
+        await mkdir(path.dirname(pendingPath), { recursive: true });
+        await writeFile(pendingPath, JSON.stringify({ pending: [sha256("missing-job")] }));
+      },
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+
+    expect(outcome).toEqual({
+      status: "failed_non_fatal",
+      preCleanupSnapshotPublished: true,
+      retiredCommits: 0,
+      errorName: "ClinicalRawRetirementPinsUnreadableError",
+      errorCode: null,
+    });
+    await expect(stat(path.join(vaultRoot, gen2Attachment))).resolves.toBeDefined();
+    await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot))).rejects.toThrow();
+    expect(JSON.parse(await readFile(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot), "utf8")))
+      .toMatchObject({ attemptedAt: new Date(t0).toISOString() });
   });
 
   it("backs off for 20 h when pin state is unreadable, then completes, clears stale markers, and skips afterwards", async () => {

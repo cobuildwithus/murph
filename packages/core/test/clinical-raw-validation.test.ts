@@ -169,6 +169,10 @@ it.each(["manifest digest", "manifest itself", "unlisted path", "duplicate path"
       await rm(path.join(vaultRoot, directory, secondPage));
     } else await rm(path.join(vaultRoot, directory, pagePath));
     await retire(vaultRoot, record);
-    expect((await validateVault({ vaultRoot })).valid).toBe(false);
+    const result = await validateVault({ vaultRoot });
+    expect(result.valid).toBe(false);
+    // A faulty record is itself reported; a sound record that does not cover a file leaves that file reported.
+    const recordFault = kind !== "present but changed" && kind !== "absent but not listed";
+    expect(result.issues.some(issue => issue.path === `${directory}/retired.json`)).toBe(recordFault);
   },
 );
