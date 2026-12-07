@@ -231,6 +231,7 @@ async function handleHostedMailboxEvent(input: {
 async function executeHostedClinicalWake(input: {
   runtime: Pick<NormalizedHostedAssistantRuntimeConfig, "platform">;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  shouldYieldDeviceImportPreparation?: (() => boolean) | null;
   signal: AbortSignal | null;
   vaultRoot: string;
   wake: Extract<HostedExecutionSystemWake, { kind: "clinical-records.apple-batch" | "clinical-records.sync-requested" }>;
@@ -244,6 +245,9 @@ async function executeHostedClinicalWake(input: {
     clinicalRecordsPort: input.runtime.platform.clinicalRecordsPort ?? null,
     ...(input.shouldYieldBackgroundMaintenance
       ? { shouldYieldClinicalRecords: input.shouldYieldBackgroundMaintenance }
+      : {}),
+    ...(input.shouldYieldDeviceImportPreparation
+      ? { shouldYieldForegroundAdmission: input.shouldYieldDeviceImportPreparation }
       : {}),
     signal: input.signal,
     vaultRoot: input.vaultRoot,

@@ -4232,4 +4232,139 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
     },
   )
 
+  it('interrupts quiet group finish_without_reply turns cleanly after serialized reactions without a closing model call', async () => {
+    const workingDirectory = await createTempDir('assistant-codex-group-terminal-silence-')
+    const targetInputId = `ain_${'a'.repeat(32)}`
+    const observedMethods: string[] = []
+    mockCodexProcess(async (child) => {
+      await initializeWarmTurn(child, 'thread-group-silence', 'turn-group-silence')
+      // Emit react_to_message followed by finish_without_reply in the same turn.
+      child.stdout.write(jsonLine({
+        id: 201,
+        method: 'item/tool/call',
+        params: {
+          arguments: { message_ref: targetInputId, reaction: 'laugh' },
+          namespace: 'murph',
+          threadId: 'thread-group-silence',
+          tool: 'react_to_message',
+          turnId: 'turn-group-silence',
+        },
+      }))
+      const reactResponse = await waitForRpcResponse(child, 201)
+      expect(asRecord(asRecord(reactResponse).result).success).toBe(true)
+
+      child.stdout.write(jsonLine({
+        id: 202,
+        method: 'item/tool/call',
+        params: {
+          arguments: {},
+          namespace: 'murph',
+          threadId: 'thread-group-silence',
+          tool: 'finish_without_reply',
+          turnId: 'turn-group-silence',
+        },
+      }))
+      const interrupt = await waitForRpcMethod(child, 'turn/interrupt')
+      observedMethods.push('turn/interrupt')
+      child.stdout.write(jsonLine({ id: interrupt.id, result: {} }))
+      child.stdout.write(jsonLine({
+        method: 'turn/completed',
+        params: {
+          turn: {
+            id: 'turn-group-silence',
+            status: 'interrupted',
+          },
+        },
+      }))
+    })
+
+    const { MURPH_REACT_TO_MESSAGE_TOOL, MURPH_FINISH_WITHOUT_REPLY_TOOL } = await import('../src/assistant-codex/dynamic-tool-catalog.js')
+    const result = await executeCodexAppServerTurn({
+      allowFinishWithoutReply: true,
+      authorizeAcceptedMessageTarget: async ({ messageRef }) =>
+        messageRef === targetInputId ? { targetInputId } : null,
+      dynamicTools: [MURPH_REACT_TO_MESSAGE_TOOL, MURPH_FINISH_WITHOUT_REPLY_TOOL],
+      groupConversation: true,
+      prompt: 'Banter message.',
+      workingDirectory,
+    })
+
+    expect(observedMethods).toEqual(['turn/interrupt'])
+    expect(result.finalAction).toEqual({ kind: 'none' })
+    expect(result.finalMessage).toBe('')
+    expect(result.reactions).toEqual([
+      {
+        deliveryContextOrdinal: 0,
+        reaction: 'laugh',
+        targetInputId,
+      },
+    ])
+  })
+
+  it('skips resending read_game rule blocks when resumedGameRuleDigests already carries them', async () => {
+    const workingDirectory = await createTempDir('assistant-codex-resumed-game-rules-')
+    const { hashGameRuleBlock } = await import('../src/assistant-codex/dynamic-tools/games.js')
+    const groupTool: NonNullable<AssistantHostedToolContext['groupTool']> = {
+      request: vi.fn(async () => ({ action: 'read_game' as const, result: { status: 'ok' as const, state: { games: [] } } })),
+    }
+    const hostedToolContext: AssistantHostedToolContext = {
+      ...createHostedToolContext({ groupTool }),
+      currentUserActionScope: () => ({
+        acceptedInputIds: [`ain_${'a'.repeat(32)}`],
+        conversationId: 'conversation_group',
+        conversationScope: 'group',
+        inboundMailboxItemIds: ['mailbox_group'],
+        originSessionId: 'session_group',
+        recipientKey: 'recipient_group',
+      }),
+    }
+    const seededDigests = GAME_SETUP_CHAT_GUIDANCE.split('\n').map(hashGameRuleBlock)
+    let readOutput = ''
+    mockCodexProcess(async (child) => {
+      const initialize = await waitForRpcMethod(child, 'initialize')
+      child.stdout.write(jsonLine({ id: initialize.id, result: {} }))
+      const resume = await waitForRpcMethod(child, 'thread/resume')
+      child.stdout.write(jsonLine({
+        id: resume.id,
+        result: {
+          approvalPolicy: 'never',
+          cwd: workingDirectory,
+          modelProvider: 'openai',
+          sandbox: { type: 'workspaceWrite' },
+          thread: { id: 'thread-resumed-rules' },
+        },
+      }))
+      const turnStart = await waitForRpcMethod(child, 'turn/start')
+      child.stdout.write(jsonLine({ id: turnStart.id, result: { turn: { id: 'turn-resumed-rules' } } }))
+      child.stdout.write(jsonLine({ method: 'turn/started', params: { turn: { id: 'turn-resumed-rules' } } }))
+      child.stdout.write(jsonLine({
+        id: 301,
+        method: 'item/tool/call',
+        params: {
+          arguments: {},
+          namespace: 'murph',
+          threadId: 'thread-resumed-rules',
+          tool: 'read_game',
+          turnId: 'turn-resumed-rules',
+        },
+      }))
+      const response = await waitForRpcResponse(child, 301)
+      const items = asRecord(asRecord(response).result).contentItems
+      readOutput = Array.isArray(items) ? String(asRecord(items[0]).text) : ''
+      writeCodexV2AssistantEventTurn({ child, finalMessage: 'Checked.', threadId: 'thread-resumed-rules', turnId: 'turn-resumed-rules' })
+    })
+
+    const result = await executeCodexAppServerTurn({
+      dynamicTools: [MURPH_READ_GAME_TOOL],
+      hostedToolContext,
+      prompt: 'Check game again',
+      resumeSessionId: 'thread-resumed-rules',
+      resumedGameRuleDigests: seededDigests,
+      workingDirectory,
+    })
+
+    expect(readOutput.slice(readOutput.indexOf('\n') + 1)).toBe(GAME_RULES_REPEAT_POINTER)
+    expect(result.gameRuleDigestsInContext).toEqual([...seededDigests].sort())
+  })
+
   })

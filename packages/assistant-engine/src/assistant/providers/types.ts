@@ -120,8 +120,10 @@ export interface AssistantProviderTurn {
   env?: NodeJS.ProcessEnv
   followUpAttachmentAllowed?: boolean | null
   groupConversation?: boolean | null
+  idleCompactEligible?: boolean | null
   groupRoomModelMaintenanceAuthorized?: boolean | null
   groupRoomModelInjectedDigest?: string | null
+  resumedGameRuleDigests?: readonly string[] | null
   memberMemoryMaintenanceAuthorized?: boolean | null
   onFinishWithoutReplyAccepted?: ((
     event: AssistantProviderFinishWithoutReplyAcceptedEvent
@@ -245,6 +247,8 @@ export interface AssistantProviderTurnExecutionResult {
   /** A confined routing leaf completed without starting or resuming the root thread. */
   providerThreadUnchanged?: true
   codexRolloutRelativePath?: string | null
+  gameRuleDigestsInContext?: readonly string[] | null
+  groupRoomModelDigestInContext?: string | null
   additionalUsages?: readonly AssistantProviderUsageDraft[] | null
   provider: AssistantChatProvider
   codexThreadId: string | null

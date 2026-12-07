@@ -196,6 +196,9 @@ import {
   recoverHostedGroupSponsorshipUsageCreditCheckout,
 } from "@/src/lib/hosted-onboarding/usage-credit-purchase-service";
 import {
+  releaseUnboundHostedUsageCreditReservations,
+} from "@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion";
+import {
   buildHostedUsageCreditSavedCardIdempotencyKey,
   tryChargeHostedUsageCreditSavedCard,
 } from "@/src/lib/hosted-onboarding/usage-credit-saved-card-payment";
@@ -5834,6 +5837,180 @@ describe("expireHostedUsageCreditCheckout", () => {
     });
     expect(mocks.stripeCheckoutRetrieve).not.toHaveBeenCalled();
     expect(mocks.stripeCheckoutExpire).not.toHaveBeenCalled();
+  });
+});
+
+describe("unbound usage-credit reservation release", () => {
+  const HOUR_MS = 60 * 60 * 1_000;
+  const pastExpiryRejection = () => Object.assign(
+    new Error("expires_at is in the past"),
+    {
+      rawType: "invalid_request_error",
+      statusCode: 400,
+      type: "StripeInvalidRequestError",
+    },
+  );
+  const emptySessionList = {
+    data: [],
+    has_more: false,
+    object: "list",
+    url: "/v1/checkout/sessions",
+  };
+
+  async function expireUnboundPurchaseLocally(
+    fake: ReturnType<typeof createFakePrisma>,
+  ) {
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(
+      new Error("request never reached Stripe"),
+    );
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: NOW,
+      offerCode: "usage_10_usd",
+    })).rejects.toBeTruthy();
+    const purchase = onlyPurchase(fake.purchases);
+    const expiresAt = purchase.checkoutExpiresAt as Date;
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: new Date(expiresAt.getTime() + 1),
+      offerCode: "usage_10_usd",
+    })).resolves.toMatchObject({ status: "expired" });
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: null,
+      status: "expired",
+    });
+    return { proofAt: new Date(expiresAt.getTime() + HOUR_MS), purchase };
+  }
+
+  it("frees a locally expired slot once Stripe proves no Checkout Session exists", async () => {
+    const fake = createFakePrisma({
+      occupiedUsageCreditSlotCount: () =>
+        31 + [...fake.purchases.values()].filter((purchase) =>
+          purchase.status !== "fulfilled" &&
+          purchase.grantSlotReleasedAt === null
+        ).length,
+    });
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: "request_key_after_local_expiry",
+      memberId: MEMBER_ID,
+      now: proofAt,
+      offerCode: "usage_10_usd",
+    })).rejects.toMatchObject({
+      code: HOSTED_USAGE_CREDIT_CAPACITY_CONFLICT_CODE,
+    });
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(pastExpiryRejection());
+    mocks.stripeCheckoutList.mockResolvedValueOnce(emptySessionList);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(mocks.stripeCheckoutCreate.mock.calls[1]).toEqual(
+      mocks.stripeCheckoutCreate.mock.calls[0],
+    );
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_123" }),
+    );
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      lastReconciledAt: proofAt,
+      status: "expired",
+      stripeCheckoutSessionLookupKey: null,
+    });
+    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
+      buildStripeSession(request)
+    );
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: "request_key_after_release",
+      memberId: MEMBER_ID,
+      now: proofAt,
+      offerCode: "usage_10_usd",
+    })).resolves.toMatchObject({ status: "checkout_open" });
+  });
+
+  it("binds and frees a slot whose lost Session Stripe reports expired", async () => {
+    const fake = createFakePrisma();
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+    const expiredSession = {
+      ...buildStripeSessionFromPurchase(purchase),
+      payment_status: "unpaid",
+      status: "expired",
+      url: null,
+    };
+    mocks.stripeCheckoutCreate.mockResolvedValueOnce(expiredSession);
+    mocks.stripeCheckoutRetrieve.mockResolvedValueOnce(expiredSession);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      status: "expired",
+      stripeCheckoutSessionLookupKey: `checkout:${expiredSession.id}`,
+    });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+  });
+
+  it("keeps a slot reserved until Stripe answers and Stripe's own expiry event has had its hour", async () => {
+    const fake = createFakePrisma();
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: new Date(proofAt.getTime() - 1),
+    })).resolves.toEqual({ attempted: 0, released: 0 });
+    expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
+
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(
+      new Error("Stripe timed out"),
+    );
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 0 });
+
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: null,
+      status: "expired",
+      updatedAt: proofAt,
+    });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+  });
+
+  it("frees a past-period refill failure's slot without changing its failed status", async () => {
+    const fake = createFakePrisma();
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    const proofAt = new Date(
+      (fixture.refill.checkoutExpiresAt as Date).getTime() + HOUR_MS,
+    );
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(pastExpiryRejection());
+    mocks.stripeCheckoutList.mockResolvedValueOnce(emptySessionList);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_group_payer" }),
+    );
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      status: "payment_failed",
+      terminalAt: failedAt,
+    });
   });
 });
 

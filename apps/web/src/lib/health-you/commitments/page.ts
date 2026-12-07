@@ -11,6 +11,7 @@ export interface Commitment {
   id: string;
   spec: Spec;
   startedOn: string;
+  endsOn: string | null;
   pausedUntil: string | null;
   taps: Set<string>;
 }
@@ -36,21 +37,24 @@ function average(facts: Facts, watch: Watch, end: string, days: number) {
   return values.length >= Math.min(3, days) ? values.reduce((a, b) => a + b, 0) / values.length : null;
 }
 /** The number a commitment watches now, and how it moved since the commitment began. */
-function watched(facts: Facts | null, watch: Watch | null, startedOn: string) {
-  if (!facts || !watch) return null;
+function watched(facts: Facts | null, watch: Watch | null, startedOn: string, today: string, asOf = facts && (facts.asOf < today ? facts.asOf : today)): CommitmentDetail["watch"] {
+  if (!facts || !watch || !asOf) return null;
   // Today's steps aren't finished.
-  const now = average(facts, watch, watch === "steps" ? offset(facts.asOf, -1) : facts.asOf, 7);
+  const now = average(facts, watch, watch === "steps" && asOf === today ? offset(asOf, -1) : asOf, 7);
   if (now === null) return null;
   const { name, metric } = watchNames[watch];
   const base = average(facts, watch, offset(startedOn, -1), 14);
   const value = format(watch, now);
-  if (base === null || distance(facts.asOf, startedOn) < 7) return { metric, name, value, words: "starting point", better: null };
+  if (base === null || distance(asOf, startedOn) < 7) return { metric, name, value, words: "starting point", better: null };
   const change = now - base;
   if (Math.abs(change) < step[watch]) return { metric, name, value, words: `no change since ${dateLabel(startedOn)}`, better: null };
+  const better = watch === "rhr" ? change < 0 : change > 0;
+  const amount = Math.round(Math.abs(change)).toLocaleString("en-US");
+  const changes = { rhr: `RHR down ${amount} bpm`, steps: `Steps up ${amount}`, sleep: `Sleep up ${amount} min`, hrv: `HRV up ${amount} ms` };
   return {
     metric, name, value,
     words: `${change < 0 ? "down" : "up"} from ${format(watch, base).replace(/ (bpm|ms)$/, "")} on ${dateLabel(startedOn)}`,
-    better: watch === "rhr" ? change < 0 : change > 0,
+    better, ...(better && { soFar: changes[watch] }),
   };
 }
 
@@ -58,24 +62,44 @@ function isPaused(item: Commitment, today: string) {
   return item.pausedUntil !== null && item.pausedUntil > today;
 }
 
+function todayProgress(facts: Facts | null, key: IdeaKey, today: string) {
+  if (key === "steps" && facts) {
+    const steps = at(facts.steps, facts, today);
+    if (steps !== null) return `${steps.toLocaleString("en-US")} so far`;
+  }
+  const meters = key === "runs" && facts?.runMeters?.[today];
+  if (!meters || meters <= 0) return undefined;
+  const miles = Math.round(meters / 1609.344 * 10) / 10;
+  return miles === 0 ? "Under 0.1 miles today" : `${miles} ${miles === 1 ? "mile" : "miles"} today`;
+}
+
 export function commitmentRows(items: Commitment[], facts: Facts | null, today: string): ThisWeekRow[] {
   return items.map((item) => {
     const { spec } = item;
-    const { count: done } = week(facts, spec, mondayOf(today), item.taps);
+    const monday = mondayOf(today);
+    const { count: done, done: days } = week(facts, spec, monday, item.taps);
+    const def = idea(spec.idea);
+    const softer = easier(spec);
+    const progressToday = todayProgress(facts, spec.idea, today);
     const paused = isPaused(item, today);
-    const watch = paused ? null : watched(facts, idea(spec.idea).watches, item.startedOn);
+    const watch = paused ? null : watched(facts, def.watches, item.startedOn, today);
     return {
       kind: "commitment" as const,
       id: item.id,
       idea: spec.idea,
       title: rowTitle(spec),
-      icon: idea(spec.idea).icon,
+      icon: def.icon,
       count: done,
       goal: spec.goal,
       text: paused ? "Paused" : `${done} of ${spec.goal}`,
       progress: Math.min(1, done / spec.goal),
       paused,
-      watch: watch?.better ? { text: `${watch.name} ${watch.value.replace(/ bpm$/, "")}`, words: watch.words } : null,
+      tap: def.counter === "tap",
+      doneToday: days[distance(today, monday)],
+      ...(softer && { easier: goalTitle(softer) }),
+      ...(item.endsOn && { endsOn: item.endsOn }),
+      ...(progressToday && { today: progressToday }),
+      watch: watch?.better ? { text: `${watch.name} ${watch.value.replace(/ bpm$/, "")}`, words: watch.words, soFar: watch.soFar } : null,
     };
   });
 }
@@ -120,7 +144,7 @@ export function commitmentIdeas(facts: Facts | null, items: Commitment[], later:
         weeks: offer.weeks,
         good: def.good,
         plan: planTexts(offer.idea, offer),
-        counts: def.counter === "tap" ? `Tap Done each ${def.unit[1]}` : "Your watch counts it",
+        counts: def.counter === "tap" ? `Tap Done each ${def.unit[1]}` : def.counter === "runs" ? "Your phone or watch counts it" : "Your watch counts it",
         watches: now !== null && def.watches && def.counter === "tap"
           ? `Murph watches ${watchNames[def.watches].your}: ${format(def.watches, now)} now` : null,
         texts: sampleTexts(offer as Spec, def.counter === "tap" ? null : offer.last),
@@ -128,20 +152,38 @@ export function commitmentIdeas(facts: Facts | null, items: Commitment[], later:
     });
 }
 
+export function finishedGoal(item: Commitment, facts: Facts | null, endsOn: string, today: string) {
+  const first = mondayOf(item.startedOn);
+  const weeks = Math.floor(distance(endsOn, first) / 7) + 1;
+  let total = 0;
+  for (let n = 0; n < weeks; n++) {
+    total += week(facts, item.spec, offset(first, 7 * n), item.taps).count;
+  }
+  const def = idea(item.spec.idea);
+  const watch = watched(facts, def.watches, item.startedOn, today, endsOn)?.soFar;
+  return { ...(facts || def.counter === "tap" ? { total } : {}), label: def.unit[total === 1 ? 1 : 0], weeks, ...(watch && { watch }) };
+}
+
+function weekHistory(item: Commitment, facts: Facts | null, monday: string) {
+  const first = [mondayOf(item.startedOn), offset(monday, -35)].sort().at(-1)!;
+  return Array.from({ length: distance(monday, first) / 7 + 1 }, (_, n) => {
+    const start = offset(first, 7 * n);
+    return { label: dateLabel(start), count: week(facts, item.spec, start, item.taps).count };
+  });
+}
+
 export function commitmentDetail(item: Commitment, facts: Facts | null, today: string, reminders: Reminders): CommitmentDetail {
   const { spec } = item;
   const def = idea(spec.idea);
-  const monday = mondayOf(today);
+  const ended = item.endsOn && item.endsOn < today ? item.endsOn : null;
+  const displayDay = ended ?? today;
+  const monday = mondayOf(displayDay);
   const now = week(facts, spec, monday, item.taps);
-  const index = distance(today, monday);
+  const index = distance(displayDay, monday);
   const marks = now.done.map((hit, i) => (hit ? "done" : i === index ? "today" : "rest") as "done" | "today" | "rest");
-  const first = [mondayOf(item.startedOn), offset(monday, -35)].sort().at(-1)!;
-  const weeks = Array.from({ length: distance(monday, first) / 7 + 1 }, (_, n) => {
-    const start = offset(first, 7 * n);
-    return { label: dateLabel(start), count: week(facts, spec, start, item.taps).count };
-  });
+  const weeks = weekHistory(item, facts, monday);
   const minutes = def.counter === "zone2";
-  const watch = watched(facts, def.watches, item.startedOn);
+  const watch = watched(facts, def.watches, item.startedOn, today, ended ?? undefined);
   const softer = easier(spec);
   return {
     id: item.id,
@@ -163,7 +205,9 @@ export function commitmentDetail(item: Commitment, facts: Facts | null, today: s
       : null,
     weeks,
     goal: spec.goal,
-    watch: watch && { metric: watch.metric, name: watch.name, value: watch.value, words: watch.words, better: watch.better },
+    watch,
+    ...(item.endsOn && { endsOn: item.endsOn }),
+    ...(ended && { finished: finishedGoal(item, facts, ended, today) }),
     gain: spec.weeks,
     tap: def.counter === "tap",
     doneToday: item.taps.has(today),

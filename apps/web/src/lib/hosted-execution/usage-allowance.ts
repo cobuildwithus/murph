@@ -1057,9 +1057,12 @@ function resolveHostedAiUsageAllowancePricingDecision(
   const inputTokenSubsetTokens = cachedInputTokens + (
     cacheWriteUsdMicrosPerMillionTokens > 0n ? cacheWriteTokens : 0n
   );
-  const billableInputTokens = inputTokens > inputTokenSubsetTokens
-    ? inputTokens - inputTokenSubsetTokens
-    : 0n;
+  if (inputTokenSubsetTokens > inputTokens) {
+    throw new ContractValidationError(
+      "Cached and cache-write input tokens exceed total input tokens.",
+    );
+  }
+  const billableInputTokens = inputTokens - inputTokenSubsetTokens;
   const standardCostUsdMicros =
     priceTokenBucketUsdMicros(
       billableInputTokens,
@@ -1318,6 +1321,7 @@ export async function settleHostedAiUsageForAllowanceTx(input: {
       decision: pricingDecision,
       memberId: input.memberId,
       now,
+      operatorFunded,
       period,
       record: input.record,
       tx: input.tx,
@@ -1428,11 +1432,13 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
   >;
   memberId: string;
   now: Date;
+  operatorFunded: boolean;
   period: Extract<HostedAiUsageAllowancePeriodResult, { kind: "period" }>;
   record: AssistantUsageRecord;
   tx: Prisma.TransactionClient;
 }): Promise<HostedAiUsageAllowanceSettlement> {
-  const blockCostUsdMicros = input.decision.counted
+  const counted = input.decision.counted && !input.operatorFunded;
+  const blockCostUsdMicros = counted
     ? resolveHostedAiUsageAllowanceRemainingUsdMicros(input.period)
     : 0n;
 
@@ -1444,12 +1450,13 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
     data: {
       allowanceAccountedAt: input.now,
       allowanceCostUsdMicros: blockCostUsdMicros,
-      allowanceCounted: input.decision.counted,
+      allowanceCounted: counted,
       allowancePeriodEnd: input.period.periodEnd,
       allowancePeriodStart: input.period.periodStart,
       allowancePricingSnapshotJson: {
         blockCostUsdMicros: blockCostUsdMicros.toString(),
         credentialSource: input.decision.credentialSource,
+        ...(input.operatorFunded ? { fundingSource: "operator_task" } : {}),
         model: input.decision.modelResolution.model,
         modelSource: input.decision.modelResolution.source,
         pricingSource: HOSTED_AI_USAGE_ALLOWANCE_OPENAI_IMAGE_PRICING_SOURCE,
@@ -1466,7 +1473,7 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
     },
   });
 
-  if (accounted.count !== 1 || !input.decision.counted) {
+  if (accounted.count !== 1 || !counted) {
     return buildHostedAiUsageAllowanceSettlementFromPeriod(input.period);
   }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
-import { cachedAgeChange, dependencyKey, readDisplayableAge, readPrivateYou } from "../src/lib/health-you/read";
+import { cachedAgeChange, dependencyKey, readDisplayableAge, readPrivateYou, readYouAgeForPin } from "../src/lib/health-you/read";
 import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
 import { MODEL_VERSION } from "../src/lib/health-you/engine";
@@ -132,7 +132,7 @@ beforeEach(() => {
   mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: false });
   mocks.profileName.mockResolvedValue(["Example"]);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
-  mocks.extras.mockResolvedValue([]);
+  mocks.extras.mockResolvedValue({ thisWeek: [], finished: [], ideas: [] });
   mocks.claim.mockResolvedValue({ count: 1 });
   mocks.weeks.mockResolvedValue([]);
   mocks.priorWeek.mockResolvedValue({ modelVersion: MODEL_VERSION });
@@ -326,6 +326,17 @@ describe("private view authority and dependency lifecycle", () => {
     await finishRefresh();
     expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ asOf: nextDay, stale: null });
     expect(mocks.consume).toHaveBeenCalledOnce();
+  });
+  it("uses Monday UTC for goals when only the vault has a Pacific time zone", async () => {
+    const zone = "America/Los_Angeles", sunday = "2031-04-13";
+    const clock = new Date("2031-04-14T01:30:00Z");
+    vi.setSystemTime(clock);
+    mocks.profile.mockResolvedValue(null);
+    mocks.cache.mockResolvedValue({ memberId, revision: "sunday", viewsEncrypted: "sealed",
+      dependency: dependencyKey(memberId, ref, zone, sunday) });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: zone, views: buildViews(snapshot) })]);
+    await readPrivateYou(auth, "you", signal);
+    expect(mocks.extras.mock.lastCall?.slice(0, 3)).toEqual([memberId, "2031-04-14", clock]);
   });
   it("keeps the saved age through a compute limit or denied background authority", async () => {
     warm();
@@ -873,6 +884,14 @@ describe("private view authority and dependency lifecycle", () => {
       expect(await readPrivateYou(auth, "you", signal, undefined, headers)).toMatchObject({ questions: [{ key: "tv_hours" }] });
     }
   });
+  it("keeps completed goals on You when the age publication is unavailable", async () => {
+    mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
+    const finished = [{ id: "goal-example", idea: "glasses", title: "Red light glasses", icon: "glasses",
+      endsOn: "2031-04-06", finished: { total: 9, label: "nights", weeks: 3 } }];
+    mocks.extras.mockResolvedValue({ thisWeek: [], finished, ideas: [] });
+    expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ state: "unavailable", finished });
+    expect(mocks.extras).toHaveBeenCalledWith(memberId, asOf, now, expect.any(AbortSignal), null, expect.anything());
+  });
   it("rejects the previous model's cache for the same member, publication and day", async () => {
     warm();
     // The identifier mock returns its serialized inputs so only the model version differs.
@@ -1030,5 +1049,29 @@ describe("saved weekly ages", () => {
     mocks.claim.mockResolvedValue({ count: 0 });
     await expect(ageDetail()).resolves.toMatchObject({ history: winner.age!.history });
     expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("returns null when readYouAgeForPin hits its internal timeout, while preserving caller aborts", async () => {
+    const internalTimeout = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(internalTimeout.signal);
+    try {
+      mocks.inputs.mockImplementationOnce(async (_memberId: string, readSignal: AbortSignal) => {
+        internalTimeout.abort(new DOMException("The operation timed out.", "TimeoutError"));
+        readSignal.throwIfAborted();
+        return snapshot;
+      });
+      const caller = new AbortController();
+      await expect(readYouAgeForPin(memberId, caller.signal)).resolves.toBeNull();
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    const caller = new AbortController();
+    mocks.inputs.mockImplementationOnce(async (_memberId: string, readSignal: AbortSignal) => {
+      caller.abort(new DOMException("Client disconnected.", "AbortError"));
+      readSignal.throwIfAborted();
+      return snapshot;
+    });
+    await expect(readYouAgeForPin(memberId, caller.signal)).rejects.toMatchObject({ name: "AbortError" });
   });
 });

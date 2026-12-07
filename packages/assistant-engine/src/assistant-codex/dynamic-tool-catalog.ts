@@ -1516,9 +1516,75 @@ export const MURPH_GROUP_DATA_TOOL = buildMurphGroupFamilyTool({
     `Shared health data and sharing permissions. read_shared reads what members have shared. offer_access shows the consent prompt. revoke_health_sharing stops the speaker's own sharing with a group they joined, on a clear private request, using the exact membership and scopes from list_memberships. record_current_sender_daily_metric and record_current_sender_journal_fact save something the sender reported. post_disclosure_request and revoke_disclosure_grant manage what a member's private Murph may tell this group. revoke_own_email_share stops the sender's email sharing. In a read_shared result, companionLastContactAt is only when a member's app last made contact, possibly in the background. Its age says nothing about whether the app is closed, Health permission was denied, a sync worked, or why steps are missing. When it is absent, say nothing about the app.`,
 })
 
-const MURPH_GROUP_DATA_EAGER_TOOL = {
-  ...MURPH_GROUP_DATA_TOOL,
+const MURPH_GROUP_DATA_GROUP_ACTIONS = [
+  'record_current_sender_daily_metric',
+  'record_current_sender_journal_fact',
+  'post_disclosure_request',
+  'revoke_disclosure_grant',
+  'offer_access',
+  'revoke_own_email_share',
+] as const
+
+const MURPH_GROUP_DATA_GROUP_PROPERTIES = [
+  'confidence', 'date', 'displayName', 'factIndex', 'grantId',
+  'message_ref', 'metric', 'note', 'noteType', 'permissionText',
+  'privateQuestion', 'projectionScopes', 'standaloneLink', 'title', 'unit',
+  'value',
+] as const satisfies readonly MurphGroupToolPropertyName[]
+
+const MURPH_GROUP_DATA_GROUP_TOOL = {
+  namespace: 'murph',
+  name: 'group_data',
+  deferLoading: true,
+  description:
+    `Group sharing permissions and sender-reported records. Use murph.group_read_shared for shared reads. offer_access shows the consent prompt. record_current_sender_daily_metric and record_current_sender_journal_fact save something the sender reported. post_disclosure_request and revoke_disclosure_grant manage what a member's private Murph may tell this group. revoke_own_email_share stops the sender's email sharing.`,
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: { type: 'string', enum: MURPH_GROUP_DATA_GROUP_ACTIONS },
+      ...Object.fromEntries(MURPH_GROUP_DATA_GROUP_PROPERTIES.map(
+        (propertyName) => [
+          propertyName,
+          MURPH_GROUP_TOOL_PROPERTIES[propertyName],
+        ],
+      )),
+    },
+    required: ['action'],
+  },
+} as const
+
+const MURPH_GROUP_READ_SHARED_ACTIONS = ['read_shared'] as const
+
+const MURPH_GROUP_READ_SHARED_PROPERTIES = [
+  'audience', 'freshness', 'history', 'participantId', 'projectionScopes',
+] as const satisfies readonly MurphGroupToolPropertyName[]
+
+/**
+ * Compact eager read-only shared-data tool for group conversations so routine
+ * `read_shared` calls avoid a namespace discovery turn without loading the full
+ * mutation schema of `murph.group_data`.
+ */
+export const MURPH_GROUP_READ_SHARED_TOOL = {
+  namespace: 'murph',
+  name: 'group_read_shared',
   deferLoading: false,
+  description:
+    `Read what members of this group have shared (action="read_shared"). Ask for one to three exact projectionScopes. companionLastContactAt is only when a member's app last made contact, possibly in the background; its age says nothing about whether the app is closed, Health permission was denied, a sync worked, or why steps are missing. When absent, say nothing about the app.`,
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: { type: 'string', enum: MURPH_GROUP_READ_SHARED_ACTIONS },
+      ...Object.fromEntries(MURPH_GROUP_READ_SHARED_PROPERTIES.map(
+        (propertyName) => [
+          propertyName,
+          MURPH_GROUP_TOOL_PROPERTIES[propertyName],
+        ],
+      )),
+    },
+    required: ['action'],
+  },
 } as const
 
 export const MURPH_GROUP_MEMBERSHIP_TOOL = buildMurphGroupFamilyTool({
@@ -1542,7 +1608,7 @@ export const MURPH_GROUP_CHAT_TOOL = buildMurphGroupFamilyTool({
 export const MURPH_GROUP_EMAIL_TOOL = buildMurphGroupFamilyTool({
   name: 'group_email',
   description:
-    `Queue one email to the members of this group who share an email address. Call it only after a group_data read_shared with audience group_email in the same scheduled run. A result of accepted means queued. It does not mean delivered.`,
+    `Queue one email to the members of this group who share an email address. Call it only after a group_read_shared action="read_shared" with audience group_email in the same scheduled run. A result of accepted means queued. It does not mean delivered.`,
 })
 
 export const MURPH_GROUP_FAMILY_TOOLS = [
@@ -1561,13 +1627,15 @@ export const MURPH_GROUP_TOOL_ROOT_KEYS_BY_NAME = {
     ...MURPH_GROUP_TOOL_FAMILY_PROPERTIES.group_consult,
   ],
   group_data: Object.keys(MURPH_GROUP_DATA_TOOL.inputSchema.properties),
+  group_read_shared: Object.keys(MURPH_GROUP_READ_SHARED_TOOL.inputSchema.properties),
   group_membership: Object.keys(MURPH_GROUP_MEMBERSHIP_TOOL.inputSchema.properties),
   group_usage: Object.keys(MURPH_GROUP_USAGE_TOOL.inputSchema.properties),
   group_chat: Object.keys(MURPH_GROUP_CHAT_TOOL.inputSchema.properties),
   group_email: Object.keys(MURPH_GROUP_EMAIL_TOOL.inputSchema.properties),
 } satisfies Record<
   typeof MURPH_GROUP_TOOL_NAME
-    | (typeof MURPH_GROUP_FAMILY_TOOLS)[number]['name'],
+    | (typeof MURPH_GROUP_FAMILY_TOOLS)[number]['name']
+    | typeof MURPH_GROUP_READ_SHARED_TOOL.name,
   readonly string[]
 >
 
@@ -1872,7 +1940,8 @@ export type MurphDynamicTool =
   | typeof MURPH_LEAVE_GROUP_TOOL
   | (typeof MURPH_DYNAMIC_TOOLS)[number]
   | typeof MURPH_EXPRESSIVE_VOICE_MEMO_TOOL
-  | typeof MURPH_GROUP_DATA_EAGER_TOOL
+  | typeof MURPH_GROUP_DATA_GROUP_TOOL
+  | typeof MURPH_GROUP_READ_SHARED_TOOL
   | typeof MURPH_ATTACH_FOLLOW_UP_TOOL
   | typeof MURPH_MEMBER_MEMORY_TOOL
   | typeof MURPH_READ_GAME_RECAP_TOOL
@@ -2049,10 +2118,12 @@ export function resolveMurphDynamicTools(
     }
   }
   if (availability.progressUpdateMode === 'group') {
-    // Shared reads are routine in this audience; avoid a namespace discovery turn.
+    // Shared reads are routine in this audience; expose the compact read-only
+    // tool eagerly while keeping `group_data` mutations deferred.
     const groupDataToolIndex = tools.indexOf(MURPH_GROUP_DATA_TOOL)
     if (groupDataToolIndex >= 0) {
-      tools[groupDataToolIndex] = MURPH_GROUP_DATA_EAGER_TOOL
+      tools[groupDataToolIndex] = MURPH_GROUP_DATA_GROUP_TOOL
+      tools.push(MURPH_GROUP_READ_SHARED_TOOL)
     }
     const progressToolIndex = tools.indexOf(MURPH_SEND_PROGRESS_UPDATE_TOOL)
     if (progressToolIndex >= 0) {

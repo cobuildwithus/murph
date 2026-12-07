@@ -29,10 +29,10 @@ function compareRows(theirs: Numbers, mine: Numbers, currentStreaks: Streaks) {
   return compare;
 }
 
-async function viewerAge(viewer: string, compare: boolean) {
+async function viewerAge(viewer: string, compare: boolean, signal: AbortSignal) {
   if (!compare) return null;
   const rows = (await storedPins(viewer)).filter(p => p.stored.kind === "age");
-  const [published] = await publishedPins(viewer, rows);
+  const [published] = await publishedPins(viewer, rows, undefined, signal);
   return published && { row: rows[0].row, published };
 }
 
@@ -45,7 +45,7 @@ export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, s
   ]);
   const zone = profile?.timeZone ?? "UTC";
   const [pins, pair, ownWorking] = await Promise.all([
-    publishedPins(owner, pinRows, isMe ? streaks : undefined),
+    publishedPins(owner, pinRows, isMe ? streaks : undefined, signal),
     isMe ? null : prepareProfilePairBoard(viewer, owner, items.some(i => i.factor === "bedtime")).catch(error => {
       // A game partner can have a group game and no pair board.
       if (error?.code === "GAME_NOT_FOUND" || error?.code === "BOARD_PROJECTION_UNAVAILABLE") return null;
@@ -54,7 +54,7 @@ export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, s
     isMe ? profileWorking(auth, owner, zone, null, signal, items) : null,
   ]);
   const theirAge = pins.find(p => p.card.kind === "biological_age");
-  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge));
+  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge), signal);
   return async (tx: ProfileDb) => {
     await assertProfileAccess(tx, auth, owner);
     const published = await tx.healthProfilePin.findMany({ where: { memberId: owner }, select: { sourceKey: true, specEncrypted: true }, take: 3 });

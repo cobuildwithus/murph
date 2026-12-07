@@ -1,7 +1,7 @@
 /** Extraction units in flight at once; the provider, not the container, bounds throughput. */
 export const HOSTED_CLINICAL_ENRICHMENT_SLOTS = 16;
 /** Owned extraction may defer an idle checkpoint this long; due work still voids the window. */
-export const HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS = 15 * 60_000;
+export const HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS = 10 * 60_000;
 
 /**
  * What the runtime's next checkpoint must publish. `batchable` is only
@@ -43,6 +43,9 @@ export interface HostedClinicalEnrichmentController {
    */
   pauseAndRequeue(): Promise<void>;
   resume(): void;
+  /** Foreground admission: hold new slot starts and result writes without resetting the checkpoint window. */
+  suspendForForeground(): void;
+  resumeAfterForeground(): void;
   /**
    * Resolves once planning in progress settles; a release decision waits for it.
    * `settled` ends the wait early once the decision no longer depends on it.
@@ -87,6 +90,7 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
   let heldPublications: (() => void)[] = [];
   let planning: Promise<void> | null = null;
   let paused = false;
+  let foregroundSuspended = false;
   let closed = false;
   let kickRequested = false;
   // A failed durable write is an ownership barrier: release must fail and nothing continues.
@@ -103,8 +107,14 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
   };
   const hasOwnedWork = () => slots.size > 0 || publishing.size > 0 || heldPublications.length > 0 || planning !== null;
 
+  const releaseHeldPublications = (): void => {
+    const held = heldPublications;
+    heldPublications = [];
+    for (const release of held) release();
+  };
+
   const publishWhenOpen = async (outcome: Outcome): Promise<void> => {
-    while (paused && !closed) await new Promise<void>((resolve) => { heldPublications.push(resolve); });
+    while ((paused || foregroundSuspended) && !closed) await new Promise<void>((resolve) => { heldPublications.push(resolve); });
     if (closed) return;
     const publication = input.publish(outcome);
     publishing.add(publication);
@@ -135,7 +145,7 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
 
   const fill = (): void => {
     if (closed || failure) return;
-    if (paused || planning) {
+    if (paused || foregroundSuspended || planning) {
       kickRequested = true;
       return;
     }
@@ -145,12 +155,12 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
     const current: Promise<void> = input.plan(new Set(slots.keys()), free)
       .then((units) => {
         for (const unit of units) {
-          if (closed || paused || failure || slots.size >= slotLimit) return;
+          if (closed || paused || foregroundSuspended || failure || slots.size >= slotLimit) return;
           if (!slots.has(input.keyOf(unit))) start(unit);
         }
       })
       // Planning only reads; a boundary that interrupted it plans again on resume.
-      .catch((error: unknown) => { if (!closed && !paused) input.onError(error); })
+      .catch((error: unknown) => { if (!closed && !paused && !foregroundSuspended) input.onError(error); })
       .finally(() => {
         planning = null;
         if (kickRequested) fill();
@@ -168,10 +178,23 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
     if (closed || !paused) return;
     paused = false;
     if (hasOwnedWork()) windowDeadline = Date.now() + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS;
-    const held = heldPublications;
-    heldPublications = [];
-    for (const release of held) release();
-    fill();
+    if (!foregroundSuspended) {
+      releaseHeldPublications();
+      fill();
+    }
+  };
+
+  const suspendForForeground = (): void => {
+    if (!closed) foregroundSuspended = true;
+  };
+
+  const resumeAfterForeground = (): void => {
+    if (closed || !foregroundSuspended) return;
+    foregroundSuspended = false;
+    if (!paused) {
+      releaseHeldPublications();
+      fill();
+    }
   };
 
   const canContinueAfterCheckpoint = (durableWorkDue: boolean): boolean =>
@@ -196,6 +219,8 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
       if (failure) throw failure.error;
     },
     resume,
+    suspendForForeground,
+    resumeAfterForeground,
     async settlePlanning(settled = () => false, nextCheck?: () => Promise<void>) {
       // Planning only reads, so a wait that `settled` allows to end may end
       // mid-round; the round carries on and starts its units as usual.

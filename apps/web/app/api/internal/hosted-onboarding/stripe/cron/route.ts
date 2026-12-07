@@ -6,6 +6,7 @@ import { isHostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/logging";
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
+import { releaseUnboundHostedUsageCreditReservations } from "@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion";
 import { getPrisma } from "@/src/lib/prisma";
 
 export const maxDuration = 180;
@@ -16,7 +17,7 @@ export const GET = withJsonError(async (request: Request) => {
   // This is the existing minute-level hosted-onboarding sweep. Pre-member
   // outreach cannot belong to a member runtime/system mailbox, and the hourly
   // contact-card sweep is too coarse for paced backlog drainage.
-  const [groupJoinOutreach, groupSponsorshipRefills, dispatchedStripeEventIds, gameChatLifecycle] = await Promise.all([
+  const [groupJoinOutreach, groupSponsorshipRefills, usageCreditReservationRelease, dispatchedStripeEventIds, gameChatLifecycle] = await Promise.all([
     // Outreach shares this sweep, so its failure must not fail a
     // billing-critical cron. The drain owns durable deferral/retry state, so
     // the next invocation retries the same row; swallowing here only keeps
@@ -38,6 +39,13 @@ export const GET = withJsonError(async (request: Request) => {
       });
       return { kind: "failed" as const };
     }),
+    releaseUnboundHostedUsageCreditReservations({ prisma }).catch((error: unknown) => {
+      logHostedOnboardingDiagnostic("hosted-usage-credit.unbound-reservation-release", {
+        kind: "cron_failed",
+        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
+      });
+      return { kind: "failed" as const };
+    }),
     dispatchDueHostedStripeEvents({
       prisma,
     }),
@@ -53,6 +61,7 @@ export const GET = withJsonError(async (request: Request) => {
   return jsonOk({
     groupJoinOutreach,
     groupSponsorshipRefills,
+    usageCreditReservationRelease,
     dispatchedStripeEventIds,
     gameChatLifecycle,
   });
