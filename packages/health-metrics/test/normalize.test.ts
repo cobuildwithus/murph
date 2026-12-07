@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { normalizeLabResultMetricValue, normalizeMetricValue } from "../src/normalize.ts";
+import {
+  isKnownLabUnit,
+  normalizeLabResultMetricValue,
+  normalizeMetricValue,
+  normalizeUnit,
+  unitsEquivalent,
+} from "../src/normalize.ts";
 
 test("preserves declared exact units, missing-unit defaults, and mismatch warnings", () => {
   const metrics = [
@@ -109,4 +115,48 @@ test("retains custom metric fallback for names that resemble object properties",
       });
     }
   }
+});
+
+test("reads the unit a lab prints before its calculated mark, and names each lab unit it can convert", () => {
+  for (const [printed, unit] of [
+    ["mg/dL (calc)", "mg/dL"], ["mg/dL(calc)", "mg/dL"], ["% (calc)", "percent"], ["mcg/dL (CALC)", "mcg/dL"],
+    ["g/dL (calc)", "g/dL"], ["(calc)", "ratio"], ["calc", "ratio"],
+    ["x10E3/uL", "10^3/uL"], ["Thousand/uL", "10^3/uL"], ["K/uL", "10^3/uL"], ["cells/µL", "cells/uL"],
+    ["Million/uL", "10^6/uL"], ["x10E6/uL", "10^6/uL"], ["10*6/µL", "10^6/uL"],
+    ["% by wt", "percent"], ["uIU/mL", "mIU/L"], ["mIU/mL", "mIU/mL"], ["IU/mL", "IU/mL"],
+    ["ng/dL", "ng/dL"], ["NMOL/L", "nmol/L"], ["pg/mL", "pg/mL"], ["µg/dL", "mcg/dL"], ["ug/dL", "mcg/dL"],
+    ["mcg/L", "mcg/L"], ["µg/L", "mcg/L"], ["Angstrom", "Angstrom"],
+  ] as const) {
+    assert.equal(normalizeUnit(printed), unit, printed);
+    // The replica stores the normalized unit and the reader normalizes it again.
+    assert.equal(normalizeUnit(unit), unit, unit);
+    assert.equal(isKnownLabUnit(printed), true, printed);
+  }
+  // A unit no lab conversion names stays as printed and is not a lab unit.
+  for (const printed of ["score (0–100)", "/HPF", "CFU", "mmol/mol", "mEq/L", "Index", "titer", "-5", "/68", "calc)"]) {
+    assert.equal(normalizeUnit(printed), printed);
+    assert.equal(isKnownLabUnit(printed), false, printed);
+  }
+  // Body, sleep and activity units are named but are not lab units: a lab result printed in them stays off Health.
+  for (const printed of ["score", "count", "kg", "hours", "bpm", "cm", "mmHg", "minutes"]) {
+    assert.equal(isKnownLabUnit(printed), false, printed);
+  }
+  assert.equal(isKnownLabUnit(null), false);
+  // mIU/mL is a thousand times uIU/mL, so it is never mIU/L.
+  assert.equal(unitsEquivalent("mIU/mL", "uIU/mL"), false);
+  assert.equal(unitsEquivalent("mIU/mL", "mIU/L"), false);
+  assert.equal(unitsEquivalent("uIU/mL", "mIU/L"), true);
+  assert.equal(unitsEquivalent("µg/dL", "mcg/dL"), true);
+});
+
+test("converts a calculated cholesterol in its printed unit and a non-HDL cholesterol in mmol/L", () => {
+  assert.deepEqual(normalizeLabResultMetricValue({ metricKey: "ldl-c", unit: "mg/dL (calc)", value: 88 }), {
+    canonicalUnit: "mg/dL",
+    canonicalValue: 88,
+    unit: "mg/dL",
+    warnings: [],
+  });
+  assert.equal(normalizeLabResultMetricValue({ metricKey: "non-hdl-cholesterol", unit: "mmol/L", value: 3 }).canonicalValue, 116.01);
+  assert.equal(normalizeLabResultMetricValue({ metricKey: "non-hdl-cholesterol", unit: "mg/dL (calc)", value: 124 }).canonicalValue, 124);
+  assert.equal(normalizeLabResultMetricValue({ metricKey: "ldl-c", unit: "mg/dL (est)", value: 88 }).canonicalValue, null);
 });

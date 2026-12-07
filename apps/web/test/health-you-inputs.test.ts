@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   createBrowserVaultQueryClient,
   createBrowserVaultReplica,
+  createVaultReadModel,
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
@@ -151,6 +152,31 @@ function read(r: BrowserVaultReplica, at = clock) {
     at,
     new Date("2030-01-01T00:00:00Z"),
   );
+}
+/** The lab rows the replica builds from lab reports: [day, the report's specimen, its results, other report fields]. */
+async function labReports(reports: [string, string, Record<string, unknown>[], Record<string, unknown>?][]) {
+  const entities = reports.map(([date, specimenType, results, report], i) => {
+    const id = `evt_report_${i}`, collectedAt = date + "T09:00:00Z";
+    return {
+      entityId: id, primaryLookupId: id, lookupIds: [id], family: "event", kind: "test", recordClass: "ledger",
+      date, occurredAt: collectedAt, path: `ledger/events/${date.slice(0, 4)}/${date.slice(0, 7)}.jsonl`, title: "Blood panel",
+      body: null, experimentSlug: null, frontmatter: null, links: [], relatedIds: [], status: null, stream: null, tags: [],
+      attributes: {
+        collectedAt, reportedAt: collectedAt, results, specimenType, source: "import", labName: "Example Lab",
+        labPanelId: "panel-" + id, rawRefs: ["raw-" + id], externalRef: { resourceId: "ext-" + id, system: "example" },
+        dataOrigin: { importedAt: "2031-01-01T00:00:00.000Z" }, fastingStatus: "fasting", testCategory: "blood", testName: "blood_panel",
+        ...report,
+      },
+    };
+  });
+  const vault = createVaultReadModel({ entities: entities as never, metadata: null, vaultRoot: "browser://vault" });
+  const metricPoints = buildMetricProjection(vault).metricPoints;
+  return (await createBrowserVaultReplica({ generatedAt: clock.toISOString(), metricPoints, sourceBundleHash: "6".repeat(64), vault }))
+    .labResultRows;
+}
+/** The engine's input for a marker: each draw's day, value and unit. */
+function engineLabs(input: ReturnType<typeof read>, marker: string) {
+  return (input.evidence.labs ?? []).filter((o) => o.marker === marker).map((o) => [o.date, o.value, o.unit]);
 }
 describe("game lifting titles", () => {
   it.each([
@@ -362,6 +388,149 @@ describe("dated private replica projections", () => {
     r.labResultRows = [{ ...row, specimenKind: null, normalizedValue: null, normalizedUnit: null }];
     expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
     expect(buildViews(read(r)).markers[key]).toBeUndefined();
+  });
+  it("shows each marker's newest draw in any unit the catalog names, and the age reads it over an older one", () => {
+    const r = replica();
+    const older = offset(today, -40);
+    const result = (metricKey: string, date: string, unit: string, value: number) => ({
+      rowSchema: "murph.browser-vault.lab-result-row.v1" as const, id: metricKey + date, date,
+      observedAt: date + "T09:00:00Z", metricKey, biomarkerKey: null, analyte: metricKey, sourceLabel: null,
+      labName: null, textValue: null, comparator: null, drawId: "draw-" + date, fastingStatus: "unknown" as const,
+      parentResultStatus: "normal" as const, referenceRange: null, flag: null, specimenKind: null,
+      unit, value, normalizedUnit: unit, normalizedValue: value,
+    });
+    r.labResultRows = [
+      result("total-testosterone", older, "nmol/L", 20),
+      result("total-testosterone", today, "ng/dL", 580),
+      // A replica published before "(calc)" was read keeps the printed unit on a result the catalog leaves unconverted.
+      result("non-hdl-cholesterol", older, "mg/dL", 150),
+      result("non-hdl-cholesterol", today, "mg/dL (calc)", 124),
+      result("red-blood-cell-count", today, "10^6/uL", 5.1),
+      result("follicle-stimulating-hormone", today, "mIU/mL", 6.1),
+      result("omega-3-total-omegacheck", today, "% by wt", 6.3),
+      // A unit no conversion names stays off the page.
+      result("free-t4", today, "see note", 1.1),
+    ];
+    const input = read(r);
+    const { markers } = buildViews(input);
+    expect(markers["total-testosterone"]).toMatchObject({ value: 580, unit: "ng/dL" });
+    expect(markers["non-hdl-cholesterol"]).toMatchObject({ value: 124, unit: "mg/dL" });
+    expect(markers["red-blood-cell-count"]).toMatchObject({ value: 5.1, unit: "million/µL" });
+    expect(markers["follicle-stimulating-hormone"]).toMatchObject({ value: 6.1, unit: "mIU/mL" });
+    expect(markers["omega-3-total-omegacheck"]).toMatchObject({ value: 6.3, unit: "%" });
+    expect(markers["free-t4"]).toBeUndefined();
+    expect(score(input.evidence, today)?.rows.non_hdl?.value).toBe(124);
+  });
+  it("keeps a urinalysis off the blood tests it shares a name with, so it neither stands for nor cancels a blood result", async () => {
+    const r = replica();
+    const before = offset(today, -90);
+    // A blood and urine report whose only white cell count is a urinalysis count per microlitre.
+    r.labResultRows = await labReports([
+      [before, "whole_blood", [{ analyte: "WBC", unit: "x10E3/uL", value: 6.5 }]],
+      [today, "blood_and_urine", [{ analyte: "Glucose", unit: "mg/dL", value: 95 }, { analyte: "WBC", unit: "/uL", value: 2400 }]],
+    ]);
+    let input = read(r);
+    expect(engineLabs(input, "wbc")).toEqual([[before, 6.5, "Thousand/uL"]]);
+    expect(score(input.evidence, today)?.rows.wbc?.value).toBe(6.5);
+    expect(buildViews(input).markers["white-blood-cell-count"]).toMatchObject({ value: 6.5 });
+    // Urinalysis rows filed beside the blood results under the same tests: by name, per field, as a dipstick word, in a
+    // unit only urine is reported in, or with a range only urine has.
+    r.labResultRows = await labReports([
+      [before, "serum", [{ analyte: "Creatinine", unit: "mg/dL", value: 0.9 }, { analyte: "Albumin", unit: "g/dL", value: 4.2 }]],
+      [today, "blood_and_urine", [
+        { analyte: "White blood cells", unit: "Thousand/uL", value: 5.2 },
+        { analyte: "WBC", unit: "/HPF", value: 3 },
+        { analyte: "Leukocytes", textValue: "Negative" },
+        { analyte: "Glucose", unit: "mg/dL", value: 95 },
+        { analyte: "Glucose", textValue: "Negative" },
+        { analyte: "Creatinine", unit: "mg/dL", value: 1.1 },
+        { analyte: "Creatinine, urine", biomarkerSlug: "creatinine", unit: "mg/dL", value: 120 },
+        { analyte: "Creatinine", unit: "mg/dL", value: 15, referenceRange: { text: "20-320" } },
+        { analyte: "Albumin", unit: "g/dL", value: 4.5 },
+        { analyte: "Albumin", unit: "mg/L", value: 12 },
+      ]],
+    ]);
+    input = read(r);
+    expect(engineLabs(input, "wbc")).toEqual([[today, 5.2, "Thousand/uL"]]);
+    expect(engineLabs(input, "glucose")).toEqual([[today, 95, "mg/dL"]]);
+    expect(engineLabs(input, "creatinine")).toEqual([[before, 0.9, "mg/dL"], [today, 1.1, "mg/dL"]]);
+    expect(engineLabs(input, "albumin")).toEqual([[before, 4.2, "g/dL"], [today, 4.5, "g/dL"]]);
+    const rows = score(input.evidence, today)!.rows;
+    expect([rows.wbc?.value, rows.creatinine?.value, rows.albumin?.value]).toEqual([5.2, 1.1, 4.5]);
+    const { markers } = buildViews(input);
+    expect([markers["white-blood-cell-count"]?.value, markers.glucose?.value, markers.creatinine?.value]).toEqual([5.2, 95, 1.1]);
+  });
+  it("reads non-HDL in mmol/L, calculated or not, refuses insulin in mIU/mL, and keeps one copy of a reading printed in two units", async () => {
+    const r = replica();
+    const before = offset(today, -90), earlier = offset(today, -45);
+    r.labResultRows = await labReports([
+      [earlier, "serum", [{ analyte: "Non-HDL cholesterol", unit: "mmol/L", value: 3.2 }]],
+      [today, "serum", [{ analyte: "Non-HDL cholesterol", unit: "mmol/L (calc)", value: 3.5 }]],
+    ]);
+    let input = read(r);
+    expect(engineLabs(input, "non_hdl")).toEqual([[earlier, 123.744, "mg/dL"], [today, 135.345, "mg/dL"]]);
+    expect(score(input.evidence, today)?.rows.non_hdl?.value).toBe(135.345);
+    // Insulin in mIU/mL is a thousand times the unit the age reads, so it prices no insulin resistance.
+    for (const [unit, resistance] of [["uIU/mL", 90 * 8 / 405], ["mIU/mL", undefined]] as const) {
+      r.labResultRows = await labReports([[today, "serum", [
+        { analyte: "Glucose", unit: "mg/dL", value: 90 }, { analyte: "Insulin", unit, value: 8 },
+      ]]]);
+      expect(score(read(r).evidence, today)?.rows.homa_ir?.value).toBe(resistance);
+    }
+    // Two reports of one day's draw, each in its own unit. Non-HDL converts, and its mmol/L copy agrees to within 1%:
+    // the mg/dL copy stands. Testosterone doesn't convert, so the copies can't agree and the page shows the last day
+    // whose copies do.
+    r.labResultRows = await labReports([
+      [before, "serum", [
+        { analyte: "Non-HDL cholesterol", unit: "mg/dL", value: 150 },
+        { analyte: "Testosterone, Total", biomarkerSlug: "total-testosterone", unit: "nmol/L", value: 18 },
+      ]],
+      [today, "serum", [
+        { analyte: "Non-HDL cholesterol", unit: "mg/dL (calc)", value: 124 },
+        { analyte: "Testosterone, Total", biomarkerSlug: "total-testosterone", unit: "nmol/L", value: 20 },
+      ]],
+      [today, "serum", [
+        { analyte: "Non-HDL cholesterol", unit: "mmol/L", value: 3.21 },
+        { analyte: "Testosterone, Total", biomarkerSlug: "total-testosterone", unit: "ng/dL", value: 576 },
+      ]],
+    ]);
+    input = read(r);
+    expect(engineLabs(input, "non_hdl")).toEqual([[before, 150, "mg/dL"], [today, 124, "mg/dL"]]);
+    expect(score(input.evidence, today)?.rows.non_hdl?.value).toBe(124);
+    const { markers } = buildViews(input);
+    expect(markers["non-hdl-cholesterol"]).toMatchObject({ value: 124, unit: "mg/dL" });
+    expect(markers["total-testosterone"]).toMatchObject({ value: 18, unit: "nmol/L" });
+  });
+  it("lets only a printed copy Murph can read stand in for one converted from another unit", async () => {
+    const r = replica();
+    const before = offset(today, -90);
+    const final: [string, string, Record<string, unknown>[]] = [today, "serum", [
+      { analyte: "Albumin", unit: "g/L", value: 42 },
+      { analyte: "Creatinine", unit: "µmol/L", value: 79.6 },
+      { analyte: "Glucose", unit: "mmol/L", value: 5 },
+    ]];
+    // The same day's panel in the units Murph reads, from a separate report still pending.
+    const pending: [string, string, Record<string, unknown>[], Record<string, unknown>] = [today, "serum", [
+      { analyte: "Albumin", unit: "g/dL", value: 4.2 },
+      { analyte: "Creatinine", unit: "mg/dL", value: 0.9 },
+      { analyte: "Glucose", unit: "mg/dL", value: 90 },
+    ], { resultStatus: "pending" }];
+    const older: [string, string, Record<string, unknown>[]] = [before, "serum", [
+      { analyte: "Albumin", unit: "g/dL", value: 4.6 },
+      { analyte: "Creatinine", unit: "mg/dL", value: 1.2 },
+      { analyte: "Glucose", unit: "mg/dL", value: 99 },
+    ]];
+    for (const history of [[], [older]])
+      for (const reports of [[final, pending], [pending, final]]) {
+        r.labResultRows = await labReports([...history, ...reports]);
+        const input = read(r);
+        const earlier = (value: number) => (history.length ? [[before, value, expect.any(String)]] : []);
+        expect(engineLabs(input, "albumin")).toEqual([...earlier(4.6), [today, 4.2, "g/dL"]]);
+        expect(engineLabs(input, "creatinine")).toEqual([...earlier(1.2), [today, 0.9002, "mg/dL"]]);
+        expect(engineLabs(input, "glucose")).toEqual([...earlier(99), [today, 90.091, "mg/dL"]]);
+        const { markers } = buildViews(input);
+        expect([markers.albumin?.value, markers.creatinine?.value, markers.glucose?.value]).toEqual([4.2, 0.9002, 90.091]);
+      }
   });
   it("reads each marker's flag and range from the reporting lab, in the unit it shows", () => {
     const r = replica();
