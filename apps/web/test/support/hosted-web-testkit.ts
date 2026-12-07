@@ -8,18 +8,27 @@ export {
 } from "./hosted-billing-browser-driver";
 
 export {
+  buildHostedGroupUsageFundingLocatorForTest,
   issueHostedWebInviteForTest,
   readHostedBillingProjectionForTest,
   readHostedBillingUsageGateForTest,
   readHostedFamilyProjectionForTest,
+  readHostedGroupSponsorshipForTest,
+  readHostedStripeEventReceiptsForTest,
+  resolveHostedBillingUsageGateForTest,
   seedHostedBillingMemberForTest,
+  seedHostedGroupRoomForTest,
+  setHostedUsagePeriodSpentForTest,
   waitForHostedBillingProjectionForTest,
   waitForHostedFamilyProjectionForTest,
+  waitForHostedGroupSponsorshipForTest,
   type HostedBillingMemberSeedForTest,
   type HostedBillingProjectionForTest,
   type HostedBillingRefSeedForTest,
   type HostedBillingStatusForTest,
   type HostedFamilyProjectionForTest,
+  type HostedGroupSponsorshipForTest,
+  type HostedStripeEventReceiptForTest,
 } from "./hosted-billing-live-testkit";
 
 export {
@@ -32,6 +41,7 @@ export {
   type HostedStripeScheduleTruth,
   type HostedStripeSubscriptionFixture,
   type HostedStripeSubscriptionTruth,
+  type HostedStripeUsageCreditPaymentTruth,
 } from "./hosted-stripe-billing-live";
 
 export {

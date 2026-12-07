@@ -76,11 +76,13 @@ import {
   cancelHostedGroupSponsorshipsForPayerAccountDeletionTx,
   createHostedGroupSponsorshipAuthorizationTx,
   hasHostedGroupAutomaticRefillAvailable,
+  HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS,
   manageHostedGroupSponsorshipAuthorization,
   markHostedGroupSponsorshipRecoveryRequiredForPurchase,
   parseHostedGroupSponsorshipManagementAction,
   pauseHostedGroupSponsorshipForFinancialReversalTx,
   prepareHostedGroupSponsorshipRecoveryTx,
+  readHostedGroupSponsorshipRefillSettlesAt,
   type HostedGroupSponsorshipManagementAction,
 } from "@/src/lib/hosted-groups/group-sponsorship-authorization";
 import {
@@ -196,6 +198,67 @@ function buildActivationPurchase() {
     stripePriceLookupKey: "price_lookup",
   };
 }
+
+describe("settling automatic group sponsorship refill", () => {
+  type RefillRow = {
+    beneficiaryMemberId: string;
+    createdAt: Date;
+    groupSponsorshipChargeOrdinal: number | null;
+    status: HostedUsageCreditPurchaseStatus;
+  };
+  function refill(overrides: Partial<RefillRow> = {}): RefillRow {
+    return {
+      beneficiaryMemberId: "member_group_runtime",
+      createdAt: new Date(NOW.getTime() - 40_000),
+      groupSponsorshipChargeOrdinal: 1,
+      status: HostedUsageCreditPurchaseStatus.payment_pending,
+      ...overrides,
+    };
+  }
+  /** Applies the query's filter and order the way Postgres would. */
+  function readSettlesAt(rows: RefillRow[]) {
+    const findFirst = vi.fn(async ({ where }: {
+      where: {
+        beneficiaryMemberId: string;
+        createdAt: { gt: Date };
+        groupSponsorshipChargeOrdinal: { gt: number };
+        status: { in: HostedUsageCreditPurchaseStatus[] };
+      };
+    }) => rows
+      .filter((row) =>
+        row.beneficiaryMemberId === where.beneficiaryMemberId &&
+        row.createdAt > where.createdAt.gt &&
+        (row.groupSponsorshipChargeOrdinal ?? 0) > where.groupSponsorshipChargeOrdinal.gt &&
+        where.status.in.includes(row.status)
+      )
+      .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())[0] ?? null);
+    return readHostedGroupSponsorshipRefillSettlesAt({
+      beneficiaryMemberId: "member_group_runtime",
+      now: NOW,
+      prisma: { hostedUsageCreditPurchase: { findFirst } } as never,
+    });
+  }
+
+  it("holds until the newest fresh refill would have landed", async () => {
+    const newest = new Date(NOW.getTime() - 20_000);
+    await expect(readSettlesAt([
+      refill(),
+      refill({ createdAt: newest, status: HostedUsageCreditPurchaseStatus.created }),
+    ])).resolves.toEqual(new Date(newest.getTime() + HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS));
+  });
+
+  it.each([
+    ["an older refill", refill({ createdAt: new Date(NOW.getTime() - HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS) })],
+    ["a landed refill", refill({ status: HostedUsageCreditPurchaseStatus.fulfilled })],
+    ["a declined refill", refill({ status: HostedUsageCreditPurchaseStatus.payment_failed })],
+    ["a refill waiting on the payer in Checkout", refill({ status: HostedUsageCreditPurchaseStatus.checkout_open })],
+    ["the sponsor's first purchase", refill({ groupSponsorshipChargeOrdinal: 0 })],
+    ["a member's own top-up", refill({ groupSponsorshipChargeOrdinal: null })],
+    ["another room's refill", refill({ beneficiaryMemberId: "member_other_room" })],
+  ])("does not hold for %s", async (_label, row) => {
+    await expect(readSettlesAt([row])).resolves.toBeNull();
+  });
+});
 
 describe("automatic group sponsorship refill availability", () => {
   it("reports current cap headroom without exposing sponsorship details", async () => {

@@ -20,6 +20,10 @@
       "types": "./dist/auth.d.ts",
       "default": "./dist/auth.js"
     },
+    "./stripe-webhook-events": {
+      "types": "./dist/stripe-webhook-events.d.ts",
+      "default": "./dist/stripe-webhook-events.js"
+    },
     "./runtime-owner": {
       "types": "./dist/runtime-owner.d.ts",
       "default": "./dist/runtime-owner.js"

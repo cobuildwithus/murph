@@ -1455,6 +1455,43 @@ export async function readHostedGroupSponsorshipPublicState(input: {
  * for more funding. Payer identity, limits, purchases, and refill state stay
  * inside Web.
  */
+/**
+ * The minute sweep charges an admitted refill and Stripe confirms it within
+ * seconds, so a refill this young is still expected to land on its own.
+ */
+export const HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS = 3 * 60_000;
+
+/**
+ * When the newest automatic refill admitted for this room is still settling,
+ * the time it stops being expected to land. Null when none is settling.
+ */
+export async function readHostedGroupSponsorshipRefillSettlesAt(input: {
+  beneficiaryMemberId: string;
+  now: Date;
+  prisma: HostedOnboardingReadClient;
+}): Promise<Date | null> {
+  const refill = await input.prisma.hostedUsageCreditPurchase.findFirst({
+    orderBy: { createdAt: "desc" },
+    select: { createdAt: true },
+    where: {
+      beneficiaryMemberId: input.beneficiaryMemberId,
+      createdAt: {
+        gt: new Date(input.now.getTime() - HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS),
+      },
+      groupSponsorshipChargeOrdinal: { gt: 0 },
+      status: {
+        in: [
+          HostedUsageCreditPurchaseStatus.created,
+          HostedUsageCreditPurchaseStatus.payment_pending,
+        ],
+      },
+    },
+  });
+  return refill
+    ? new Date(refill.createdAt.getTime() + HOSTED_GROUP_SPONSORSHIP_REFILL_SETTLE_MS)
+    : null;
+}
+
 export async function hasHostedGroupAutomaticRefillAvailable(input: {
   beneficiaryMemberId: string;
   now?: Date;
