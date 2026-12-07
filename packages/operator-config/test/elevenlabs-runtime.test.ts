@@ -209,7 +209,7 @@ test('music generation maps MURPH_MUSIC_SUBSCRIPTION_REQUIRED 403 to a non-retry
   const fetchImplementation = vi.fn(async () => Response.json({
     detail: {
       code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
-      message: 'Song generation requires a subscription.',
+      message: 'Untrusted upstream prose that must not be echoed.',
       status: 'subscription_required',
     },
   }, { status: 403 }))
@@ -226,6 +226,7 @@ test('music generation maps MURPH_MUSIC_SUBSCRIPTION_REQUIRED 403 to a non-retry
     context: {
       failureStage: 'http',
       providerErrorCode: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+      providerErrorMessage: expect.stringContaining('Starter text chat still works'),
       retryable: false,
       status: 403,
     },

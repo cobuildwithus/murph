@@ -910,6 +910,7 @@ function resolveHostedPhoneCallStore(
     reserve: async (input) => prisma.$transaction(async (tx) => {
       await lockHostedMemberRow(tx, input.data.memberId);
       await assertActiveHostedMemberAccessAllowed({
+        allowActiveThreadContainerParticipant: true,
         memberId: input.data.memberId,
         prisma: tx,
       });

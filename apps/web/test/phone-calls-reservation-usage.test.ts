@@ -15,6 +15,7 @@ const db = {
   hostedMember: { findUnique: vi.fn() },
   hostedPhoneCall: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn() },
   hostedThreadContainer: { findUnique: vi.fn() },
+  hostedThreadContainerParticipant: { findFirst: vi.fn() },
   hostedUsageCreditPurchase: { findFirst: vi.fn() },
 };
 const start = vi.fn();
@@ -46,6 +47,7 @@ beforeEach(() => {
   db.hostedThreadContainer.findUnique.mockResolvedValue({
     owner: { id: "owner_starter", billingStatus: "active", suspendedAt: null, billingRef: null },
   });
+  db.hostedThreadContainerParticipant.findFirst.mockResolvedValue(null);
   db.hostedUsageCreditPurchase.findFirst.mockResolvedValue(null);
 });
 
@@ -70,6 +72,42 @@ it.each([
 it.each(["direct_paid_member_plan", "family_sponsored_plan"] as const)("allows reservation for %s with usage capacity", async allowanceSource => {
   db.hostedMember.findUnique.mockResolvedValue({ billingStatus: "active", suspendedAt: null, threadContainer: null, accountGroupMemberships: [] });
   edge.usage.mockResolvedValue({ allowed: true, allowanceSource });
+  db.hostedPhoneCall.create.mockRejectedValue(new Error("synthetic reservation reached"));
+  await expect(createHostedPhoneCall(input)).rejects.toThrow("synthetic reservation reached");
+  expect(db.hostedPhoneCall.create).toHaveBeenCalledOnce();
+});
+
+it("allows a lapsed personal member spending remaining fulfilled paid credits", async () => {
+  edge.usage.mockResolvedValue({
+    allowed: true,
+    allowanceSource: "direct_starter",
+    creditOnly: true,
+  });
+  db.hostedUsageCreditPurchase.findFirst.mockResolvedValue({ id: "purchase_lapsed_paid" });
+  db.hostedPhoneCall.create.mockRejectedValue(new Error("synthetic reservation reached"));
+  await expect(createHostedPhoneCall(input)).rejects.toThrow("synthetic reservation reached");
+  expect(db.hostedPhoneCall.create).toHaveBeenCalledOnce();
+});
+
+it("admits a participant-backed group with a lapsed owner through paid-funding enforcement", async () => {
+  db.hostedMember.findUnique.mockResolvedValue({
+    accountGroupMemberships: [],
+    billingStatus: "not_started",
+    suspendedAt: null,
+    threadContainer: {
+      owner: { accountGroupMemberships: [], billingStatus: "canceled", suspendedAt: null },
+    },
+  });
+  db.hostedThreadContainerParticipant.findFirst.mockResolvedValue({ participantMemberId: "member_participant" });
+  edge.usage.mockResolvedValue({ allowed: true, allowanceSource: "thread_container" });
+
+  await expect(createHostedPhoneCall(input)).rejects.toMatchObject({
+    code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+    httpStatus: 403,
+  });
+  expect(db.hostedPhoneCall.create).not.toHaveBeenCalled();
+
+  db.hostedGroupSponsorshipAuthorization.findFirst.mockResolvedValue({ id: "sponsorship_active" });
   db.hostedPhoneCall.create.mockRejectedValue(new Error("synthetic reservation reached"));
   await expect(createHostedPhoneCall(input)).rejects.toThrow("synthetic reservation reached");
   expect(db.hostedPhoneCall.create).toHaveBeenCalledOnce();

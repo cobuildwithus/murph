@@ -98,20 +98,25 @@ or eligible Group signup flow before hosted image generation or editing,
 ElevenLabs music generation, outbound phone calls, or physical notes (including
 the complimentary first note). A saved card alone grants no paid-capability
 access. Ordinary text chat, ElevenLabs TTS voice memos, and hosted computer-use
-remain available within the existing Starter allowance. Active paid plans and
-Family sponsorship retain full access. Group image generation/editing, music
-generation, outbound phone calls, and physical notes require available usage
-plus one paid funding source: the group owner's own paid plan or active Family
-sponsorship (a group runs on its owner's account, so everyone in it shares that
-paid funding), an active group sponsorship authorization, or a fulfilled, paid
-usage-credit purchase for that group with credit remaining. A suspended owner,
-or one on Starter, a trial or lapsed billing, does not qualify. House allowance
-and ops-granted credit alone do not qualify. The shared paid-capability access
-check reads the owner, then at most one sponsorship and one purchase,
-sequentially, without changing ordinary text-chat usage admission.
+remain available within the existing Starter allowance. Active paid plans, Family sponsorship, and lapsed previously-paid personal
+accounts spending remaining fulfilled paid usage-credit purchases retain access
+(while lapsed accounts with only leftover Starter or ops grants stay denied).
+Group image generation/editing, music generation, outbound phone calls, and
+physical notes require available usage plus one paid funding source: the group
+owner's own paid plan or active Family sponsorship (a group runs on its owner's
+account, so everyone in it shares that paid funding), an active group
+sponsorship authorization, or a fulfilled, paid usage-credit purchase for that
+group with credit remaining (resolved on the game allowance beneficiary when a
+game room borrows another room's balance). A suspended owner, or one on Starter,
+a trial or lapsed billing, does not qualify. House allowance and ops-granted
+credit alone do not qualify. The shared paid-capability access check reads the
+owner, then at most one sponsorship and one purchase, sequentially, without
+changing ordinary text-chat usage admission.
 
 Web derives paid-capability permission from the canonical usage gate: denied
-usage stays denied; allowed direct Starter requires a subscription; groups also
+usage stays denied (except active paid accounts preserving their complimentary
+first physical note); allowed direct Starter requires a subscription unless the
+lapsed member is spending remaining fulfilled paid usage credits; groups also
 require the paid funding described above. Other allowed sources retain access.
 Subscription activation, cancellation, sponsorship, suspension, and exhaustion
 converge through those existing owners. There is no new Stripe read, card setup
@@ -139,12 +144,14 @@ HTTP 403) and new physical notes (`HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED`,
 HTTP 403) before any row creation or provider call, while keeping replays of
 already-created records idempotent.
 
-A denied image, song, phone-call, or physical-note attempt directs the member
-to normal subscription Settings (`https://www.withmurph.ai/settings#subscription`)
-and invites them to try again after subscribing. It never starts checkout or
-retries automatically, asks for payment details in chat, promises no charge, or
-claims the action completed. Existing subscription checkout owns its normal
-pricing, confirmation, activation, and retries.
+A denied personal image, song, phone-call, or physical-note attempt directs the
+member to normal subscription Settings
+(`https://www.withmurph.ai/settings#subscription`) and invites them to try again
+after subscribing; a denied unpaid group explains that paid group funding is
+required without steering non-owners to personal subscriptions. It never starts
+checkout or retries automatically, asks for payment details in chat, promises no
+charge, or claims the action completed. Existing subscription checkout owns its
+normal pricing, confirmation, activation, and retries.
 
 The existing operational alert cron also evaluates Starter abuse signals:
 10 enrolled accounts created in 15 minutes, or 3 accounts created in the past

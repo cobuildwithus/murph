@@ -390,6 +390,9 @@ async function requestElevenLabsAudio(input: {
   }
 }
 
+export const HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again. Starter text chat still works within its remaining allowance.'
+
 function createElevenLabsHttpFailureError(input: {
   diagnostics: ElevenLabsRequestDiagnostics
   operation: 'music' | 'speech'
@@ -418,8 +421,12 @@ function createElevenLabsHttpFailureError(input: {
   ) {
     return new VaultCliError(
       'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED',
-      'Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again. Starter text chat still works within its remaining allowance.',
-      { ...baseContext, retryable: false },
+      HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE,
+      {
+        ...baseContext,
+        providerErrorMessage: HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE,
+        retryable: false,
+      },
     )
   }
   return new VaultCliError(

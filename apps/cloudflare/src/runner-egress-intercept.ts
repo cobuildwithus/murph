@@ -3031,6 +3031,13 @@ async function checkHostedPaidMediaAccess(input: {
               message: "Image generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the image again.",
             } }, { status: 403 });
       }
+      if (
+        input.mediaKind === "music"
+        && result.allowed === false
+        && result.reason === "usage_unavailable"
+      ) {
+        return platformAiUsageDenied();
+      }
     }
   } catch {
     // An unavailable or old Web deployment cannot grant paid media access.
@@ -3083,20 +3090,13 @@ async function checkHostedElevenLabsMusicAccess(input: {
     input.providerRequest.kind === "music"
     && input.authorization.platformAiUsageAllowed !== false
   ) {
-    return checkHostedMusicGenerationAccess({
+    return checkHostedPaidMediaAccess({
       authorization: input.authorization,
       env: input.env,
+      mediaKind: "music",
     });
   }
   return null;
-}
-
-async function checkHostedMusicGenerationAccess(input: {
-  authorization: HostedProviderEgressAuthorization;
-  env: RunnerOutboundEnvironmentSource;
-  maxTimeoutMs?: number;
-}): Promise<Response | null> {
-  return checkHostedPaidMediaAccess({ ...input, mediaKind: "music" });
 }
 
 /** One native in-memory counter; failed forwarded requests remain spent. */

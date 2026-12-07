@@ -1002,6 +1002,64 @@ describe('assistant physical notes', () => {
     expect(payload.note).toContain('https://www.withmurph.ai/settings#subscription')
     expect(payload.note).toContain('require a subscription')
   })
+
+  it('reports group HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED with group funding guidance', async () => {
+    const vaultRoot = await createPhysicalNoteVault()
+    const send = vi.fn(async () => {
+      throw Object.assign(new Error('Physical notes require a subscription.'), {
+        code: 'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED',
+        retryable: false,
+        status: 403,
+      })
+    })
+
+    const result = await executeMurphDynamicToolRequest({
+      authorizeAcceptedMessageTarget: async (input) =>
+        input.messageRef === APPROVAL_INPUT_ID
+          ? {
+              participant: {
+                assistantInputId: APPROVAL_INPUT_ID,
+                senderHandle: '+14155550199',
+                source: 'linq' as const,
+              },
+              targetInputId: APPROVAL_INPUT_ID,
+            }
+          : null,
+      deliveryContextOrdinal: 0,
+      env: {},
+      fetchImpl: fetch,
+      hostedToolContext: createHostedToolContext({
+        conversationScope: 'group',
+        physicalNotes: { send },
+        privateImageUrlPublisher: {
+          publishPrivateImageUrl: async () => ({
+            expiresAt: '2027-08-01T00:00:00.000Z',
+            url: 'https://private-media.example.test/note',
+          }),
+        },
+      }),
+      nextUsageOrdinal: () => 1,
+      progressDelivery: null,
+      request: {
+        imageRef: IMAGE_REF,
+        imageSha256: IMAGE_SHA256,
+        kind: 'send-physical-note',
+        messageRef: APPROVAL_INPUT_ID,
+        recipient: RECIPIENT,
+      },
+      vaultRoot,
+    })
+
+    expect(result.rpcResult.success).toBe(false)
+    expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+    const payload = JSON.parse(result.rpcResult.contentItems[0]?.text ?? '{}') as {
+      note?: string
+      status?: string
+    }
+    expect(payload.status).toBe('permission_denied')
+    expect(payload.note).toContain('paid group funding')
+    expect(payload.note).not.toContain('Starter text chat')
+  })
 })
 
 async function createPhysicalNoteVault(): Promise<string> {
@@ -1015,6 +1073,7 @@ async function createPhysicalNoteVault(): Promise<string> {
 
 function createHostedToolContext(input: {
   acceptedInputIds?: readonly string[]
+  conversationScope?: 'direct' | 'group'
   physicalNotes: NonNullable<AssistantHostedToolContext['physicalNotes']>
   privateImageUrlPublisher:
     NonNullable<AssistantHostedToolContext['privateImageUrlPublisher']>
@@ -1026,7 +1085,7 @@ function createHostedToolContext(input: {
     currentUserActionScope: () => ({
       acceptedInputIds: [...(input.acceptedInputIds ?? [APPROVAL_INPUT_ID])],
       conversationId: 'conversation_physical_note',
-      conversationScope: 'direct',
+      conversationScope: input.conversationScope ?? 'direct',
       inboundMailboxItemIds: ['mailbox_physical_note'],
       originSessionId: 'session_physical_note',
       recipientKey: 'recipient_physical_note',

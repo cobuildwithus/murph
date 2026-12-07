@@ -157,10 +157,14 @@ export type HostedAiUsageGateDecision =
 
 export type HostedAiUsageGateDecisionWithSource =
   | (Extract<HostedAiUsageGateDecision, { allowed: true }> & {
+    allowanceBeneficiaryMemberId?: string;
     allowanceSource: HostedAiUsageAllowanceSourceKind;
+    creditOnly?: boolean;
   })
   | (Extract<HostedAiUsageGateDecision, { allowed: false }> & {
+    allowanceBeneficiaryMemberId?: string;
     allowanceSource: HostedAiUsageAllowanceSourceKind;
+    creditOnly?: boolean;
   });
 
 export interface HostedAiUsageGateSnapshot {
@@ -1783,7 +1787,7 @@ async function readHostedAiUsageGateForMember(input: {
     const beneficiaryMemberId = await readGameChatAllowanceBeneficiary({ memberId: input.memberId, now, prisma });
     if (beneficiaryMemberId && beneficiaryMemberId !== input.memberId) {
       const decision = await readHostedAiUsageGateForMember({ memberId: beneficiaryMemberId, now, prisma }, true);
-      return { ...decision, memberId: input.memberId };
+      return { ...decision, allowanceBeneficiaryMemberId: beneficiaryMemberId, memberId: input.memberId };
     }
   }
   const usageCreditProjection = normalizeHostedAiUsageCreditProjection(memberState);
@@ -1843,10 +1847,13 @@ async function readHostedAiUsageGateForMember(input: {
     ...usageCreditProjection,
   });
 
-  return buildHostedAiUsageGateDecision({
+  const decision = buildHostedAiUsageGateDecision({
     memberId: input.memberId,
     period,
   });
+  return allowanceAccess.creditOnly
+    ? { ...decision, creditOnly: true }
+    : decision;
 }
 
 /**

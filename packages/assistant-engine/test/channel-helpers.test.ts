@@ -974,6 +974,156 @@ describe('channel helper seams', () => {
     })
   })
 
+  it('uses group funding copy on Telegram group chats when song generation returns MURPH_MUSIC_SUBSCRIPTION_REQUIRED', async () => {
+    const sendTelegram = vi.fn().mockResolvedValue({
+      providerMessageId: 'telegram-group-subscription-notice',
+      target: 'telegram-group-chat',
+    })
+    const telegramFetch = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          detail: {
+            code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+            message: 'Song generation requires a subscription.',
+            status: 'subscription_required',
+          },
+        },
+        { status: 403 },
+      ),
+    )
+
+    await ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+      {
+        actorId: null,
+        bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-group-chat'),
+        explicitTarget: null,
+        idempotencyKey: 'telegram-group-song-sub-required',
+        identityId: null,
+        media: [
+          createVoiceMemoMedia({
+            filename: 'requested-song.mp3',
+            transcript: null,
+            transport: {
+              generation: {
+                durationMs: 18_000,
+                forceInstrumental: false,
+                kind: 'elevenlabs_music',
+                modelId: assistantVoiceMemoMusicModelId,
+                outputFormat: assistantVoiceMemoMusicOutputFormat,
+                prompt: 'A warm original song.',
+              },
+              kind: 'telegram_generation',
+            },
+          }),
+        ],
+        message: 'Here is your custom song!',
+        replyToMessageId: null,
+        threadIsDirect: false,
+      },
+      {
+        sendTelegram,
+        telegramVoiceMemoRuntime: {
+          env: {
+            ELEVENLABS_API_KEY: 'elevenlabs-key',
+            TELEGRAM_API_BASE_URL: 'https://telegram.test',
+            TELEGRAM_BOT_TOKEN: 'bot-token',
+          },
+          fetchImplementation: telegramFetch,
+        },
+      },
+    )
+
+    expect(sendTelegram).toHaveBeenCalledOnce()
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).toContain('paid group funding')
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).not.toContain('Starter text chat')
+  })
+
+  it.each([
+    [
+      '503 MURPH_MUSIC_ACCESS_UNAVAILABLE',
+      () =>
+        Response.json(
+          {
+            detail: {
+              code: 'MURPH_MUSIC_ACCESS_UNAVAILABLE',
+              message: 'Song generation access could not be confirmed.',
+              status: 'access_unavailable',
+            },
+          },
+          { status: 503 },
+        ),
+      true,
+    ],
+    [
+      '402 HOSTED_PLATFORM_AI_USAGE_DENIED',
+      () =>
+        Response.json(
+          {
+            error: {
+              code: 'HOSTED_PLATFORM_AI_USAGE_DENIED',
+              message: 'Platform AI usage is unavailable.',
+            },
+          },
+          { status: 402 },
+        ),
+      false,
+    ],
+  ] as const)(
+    'propagates %s without leaking optimistic Telegram song text',
+    async (_label, buildResponse, expectedRetryable) => {
+      const sendTelegram = vi.fn()
+      const telegramFetch = vi.fn<typeof fetch>(async () => buildResponse())
+
+      await expect(
+        ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+          {
+            actorId: null,
+            bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-chat'),
+            explicitTarget: null,
+            idempotencyKey: 'telegram-song-access-error',
+            identityId: null,
+            media: [
+              createVoiceMemoMedia({
+                filename: 'requested-song.mp3',
+                transcript: null,
+                transport: {
+                  generation: {
+                    durationMs: 18_000,
+                    forceInstrumental: false,
+                    kind: 'elevenlabs_music',
+                    modelId: assistantVoiceMemoMusicModelId,
+                    outputFormat: assistantVoiceMemoMusicOutputFormat,
+                    prompt: 'A warm original song.',
+                  },
+                  kind: 'telegram_generation',
+                },
+              }),
+            ],
+            message: 'Here is your custom song!',
+            replyToMessageId: null,
+          },
+          {
+            sendTelegram,
+            telegramVoiceMemoRuntime: {
+              env: {
+                ELEVENLABS_API_KEY: 'elevenlabs-key',
+                TELEGRAM_API_BASE_URL: 'https://telegram.test',
+                TELEGRAM_BOT_TOKEN: 'bot-token',
+              },
+              fetchImplementation: telegramFetch,
+            },
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'ELEVENLABS_API_REQUEST_FAILED',
+        context: {
+          retryable: expectedRetryable,
+        },
+      })
+      expect(sendTelegram).not.toHaveBeenCalled()
+    },
+  )
+
   it('falls back to the voice transcript after Telegram accepts text but rejects audio', async () => {
     const sendTelegram = vi.fn()
       .mockResolvedValueOnce({

@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { assistantVoiceOptions, resolveAssistantVoiceOptionElevenLabsVoiceId } from '@murphai/contracts'
 import { generateElevenLabsVoiceMemoAudio } from '@murphai/operator-config/elevenlabs-runtime'
-import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
+import {
+  describeVaultCliFailure,
+  VaultCliError,
+} from '@murphai/operator-config/vault-cli-errors'
 
 import {
   createVoiceMemoToolRuntimeFromEnv,
@@ -621,4 +624,72 @@ describe('executeGenerateSongTool', () => {
     expect(result.rpcText).toContain('https://www.withmurph.ai/settings#subscription')
     expect(result.rpcText).not.toContain('upload failed')
   })
+
+  it.each(['direct', 'group'] as const)(
+    'maps typed Linq generation_failed MURPH_MUSIC_SUBSCRIPTION_REQUIRED results to authority_rejected (%s)',
+    async (conversationScope) => {
+      let capturedError: unknown = null
+      try {
+        await generateElevenLabsVoiceMemoAudio({
+          apiKey: 'elevenlabs-key',
+          fetchImplementation: async () =>
+            Response.json(
+              {
+                detail: {
+                  code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+                  message: 'Untrusted wire prose',
+                  status: 'subscription_required',
+                },
+              },
+              { status: 403 },
+            ),
+          generation: {
+            durationMs: 15_000,
+            forceInstrumental: false,
+            kind: 'elevenlabs_music',
+            modelId: 'music_v2_5',
+            outputFormat: 'mp3_48000_192',
+            prompt: 'A bright morning walk theme.',
+          },
+        })
+      } catch (error) {
+        capturedError = error
+      }
+      const generateAndUpload = vi.fn<LinqVoiceMemoRuntime['generateAndUpload']>(
+        async () => ({
+          failure: {
+            detail: describeVaultCliFailure(capturedError),
+            kind: 'generation_failed',
+          },
+          ok: false,
+        }),
+      )
+      const runtime = createLinqRuntime(generateAndUpload, {
+        modelId: null,
+        voiceId: null,
+      })
+
+      const result = await executeGenerateSongTool({
+        args: {
+          durationSeconds: 15,
+          instrumental: false,
+          prompt: 'A bright morning walk theme.',
+        },
+        conversationScope,
+        runtime,
+      })
+
+      expect(result.rpcSuccess).toBe(false)
+      expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+      expect(result.rpcText).not.toContain('Untrusted wire prose')
+      expect(result.rpcText).not.toContain('song generation failed:')
+      if (conversationScope === 'group') {
+        expect(result.rpcText).toContain('paid group funding')
+        expect(result.rpcText).not.toContain('Starter text chat')
+      } else {
+        expect(result.rpcText).toContain('https://www.withmurph.ai/settings#subscription')
+        expect(result.rpcText).toContain('Starter text chat still works')
+      }
+    },
+  )
 })

@@ -131,6 +131,7 @@ const TELEGRAM_CHANNEL_ADAPTER = createAssistantChannelAdapter({
         media,
         message,
         replyToMessageId,
+        threadIsDirect,
       })
     }
     if (hasImageMedia(media)) {
@@ -272,6 +273,7 @@ async function sendTelegramVoiceMemoDelivery(input: {
   media: readonly AssistantResponseMedia[]
   message: string
   replyToMessageId?: string | null
+  threadIsDirect?: boolean | null
 }): Promise<{
   cleanupTargetAliases?: string[] | null
   providerMessageId?: string | null
@@ -325,6 +327,7 @@ async function sendTelegramVoiceMemoDelivery(input: {
       fallbackText,
       idempotencyKey: input.idempotencyKey ?? null,
       text,
+      threadIsDirect: input.threadIsDirect ?? null,
     })
     if (!fallback) {
       throw error
@@ -474,19 +477,34 @@ async function sendTelegramTextDelivery(input: {
       )
 }
 
+const TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation in a group requires paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+
 function resolveTelegramVoiceMemoPreparationFallback(input: {
   error: unknown
   fallbackText: string | null
   idempotencyKey: string | null
   text: string | null
+  threadIsDirect?: boolean | null
 }): { idempotencyKey: string | null; message: string } | null {
-  if (
-    input.error instanceof VaultCliError &&
-    input.error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED'
-  ) {
-    return {
-      idempotencyKey: input.idempotencyKey,
-      message: input.error.message,
+  if (input.error instanceof VaultCliError) {
+    if (input.error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED') {
+      return {
+        idempotencyKey: input.idempotencyKey,
+        message:
+          input.threadIsDirect === false
+            ? TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE
+            : input.error.message,
+      }
+    }
+    if (
+      input.error.context?.providerErrorCode === 'MURPH_MUSIC_ACCESS_UNAVAILABLE' ||
+      (
+        input.error.context?.operation === 'music' &&
+        input.error.context?.status === 402
+      )
+    ) {
+      return null
     }
   }
   const message = input.fallbackText

@@ -2862,7 +2862,7 @@ async function executeSendPhysicalNoteDynamicTool(
           JSON.stringify({
             costUsdMicros: result.costUsdMicros,
             note:
-              'The complimentary note was already used and this conversation does not currently have enough Murph time for the configured print-and-mail cost.',
+              'This conversation does not currently have enough Murph time available for the configured print-and-mail cost.',
             status: result.status,
           }),
           'limit_reached',
@@ -2901,7 +2901,10 @@ async function executeSendPhysicalNoteDynamicTool(
         )
     }
   } catch (error) {
-    return buildPhysicalNoteSendExceptionResult(error)
+    return buildPhysicalNoteSendExceptionResult(
+      error,
+      readHostedToolConversationScope(hostedToolContext),
+    )
   }
 }
 
@@ -3031,7 +3034,11 @@ async function executeCreatePhoneCallDynamicTool(
       phoneCallStartFailureReason(result.status),
     )
   } catch (error) {
-    return buildCreatePhoneCallExceptionResult(error, scheduledScope)
+    return buildCreatePhoneCallExceptionResult(
+      error,
+      scheduledScope,
+      readHostedToolConversationScope(hostedToolContext),
+    )
   }
 }
 
@@ -7603,6 +7610,8 @@ const HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED_CODE =
   'HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED'
 const HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE =
   'HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED'
+const HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_USAGE_REQUIRED'
 const HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE =
   'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED'
 
@@ -7616,35 +7625,43 @@ function isHostedGroupPhoneCallRequesterActivationRequiredError(
   return code === HOSTED_GROUP_PHONE_CALL_REQUESTER_ACTIVATION_REQUIRED_CODE
 }
 
-function isHostedPhoneCallSubscriptionRequiredError(
-  error: unknown,
-): boolean {
-  if (!error || typeof error !== 'object') {
-    return false
-  }
-  const code = (error as { code?: unknown }).code
-  return code === HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE
+function readHostedToolConversationScope(
+  hostedToolContext: AssistantHostedToolContext | null | undefined,
+): AssistantConversationScope {
+  return hostedToolContext?.currentUserActionScope?.()?.conversationScope ?? 'direct'
 }
 
-function isHostedPhysicalNoteSubscriptionRequiredError(
-  error: unknown,
-): boolean {
+function readHostedErrorCode(error: unknown): unknown {
   if (!error || typeof error !== 'object') {
-    return false
+    return undefined
   }
-  const code = (error as { code?: unknown }).code
-  return code === HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE
+  return (error as { code?: unknown }).code
+}
+
+function isHostedPhoneCallSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function isHostedPhoneCallUsageRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE
+}
+
+function isHostedPhysicalNoteSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE
 }
 
 function buildPhysicalNoteSendExceptionResult(
   error: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
 ): MurphDynamicToolExecutionResult {
   if (isHostedPhysicalNoteSubscriptionRequiredError(error)) {
     return toolTextResult(
       false,
       JSON.stringify({
         note:
-          'Physical notes require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask to send the note again. Starter text chat still works within its remaining allowance.',
+          conversationScope === 'group'
+            ? 'Physical notes in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+            : 'Physical notes require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask to send the note again. Starter text chat still works within its remaining allowance.',
         status: 'permission_denied',
       }),
       'authority_rejected',
@@ -7664,6 +7681,7 @@ function buildPhysicalNoteSendExceptionResult(
 function buildCreatePhoneCallExceptionResult(
   error: unknown,
   scheduledScope: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
 ): MurphDynamicToolExecutionResult {
   if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
     return toolTextResult(
@@ -7675,10 +7693,17 @@ function buildCreatePhoneCallExceptionResult(
   if (isHostedPhoneCallSubscriptionRequiredError(error)) {
     return toolTextResult(
       false,
-      scheduledScope
-        ? 'No phone call was started for this scheduled occurrence because phone calls require a subscription. Nothing retries on its own. Tell the requester to start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription and reschedule the call.'
-        : 'Phone calls require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the call again. Starter text chat still works within its remaining allowance.',
+      formatPhoneCallSubscriptionRequiredMessage(scheduledScope, conversationScope),
       'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallUsageRequiredError(error)) {
+    return toolTextResult(
+      false,
+      scheduledScope
+        ? 'No phone call was started for this scheduled occurrence because this conversation does not currently have available Murph time. Nothing retries on its own. Tell the requester the call did not happen and ask them to try again once more Murph time is available.'
+        : 'No phone call was started because this conversation does not currently have available Murph time.',
+      'limit_reached',
     )
   }
   if (scheduledScope) {
@@ -7703,6 +7728,20 @@ function buildCreatePhoneCallExceptionResult(
     )
   }
   return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+}
+
+function formatPhoneCallSubscriptionRequiredMessage(
+  scheduledScope: unknown,
+  conversationScope: AssistantConversationScope,
+): string {
+  if (conversationScope === 'group') {
+    return scheduledScope
+      ? 'No phone call was started for this scheduled occurrence because phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Nothing retries on its own.'
+      : 'Phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+  }
+  return scheduledScope
+    ? 'No phone call was started for this scheduled occurrence because phone calls require a subscription. Nothing retries on its own. Tell the requester to start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription and reschedule the call.'
+    : 'Phone calls require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the call again. Starter text chat still works within its remaining allowance.'
 }
 
 function isHostedAssistantNotificationRouteRequiredError(
@@ -9016,6 +9055,7 @@ async function executeSongToolRequest(input: ExecuteMurphDynamicToolRequestInput
   return await executeGenerateSongDynamicTool({
     abortSignal: input.abortSignal ?? null,
     args: input.request.args,
+    conversationScope: readHostedToolConversationScope(input.hostedToolContext),
     currentResponseMedia: input.currentResponseMedia ?? [],
     recordPhaseTiming: input.voiceMemoPhaseTimingRecorder ?? null,
     voiceMemoRuntime: input.voiceMemoRuntime ?? null,

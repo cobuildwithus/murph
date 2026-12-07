@@ -183,6 +183,7 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
       return { kind: "existing" as const, row: existing };
     }
     const access = await readHostedPaidCapabilityAccess({
+      allowExhaustedUsage: true,
       memberId: input.memberId,
       prisma: tx,
     });
@@ -210,7 +211,10 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
     // Product access alone never pays for mail: a lapsed member needs usage
     // even for the complimentary note.
     if (!complimentary || !runtimeAccess) {
-      if (access.gate.remainingUsdMicros < config.costUsdMicros) {
+      if (
+        !access.gate.allowed
+        || access.gate.remainingUsdMicros < config.costUsdMicros
+      ) {
         return {
           kind: "insufficient" as const,
           costUsdMicros: config.costUsdMicros,
@@ -1173,7 +1177,7 @@ async function assertHostedPhysicalNoteMemberAccess(input: {
   memberId: string;
   prisma: Prisma.TransactionClient;
 }): Promise<boolean> {
-  if (await readStrictHostedMemberAccess(input)) return true;
+  if (await readStrictHostedMemberAccess({ ...input, includeGames: false })) return true;
   await assertActiveHostedMemberAccessAllowed(input);
   return false;
 }
