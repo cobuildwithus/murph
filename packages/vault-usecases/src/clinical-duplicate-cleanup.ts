@@ -1942,6 +1942,13 @@ function recheckEligibleRun(
   state: Awaited<ReturnType<typeof collectCleanupVaultState>>,
 ): ClinicalDuplicateRecheckReason | null {
   if (state.globalUnreadable) return "unreadable_runtime_state";
+  // A batch directory added to the run after classification would be orphaned by the delete.
+  const currentDirs = state.runs
+    .find((group) => group.connectionId === run.connectionId && group.runId === run.runId)
+    ?.batches.map((batch) => batch.directory);
+  if (!currentDirs || !isDeepStrictEqual([...currentDirs].sort(), [...run.batchDirs].sort())) {
+    return "invalid_run_shape";
+  }
   const shard = state.receiptState.shardsByRunRef.get(run.runRef);
   if (!validateVerifiedRunReceipt(run, shard)) {
     return shard?.hasDurableEffects ? "durable_effects" : "missing_or_invalid_receipt";

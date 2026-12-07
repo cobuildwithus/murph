@@ -1325,7 +1325,16 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
     expect(keeperArtifactReads).toEqual([]);
     await rm(path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment"), { recursive: true, force: true });
 
-    // 3. A mutated candidate page preimage is caught before onCommitStart with 0 keeper reads.
+    // 3. A batch directory added to gen 2 after classification changes the run's shape.
+    const gen2LastDir = verifiedGen2.batchDirs[verifiedGen2.batchDirs.length - 1]!;
+    const addedDir = gen2LastDir.replace(/-batch-\d+$/u, "-batch-99");
+    await cp(path.join(vaultRoot, gen2LastDir), path.join(vaultRoot, addedDir), { recursive: true });
+    expect(await recheckClinicalDuplicateRunsUnderLocks({ vaultRoot, classification })).toEqual(
+      new Map([[verifiedGen2.runRef, "invalid_run_shape"]]),
+    );
+    await rm(path.join(vaultRoot, addedDir), { recursive: true, force: true });
+
+    // 4. A mutated candidate page preimage is caught before onCommitStart with 0 keeper reads.
     const gen2PageRel = Object.keys(verifiedGen2.expectedSha256ByPath).find((rel) => rel.endsWith("/page-0001.json"))!;
     const gen2PageAbs = path.join(vaultRoot, gen2PageRel);
     const originalPageBytes = await readFile(gen2PageAbs);
@@ -1345,7 +1354,7 @@ describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck"
     expect(keeperArtifactReads).toEqual([]);
     await writeFile(gen2PageAbs, originalPageBytes);
 
-    // 4. Retiring both gen 2 and gen 3 from this pass's classification succeeds with 0 keeper page/attachment reads.
+    // 5. Retiring both gen 2 and gen 3 from this pass's classification succeeds with 0 keeper page/attachment reads.
     trackKeeperReads();
     const res2 = await executeClinicalDuplicateRunCleanup({
       vaultRoot,

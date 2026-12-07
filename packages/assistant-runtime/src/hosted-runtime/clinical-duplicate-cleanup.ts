@@ -432,6 +432,8 @@ async function writeCompletionMarker(vaultRoot: string, cutoffIso: string): Prom
 
 interface CleanupPassProgress {
   publishingPreCleanupSnapshot: boolean;
+  /** Set from a delete's commit start until it returns; any error meanwhile leaves its outcome unknown. */
+  destructiveCommitInFlight: boolean;
   preCleanupSnapshotPublished: boolean;
   deletedRuns: number;
 }
@@ -475,6 +477,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
   const now = input.now ?? Date.now;
   const progress: CleanupPassProgress = {
     publishingPreCleanupSnapshot: false,
+    destructiveCommitInFlight: false,
     preCleanupSnapshotPublished: false,
     deletedRuns: 0,
   };
@@ -529,36 +532,61 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       progress,
     });
   } catch (error) {
-    if (
-      isFatalClinicalCleanupError(error)
-      || isCheckpointWakeInterruptionError(error)
-      || input.signal?.aborted === true
-      || progress.publishingPreCleanupSnapshot
-    ) {
-      throw error;
-    }
-    if (error instanceof ClinicalDuplicateCleanupYieldedError) {
-      return { status: "yielded" };
-    }
-    const { errorName, errorCode } = readSafeErrorNameAndCode(error);
-    if (mode !== "off") {
-      emitNonFatalCleanupErrorLog({
-        userId: input.userId,
-        mode,
-        errorName,
-        errorCode,
-        deletedRuns: progress.deletedRuns,
-      });
-      await writeAttemptMarkerBestEffort(input.vaultRoot, now());
-    }
-    return {
-      status: "failed_non_fatal",
-      preCleanupSnapshotPublished: progress.preCleanupSnapshotPublished,
-      deletedRuns: progress.deletedRuns,
+    return await settleCleanupPassError({ error, input, mode, now, progress });
+  }
+}
+
+/**
+ * The one place a pass's error is classified: fatal while a destructive commit is in flight,
+ * rethrown for runtime aborts, wake interruptions and pre-cleanup snapshot failures, a quiet
+ * skip for a yield, and otherwise logged and backed off without failing the checkpoint.
+ */
+async function settleCleanupPassError(params: {
+  error: unknown;
+  input: RunHostedClinicalDuplicateCleanupInput;
+  mode: HostedClinicalDuplicateCleanupMode;
+  now: () => number;
+  progress: CleanupPassProgress;
+}): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "yielded" | "failed_non_fatal" }>> {
+  const { error, input, mode, now, progress } = params;
+  // Decided here, outside the lock scope, so a lock-release error cannot hide an in-flight commit.
+  if (progress.destructiveCommitInFlight) {
+    await input.onFatalBeforeThrow?.();
+    if (error instanceof HostedCanonicalWriteOutcomeUnknownError) throw error;
+    throw new HostedClinicalDuplicateCleanupFatalError(
+      "Hosted clinical duplicate raw cleanup failed after destructive commit started.",
+      { cause: error },
+    );
+  }
+  if (
+    isFatalClinicalCleanupError(error)
+    || isCheckpointWakeInterruptionError(error)
+    || input.signal?.aborted === true
+    || progress.publishingPreCleanupSnapshot
+  ) {
+    throw error;
+  }
+  if (error instanceof ClinicalDuplicateCleanupYieldedError) {
+    return { status: "yielded" };
+  }
+  const { errorName, errorCode } = readSafeErrorNameAndCode(error);
+  if (mode !== "off") {
+    emitNonFatalCleanupErrorLog({
+      userId: input.userId,
+      mode,
       errorName,
       errorCode,
-    };
+      deletedRuns: progress.deletedRuns,
+    });
+    await writeAttemptMarkerBestEffort(input.vaultRoot, now());
   }
+  return {
+    status: "failed_non_fatal",
+    preCleanupSnapshotPublished: progress.preCleanupSnapshotPublished,
+    deletedRuns: progress.deletedRuns,
+    errorName,
+    errorCode,
+  };
 }
 
 async function finishZeroEligibleApplyPass(params: {
@@ -612,30 +640,20 @@ async function executeOneEligibleRun(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   runExecutor: typeof executeClinicalDuplicateRunCleanup;
   run: ClinicalDuplicateCleanupClassification["eligibleRuns"][number];
+  progress: CleanupPassProgress;
 }): Promise<{ deletedFileCount: number; deletedByteCount: number }> {
-  const { input, runExecutor, run } = params;
-  let commitStarted = false;
-  try {
-    return await input.persistCanonicalCleanupRun(() =>
-      runExecutor({
-        vaultRoot: input.vaultRoot,
-        run,
-        onCommitStart: () => {
-          commitStarted = true;
-        },
-      }),
-    );
-  } catch (error) {
-    if (commitStarted) {
-      await input.onFatalBeforeThrow?.();
-      if (error instanceof HostedCanonicalWriteOutcomeUnknownError) throw error;
-      throw new HostedClinicalDuplicateCleanupFatalError(
-        "Hosted clinical duplicate raw cleanup failed after destructive commit started.",
-        { cause: error },
-      );
-    }
-    throw error;
-  }
+  const { input, runExecutor, run, progress } = params;
+  const deleted = await input.persistCanonicalCleanupRun(() =>
+    runExecutor({
+      vaultRoot: input.vaultRoot,
+      run,
+      onCommitStart: () => {
+        progress.destructiveCommitInFlight = true;
+      },
+    }),
+  );
+  progress.destructiveCommitInFlight = false;
+  return deleted;
 }
 
 async function applyEligibleClinicalDuplicateRuns(params: {
@@ -683,7 +701,7 @@ async function applyEligibleClinicalDuplicateRuns(params: {
         stoppedEarly = true;
         break;
       }
-      const deleted = await executeOneEligibleRun({ input, runExecutor, run });
+      const deleted = await executeOneEligibleRun({ input, runExecutor, run, progress });
       progress.deletedRuns += 1;
       deletedFiles += deleted.deletedFileCount;
       deletedBytes += deleted.deletedByteCount;

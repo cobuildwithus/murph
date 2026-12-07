@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -553,6 +553,41 @@ describe("hosted runtime clinical duplicate raw cleanup — ReviewGPT P1 restore
     ).rejects.toBe(unknownErr);
     expect(fatalCalled).toBe(true);
     expect(isFatalClinicalCleanupError(unknownErr)).toBe(true);
+  });
+
+  it("stays fatal when releasing the cleanup locks fails after a destructive commit started", async () => {
+    const vaultRoot = await createTempDir("murph-lock-release-");
+    await seedThreeGenerationVault(vaultRoot);
+    const locksDir = path.join(vaultRoot, ".runtime/locks");
+    let fatalCalls = 0;
+    try {
+      await expect(
+        runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+          vaultRoot,
+          userId: "member_synthetic_lock_release",
+          mode: "apply",
+          idleCheckpointTrigger: "idle_window",
+          runtimeOwnerHandoffRequested: false,
+          canonicalWriteReceiptRecoveryFailed: false,
+          publishPreCleanupSnapshot: async () => {},
+          persistCanonicalCleanupRun: async (write) => await write(),
+          onFatalBeforeThrow: async () => {
+            fatalCalls += 1;
+          },
+          executeRunCleanup: async (input) => {
+            input.onCommitStart?.();
+            // The next lock release (a directory rename) fails with EACCES.
+            await chmod(locksDir, 0o555);
+            throw new Error("synthetic fault after commit start");
+          },
+        }),
+      ).rejects.toBeInstanceOf(HostedClinicalDuplicateCleanupFatalError);
+    } finally {
+      await chmod(locksDir, 0o755);
+    }
+    expect(fatalCalls).toBe(1);
+    await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot))).rejects.toThrow();
+    await expect(stat(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot))).rejects.toThrow();
   });
 
   it("replays a committed cleanup delete_if_match receipt onto a pre-commit vault and sweeps leftover empty batch dirs", async () => {
