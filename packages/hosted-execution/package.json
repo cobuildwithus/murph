@@ -20,9 +20,9 @@
       "types": "./dist/auth.d.ts",
       "default": "./dist/auth.js"
     },
-    "./stripe-webhook-events": {
-      "types": "./dist/stripe-webhook-events.d.ts",
-      "default": "./dist/stripe-webhook-events.js"
+    "./provider-webhook-events": {
+      "types": "./dist/provider-webhook-events.d.ts",
+      "default": "./dist/provider-webhook-events.js"
     },
     "./runtime-owner": {
       "types": "./dist/runtime-owner.d.ts",

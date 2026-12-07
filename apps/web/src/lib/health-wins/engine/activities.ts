@@ -5,7 +5,9 @@ import { isMetric, metricInfo } from "./metrics";
 import { cardDateKey, cardText, dayNumber, formatDuration, formatHealthWinDistance, formatNumber, formatWinDate, formatWinMonthPeriod, isDate, kmFromMiles } from "./shared";
 import type { Candidate, CardSpec, Experiment, Game, GameStreakDay, HealthWinsInput, Metric, Session, SessionType } from "./types";
 
-type ExperimentBar = { label: "Before" | "During"; start: string; end: string; mean: number };
+type ExperimentBar = Experiment["baseline"] & { label: "Before" | "During"; mean: number };
+// Each group has room for 30 dots, even when its mean covers a longer window.
+const MAX_EXPERIMENT_DOTS = 30;
 type TimeRung = { id: string; name: string; seconds: number };
 type SkylineLandmark = { id: string; name: string; height: number; heightUnit: "ft" | "m" };
 type GameStreak = NonNullable<Game["bestStreak"]>;
@@ -64,6 +66,10 @@ const sessionNames: Record<SessionType, { plural: string; activity: string }> = 
 
 function validWindow(window: Experiment["intervention"]): boolean {
   return isDate(window.start) && isDate(window.end) && window.start <= window.end;
+}
+
+function experimentBar(label: ExperimentBar["label"], { start, end, values }: Experiment["baseline"], mean: number): ExperimentBar {
+  return { label, start, end, mean, ...(values?.length && { values: values.slice(-MAX_EXPERIMENT_DOTS) }) };
 }
 
 function experimentHeadline(experiment: Experiment, runningBlock: boolean) {
@@ -146,8 +152,8 @@ function experimentCandidates(inputs: readonly Experiment[], today: string): Can
           type: "two_bars", barWidth: "thin", metric, label: outcome.label,
           unit, expectedDirection, adherence: { done: adherence.done, target: adherence.target },
           series: [
-            { label: "Before", start: baseline.start, end: baseline.end, mean: baselineMean },
-            { label: "During", start: intervention.start, end: intervention.end, mean: interventionMean },
+            experimentBar("Before", baseline, baselineMean),
+            experimentBar("During", intervention, interventionMean),
           ],
           ...(overlap ? { overlap } : {}),
         },

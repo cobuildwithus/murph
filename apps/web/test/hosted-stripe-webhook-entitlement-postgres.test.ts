@@ -49,7 +49,7 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", async () => {
 // before the replacement is installed, leaking a real Temporal call into proof.
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
   signalHostedMailboxAppendRuntime: activationWakeBoundary.signal,
-  signalHostedRuntimeRecheckRuntime: runtimeRecheckBoundary.signal,
+  signalHostedAllowanceRuntimeRecheck: runtimeRecheckBoundary.signal,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/family-plan", async () => {

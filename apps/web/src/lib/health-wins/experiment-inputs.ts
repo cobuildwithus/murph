@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { experimentRunPlanSchema, isStrictIsoDate, type ExperimentOutcome, type ExperimentRunPlan } from "@murphai/contracts";
+import {
+  experimentRunPlanSchema, isStrictIsoDate, type ExperimentOutcome, type ExperimentOutcomeMetricPoint, type ExperimentRunPlan,
+} from "@murphai/contracts";
 import { normalizeMetricValue } from "@murphai/health-metrics";
 import {
   resolveExperimentAdherenceRollupTarget, resolveExperimentAdherenceTargets, resolveExperimentMetricIdentity, type BrowserVaultEntity,
@@ -66,6 +68,16 @@ function usesActivitySessions(outcome: ExperimentOutcome, runPlan: ExperimentRun
   return target?.evidence.kind === "linkedEventCount" && target.evidence.eventKind === "activity_session";
 }
 
+function nightlyValues(points: readonly ExperimentOutcomeMetricPoint[] | undefined, phase: ExperimentOutcomeMetricPoint["phase"],
+  metricKey: string, start: string, end: string) {
+  const nights = points?.filter(point => point.phase === phase);
+  // An anchored measurement can contribute to the mean outside the displayed run dates.
+  if (!nights?.length || nights.some(point => point.date < start || point.date > end)) return undefined;
+  const values = nights.sort((a, b) => a.date.localeCompare(b.date))
+    .map(({ unit, value }) => normalizeMetricValue({ metricKey, unit, value }).canonicalValue);
+  return values.every(value => value !== null) ? values : undefined;
+}
+
 function cardsFromOutcome(outcome: ExperimentOutcome, today: string, runPlan: ExperimentRunPlan, loggedSessions: number | null): Experiment[] {
   const title = publicTitle(outcome, runPlan);
   const { baselineStart, baselineEnd, interventionStart, interventionEnd } = outcome.windows;
@@ -86,8 +98,11 @@ function cardsFromOutcome(outcome: ExperimentOutcome, today: string, runPlan: Ex
     const baselineMean = normalizeMetricValue({ metricKey: key, unit: before.unit, value: before.mean }).canonicalValue;
     const interventionMean = normalizeMetricValue({ metricKey: key, unit: during.unit, value: during.mean }).canonicalValue;
     if (baselineMean === null || interventionMean === null) return [];
-    return [{ slug, title, metric, baseline: { start: baselineStart, end: baselineEnd },
-      intervention: { start: interventionStart, end: interventionEnd }, baselineMean, interventionMean,
+    return [{ slug, title, metric, baselineMean, interventionMean,
+      baseline: { start: baselineStart, end: baselineEnd,
+        values: nightlyValues(result.points, "baseline", key, baselineStart, baselineEnd) },
+      intervention: { start: interventionStart, end: interventionEnd,
+        values: nightlyValues(result.points, "intervention", key, interventionStart, interventionEnd) },
       expectedDirection: result.expectedDirection, adherence: { done, target: targetSessions } }];
   });
 }

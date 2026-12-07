@@ -94,11 +94,17 @@ export interface LabDraw {
   referenceRange?: { low?: number; high?: number };
 }
 
+interface ExperimentWindow {
+  start: string;
+  end: string;
+  values?: readonly number[];
+}
+
 export interface Experiment {
   slug: string;
   title: string;
-  baseline: { start: string; end: string };
-  intervention: { start: string; end: string };
+  baseline: ExperimentWindow;
+  intervention: ExperimentWindow;
   metric: Metric;
   baselineMean: number;
   interventionMean: number;

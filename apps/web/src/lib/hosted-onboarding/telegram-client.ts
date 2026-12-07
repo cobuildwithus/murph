@@ -42,11 +42,13 @@ function requireHostedTelegramBotToken(): string {
  */
 export async function callHostedTelegramApi(input: {
   body: unknown;
+  /** Defaults to the deployment's TELEGRAM_BOT_TOKEN. */
+  botToken?: string;
   method: string;
   readJson?: boolean;
   signal?: AbortSignal;
 }): Promise<unknown | null> {
-  const token = requireHostedTelegramBotToken();
+  const token = input.botToken ?? requireHostedTelegramBotToken();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), HOSTED_TELEGRAM_REQUEST_TIMEOUT_MS);
   const onAbort = () => controller.abort();

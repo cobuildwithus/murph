@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { GameSchedule } from "../src/lib/game/contract";
 import type { PacedPin } from "../src/lib/health-time/types";
+import { GET as estimateRun } from "../app/api/game/v1/health/time/run-estimate/route";
 import { POST } from "../app/api/game/v1/health/time/quote/route";
 import { catalogVersion, taskChoices } from "../src/lib/health-time/task-decision";
 import { GET } from "../app/api/game/v1/health/time/route";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 
-const { requireAuth, current, consent, consume, read, published, fresh, games, provider, cache } = vi.hoisted(() => ({
+const { requireAuth, current, consent, consume, read, published, fresh, games, provider, profile, cache } = vi.hoisted(() => ({
   requireAuth: vi.fn(), current: vi.fn(), consent: vi.fn(), consume: vi.fn(), read: vi.fn(),
-  published: vi.fn(), fresh: vi.fn(), games: vi.fn(), provider: vi.fn(),
+  published: vi.fn(), fresh: vi.fn(), games: vi.fn(), provider: vi.fn(), profile: vi.fn(),
   cache: { findMany: vi.fn(), createMany: vi.fn(), findUnique: vi.fn() },
 }));
 vi.mock("openai", () => ({ default: class { decisions = { create: provider }; } }));
@@ -20,7 +21,7 @@ vi.mock("../src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberA
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: consent }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
-  $queryRaw: games, healthTimeTaskDecision: cache,
+  $queryRaw: games, healthTimeTaskDecision: cache, gameProfile: { findUnique: profile },
   $transaction: (work: (tx: object) => unknown) => work({}), healthTimeEntry: { findMany: read, findFirst: vi.fn().mockResolvedValue(null) },
 }) }));
 
@@ -98,6 +99,63 @@ function setupWeek(schedule: { lift?: number } = { lift: 4 }, overrides: Partial
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v1");
   cache.findMany.mockResolvedValue([]);
 }
+
+const runRequest = new Request(req.url + "/run-estimate");
+
+it("requires authentication and the health switch before reading a run estimate", async () => {
+  requireAuth.mockRejectedValueOnce(hostedOnboardingError({ httpStatus: 401, code: "AUTH_REQUIRED", message: "Sign in." }));
+  expect((await estimateRun(runRequest)).status).toBe(401);
+  vi.stubEnv("MURPH_GAME_ENABLED", "false");
+  const disabled = await estimateRun(runRequest);
+  expect(disabled.status).toBe(404);
+  expect(disabled.headers.get("Cache-Control")).toBe("private, no-store");
+  expect(published).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it.each(["unopened", "restricted", "stale", "sealed"])("returns null run points when the week is %s", async reason => {
+  setupWeek();
+  if (reason === "unopened") read.mockResolvedValue([]);
+  if (reason === "restricted") published.mockResolvedValue({ eligible: true, asOf: day, timeZone: "UTC", dates: [] });
+  if (reason === "sealed") {
+    const seal = { kind: "week_seal", weekStart: day, standard: [0, 0, 0], modelVersion: "fixture", catalogVersion,
+      settlement: { version: 3, state: {} } };
+    read.mockResolvedValue([...(await read()), { kind: seal.kind, day: new Date("2032-05-09"), sequence: 2, receiptEncrypted: JSON.stringify(seal) }]);
+  }
+  if (reason === "stale") fresh.mockResolvedValue(false);
+  const response = await estimateRun(runRequest);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ points: null });
+  expect(provider).not.toHaveBeenCalled();
+  expect(consume).not.toHaveBeenCalled();
+  expect(consent).toHaveBeenCalledTimes(2);
+});
+
+it("routes a run start to Sunday until the adjacent pin's local Monday begins", async () => {
+  setupWeek({}, { zone: "America/Los_Angeles" });
+  const mondayRows = await read();
+  const sunday = "2032-05-02", prior = "2032-04-26";
+  const receipt = JSON.parse(mondayRows[0].receiptEncrypted);
+  receipt.weekStart = prior;
+  receipt.state.pin.week = prior;
+  receipt.state.pin.zone = "UTC";
+  read.mockResolvedValue([...mondayRows, { ...mondayRows[0], day: new Date(prior), receiptEncrypted: JSON.stringify(receipt) }]);
+  vi.setSystemTime(new Date(day + "T03:00:00Z"));
+  published.mockResolvedValue({ eligible: true, asOf: day, timeZone: "UTC", dates: [sunday], zones: [] });
+  const response = await estimateRun(runRequest);
+  expect(response.status).toBe(200);
+  expect((await response.json()).points[0].amount).toBeGreaterThan(0);
+});
+
+it("uses the saved profile-zone date for a legacy recording", async () => {
+  setupWeek({}, { version: "time-3", zone: "UTC" });
+  vi.setSystemTime(new Date("2032-05-04T03:00:00Z"));
+  profile.mockResolvedValue({ timeZone: "America/Los_Angeles" });
+  published.mockResolvedValue({ eligible: true, asOf: "2032-05-04", timeZone: "UTC", legacyDates: [day], zones: [] });
+  const response = await estimateRun(runRequest);
+  expect(response.status).toBe(200);
+  expect((await response.json()).points[0].amount).toBeGreaterThan(0);
+});
 
 function postBody(body: string) {
   return POST(new Request(req.url + "/quote", { method: "POST", body }));

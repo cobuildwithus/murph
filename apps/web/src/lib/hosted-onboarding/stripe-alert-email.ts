@@ -342,71 +342,6 @@ export async function sendHostedStripeMissedWebhookBatchAlert(input: {
   return "sent";
 }
 
-export function scheduleHostedStripeWebhookSubscriptionAlert(input: {
-  checkedOn: string;
-  endpointFound: boolean;
-  livemode: boolean;
-  missingEventTypes: readonly string[];
-}): void {
-  scheduleHostedStripeAlert(async () => {
-    try {
-      await sendHostedStripeWebhookSubscriptionAlert(input);
-    } catch (error) {
-      logHostedStripeAlertDeliveryFailure({
-        alertKind: "webhook-subscription",
-        error,
-        stripeType: null,
-      });
-    }
-  });
-}
-
-export async function sendHostedStripeWebhookSubscriptionAlert(input: {
-  checkedOn: string;
-  endpointFound: boolean;
-  env?: Readonly<Record<string, string | undefined>>;
-  livemode: boolean;
-  missingEventTypes: readonly string[];
-  sendEmail?: HostedStripeAlertEmailSend;
-}): Promise<HostedStripeAlertEmailOutcome> {
-  const emailConfig = readHostedOperationalAlertEmailConfig(
-    input.env ?? process.env,
-  );
-  if (!emailConfig) {
-    return "not_configured";
-  }
-
-  const missing = input.missingEventTypes
-    .map((type) => readHostedStripeAlertToken(type) ?? "unknown")
-    .sort();
-
-  await (input.sendEmail ?? sendHostedResendPlainTextEmail)({
-    config: emailConfig.resend,
-    // One email per day for each distinct gap.
-    idempotencyKey: buildHostedStripeAlertEmailIdempotencyKey({
-      category: "webhook-subscription",
-      identity: `${input.checkedOn}\n${missing.join("\n")}`,
-    }),
-    subject: input.endpointFound
-      ? `Murph Stripe webhook is missing ${missing.length} event type${missing.length === 1 ? "" : "s"}`
-      : "Murph Stripe webhook endpoint is missing",
-    text: [
-      input.endpointFound
-        ? "The Stripe webhook endpoint does not subscribe to event types Murph acts on. Payments or plan changes of these types will not reach Murph."
-        : "No enabled Stripe webhook endpoint points at Murph's webhook path. No Stripe event reaches Murph.",
-      "",
-      `mode: ${input.livemode ? "live" : "test"}`,
-      `missing event types (${missing.length}):`,
-      ...missing.map((type) => `- ${type}`),
-      "",
-      "Add them under Developers > Webhooks in Stripe. No member identity or provider payload is included.",
-    ].join("\n"),
-    to: emailConfig.recipients,
-  });
-
-  return "sent";
-}
-
 export function isHostedStripePaymentFailureEventType(type: string): boolean {
   return HOSTED_STRIPE_PAYMENT_FAILURE_EVENT_TYPES.has(type);
 }
@@ -477,7 +412,7 @@ function scheduleHostedStripeAlert(task: () => Promise<void>): void {
 }
 
 function buildHostedStripeAlertEmailIdempotencyKey(input: {
-  category: "missed-webhook" | "operation" | "payment-event" | "reconciliation" | "webhook-subscription";
+  category: "missed-webhook" | "operation" | "payment-event" | "reconciliation";
   identity: string;
 }): string {
   return `hosted-stripe-alert/${input.category}/${sha256Hex(input.identity)}`;
@@ -512,7 +447,7 @@ function readHostedStripeAlertHttpStatus(value: number | null): number | null {
 }
 
 function logHostedStripeAlertDeliveryFailure(details: {
-  alertKind: "missed-webhook" | "operation" | "payment-event" | "reconciliation" | "webhook-subscription";
+  alertKind: "missed-webhook" | "operation" | "payment-event" | "reconciliation";
   error: unknown;
   stripeType: string | null;
 }): void {

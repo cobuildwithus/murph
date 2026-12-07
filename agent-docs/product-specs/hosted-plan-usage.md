@@ -482,8 +482,9 @@ Its blocked/available label comes from the canonical gate decision, never from
 the persisted `blocked_at` marker, because a plan change can make that storage
 marker stale until the mutating gate reconciles it. A historical notice claim
 is shown independently and never suppresses canonical availability. After reset
-commit, the route signals the existing hosted runtime recheck so accepted
-mailbox work is reconsidered immediately. That signal uses the existing bounded
+commit, the route signals the existing hosted runtime recheck for the member and
+each game room that currently borrows its balance, so accepted mailbox work is
+reconsidered immediately. That signal uses the existing bounded
 handoff deadline and forwards its abort signal. A rejection or timeout reports
 the reset as committed and exposes a wake-only retry instead of replaying the
 reset or claiming complete recovery. For Starter recovery, that affordance is

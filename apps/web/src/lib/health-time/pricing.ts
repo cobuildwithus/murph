@@ -15,6 +15,10 @@ const ceilings: Record<Frequency, number> = {
   lift: model.catalog.lifting.peer_comparison.active_thresholds.at(-1)!,
 };
 
+// Beyond these doses both sides of the pace overlap, or the sessions tariff, are capped.
+export const runCurveMinutes = (lane: Pin["lane"]) => lane === "sessions"
+  ? ceilings.aerobic / model.daily.workout_proxy.running : ceilings.zone;
+
 function remainingYears(m: Pin, gap: number, coverage: number, panel: number, stop: number) {
   let elapsed = 0, survival = 1, area = 0;
   while (m.age + elapsed < stop) {
