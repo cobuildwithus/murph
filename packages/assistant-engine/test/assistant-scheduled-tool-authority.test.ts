@@ -97,7 +97,7 @@ describe("scheduled assistant tool authority", () => {
       },
     }));
     const context = hostedToolContext(scope, {
-      clinicalRecordsConnectLinkTool: { createConnectLink },
+      clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
       personalizationTool: { request: personalizationRequest },
     });
 

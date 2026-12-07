@@ -2288,6 +2288,7 @@ describe("hosted system mailbox notification execution context", () => {
       });
       const runtime = createRuntime({
         clinicalRecordsPort: {
+          searchDirectory: vi.fn(),
           async fetchPage() {
             throw new Error("fetchPage should not be called");
           },
@@ -2374,7 +2375,7 @@ describe("hosted system mailbox notification execution context", () => {
         ...(more ? { resumeEnrichmentAt: FIXED_NOW } : {}) },
     };
     const recordOutcome = vi.fn().mockRejectedValue(Object.assign(new Error("Synthetic refusal"), { status }));
-    const runtime = createRuntime({ clinicalRecordsPort: { recordOutcome, fetchPage: vi.fn(), readRun: vi.fn() } });
+    const runtime = createRuntime({ clinicalRecordsPort: { recordOutcome, fetchPage: vi.fn(), readRun: vi.fn(), searchDirectory: vi.fn() } });
     try {
       await updateHostedSystemMailboxState(workspace.vaultRoot, () => ({ pending: [item] }));
       const [stored] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
@@ -2450,6 +2451,7 @@ describe("hosted system mailbox notification execution context", () => {
     };
     const runtime = createRuntime({
       clinicalRecordsPort: {
+        searchDirectory: vi.fn(),
         async fetchPage() {
           throw new Error("fetchPage should not be called");
         },

@@ -3769,7 +3769,7 @@ test('a private device-activity run reaches its event-keyed effects, and no poll
     deviceActivityOccurrence: occurrence,
     executionContext: {
       hosted: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-sync-run',
         phoneCalls: { start: startCall, status: vi.fn(), stop: vi.fn() },
         pollTool: { request: pollRequest },
