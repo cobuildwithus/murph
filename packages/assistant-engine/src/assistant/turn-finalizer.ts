@@ -205,12 +205,16 @@ export function resolveAssistantResumeStateFromProviderTurn(input: {
   assistantContractFingerprint?: string | null
   codexRolloutRelativePath?: string | null
   codexThreadId: string | null
+  gameRuleDigests?: readonly string[] | null
+  groupRoomModelDigest?: string | null
   routeFingerprint: string
   threadCompatibilityFingerprint?: string | null
   transcriptSeenThrough?: TranscriptSeenThrough
 }): AssistantSession['resumeState'] {
   return buildCodexResumeState({
     assistantContractFingerprint: input.assistantContractFingerprint,
+    gameRuleDigests: input.gameRuleDigests,
+    groupRoomModelDigest: input.groupRoomModelDigest,
     rolloutRelativePath: input.codexRolloutRelativePath,
     routeFingerprint: input.routeFingerprint,
     threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
@@ -404,6 +408,8 @@ export async function persistAssistantTurnAndSession(input: {
     assistantContractFingerprint: input.providerResult.assistantContractFingerprint,
     codexRolloutRelativePath: input.providerResult.codexRolloutRelativePath,
     codexThreadId: input.providerResult.codexThreadId,
+    gameRuleDigests: input.providerResult.gameRuleDigestsInContext,
+    groupRoomModelDigest: input.providerResult.groupRoomModelDigestInContext,
     overrideDurableTarget: hasTurnScopedTargetOverride ? nextTarget : null,
     routeFingerprint: readCodexThreadRouteFingerprint(input.providerResult.route),
     threadCompatibilityFingerprint:
@@ -555,6 +561,8 @@ function resolveAssistantSessionResumeState(input: {
   assistantContractFingerprint?: string | null
   codexRolloutRelativePath?: string | null
   codexThreadId: string | null
+  gameRuleDigests?: readonly string[] | null
+  groupRoomModelDigest?: string | null
   overrideDurableTarget: AssistantSession['target'] | null
   routeFingerprint: string
   threadCompatibilityFingerprint?: string | null
@@ -573,6 +581,8 @@ function resolveAssistantSessionResumeState(input: {
     assistantContractFingerprint: input.assistantContractFingerprint,
     codexRolloutRelativePath: input.codexRolloutRelativePath,
     codexThreadId: input.codexThreadId,
+    gameRuleDigests: input.gameRuleDigests,
+    groupRoomModelDigest: input.groupRoomModelDigest,
     routeFingerprint: input.routeFingerprint,
     threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
     transcriptSeenThrough: input.walkedBookmark

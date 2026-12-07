@@ -368,7 +368,7 @@ describe("recoverMissedHostedUsageCreditStripeEvents", () => {
       });
       const session = buildSession();
       expect(mocks.eventsList).toHaveBeenCalledWith(expect.objectContaining({
-        created: { gte: session.created - 60, lte: session.expires_at + 15 * 60 },
+        created: { gte: session.created - 60, lte: NOW_SECONDS },
         types: [
           "checkout.session.async_payment_failed",
           "checkout.session.async_payment_succeeded",
@@ -410,6 +410,50 @@ describe("recoverMissedHostedUsageCreditStripeEvents", () => {
         "evt_completed",
         "evt_async_paid",
       ]);
+    });
+
+    it("pulls a delayed payment's success that settles days after the session expired", async () => {
+      // Checkout expired 90 minutes after creation; the bank settled two days later.
+      const session = buildSession({
+        created: NOW_SECONDS - 2 * 24 * 60 * 60 - 3 * 60 * 60,
+        expires_at: NOW_SECONDS - 2 * 24 * 60 * 60 - 3 * 60 * 60 + 90 * 60,
+      });
+      mocks.retrieveHostedUsageCreditStripeSession.mockResolvedValue(session);
+      const settledAt = NOW_SECONDS - 10 * 60;
+      const events = [
+        buildCheckoutEvent({ created: settledAt, id: "evt_async_paid_late", type: "checkout.session.async_payment_succeeded" }),
+        buildCheckoutEvent({ created: session.created + 60, id: "evt_completed_unpaid" }),
+      ];
+      // Lists like Stripe: only events inside the requested window.
+      mocks.eventsList.mockImplementation(async (params: { created: { gte: number; lte: number } }) => ({
+        data: events.filter((event) => event.created >= params.created.gte && event.created <= params.created.lte),
+        has_more: false,
+      }));
+      const recorded = new Set(["evt_completed_unpaid"]);
+      mocks.recordHostedStripeEvent.mockImplementation(async ({ event }: { event: { id: string } }) => {
+        const duplicate = recorded.has(event.id);
+        recorded.add(event.id);
+        return { duplicate };
+      });
+      const { prisma } = createPrisma([
+        buildCheckoutPurchase({
+          createdAt: new Date(session.created * 1000),
+          status: HostedUsageCreditPurchaseStatus.payment_pending,
+        }),
+      ]);
+
+      await expect(
+        recoverMissedHostedUsageCreditStripeEvents({ now: NOW, prisma }),
+      ).resolves.toEqual({ checked: 1, recoveredEventIds: ["evt_async_paid_late"] });
+      expect(mocks.startHostedStripeWebhookReconciliationWorkflow).toHaveBeenCalledOnce();
+      expect(mocks.scheduleHostedStripeMissedWebhookAlert).toHaveBeenCalledOnce();
+
+      // The next sweep finds the receipt and starts nothing new.
+      await expect(
+        recoverMissedHostedUsageCreditStripeEvents({ now: new Date(NOW.getTime() + 60_000), prisma }),
+      ).resolves.toEqual({ checked: 1, recoveredEventIds: [] });
+      expect(mocks.startHostedStripeWebhookReconciliationWorkflow).toHaveBeenCalledOnce();
+      expect(mocks.scheduleHostedStripeMissedWebhookAlert).toHaveBeenCalledOnce();
     });
 
     it("pulls a missed checkout.session.expired so the member can buy again", async () => {

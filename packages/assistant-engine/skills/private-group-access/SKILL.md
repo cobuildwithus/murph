@@ -123,7 +123,7 @@ only the member who is asking. Tell them what the result means:
 
 `murph.group_membership action="read_current"` returns membership and
 permission setup. It never returns shared records. The only way to read what
-members have shared is `murph.group_data action="read_shared"`, with one to
+members have shared is `murph.group_read_shared action="read_shared"`, with one to
 three exact `projectionScopes`.
 
 - `status="ok"` is a complete read. `status="partial"` lists

@@ -11,12 +11,15 @@ import {
 } from "@murphai/hosted-execution/assistant-usage";
 
 const compactWarmCodexThread = vi.fn();
+const clearAssistantSessionCodexContextDigestsByThreadId = vi.fn();
 const runAssistantCodexResumeRetention = vi.fn();
 const runAssistantTranscriptContentRetention = vi.fn();
 vi.mock("@murphai/assistant-engine/assistant-codex", () => ({
   compactWarmCodexThread: (input: unknown) => compactWarmCodexThread(input),
 }));
 vi.mock("@murphai/assistant-engine/assistant-store", () => ({
+  clearAssistantSessionCodexContextDigestsByThreadId: (vault: unknown, threadId: unknown) =>
+    clearAssistantSessionCodexContextDigestsByThreadId(vault, threadId),
   runAssistantCodexResumeRetention: (input: unknown) => runAssistantCodexResumeRetention(input),
   runAssistantTranscriptContentRetention: (input: unknown) =>
     runAssistantTranscriptContentRetention(input),
@@ -98,6 +101,7 @@ async function waitForAtomicArchiveTempFile(
 }
 
 beforeEach(() => {
+  clearAssistantSessionCodexContextDigestsByThreadId.mockReset().mockResolvedValue(false);
   runAssistantCodexResumeRetention.mockReset().mockResolvedValue(undefined);
   runMealPhotoMaintenance.mockReset().mockResolvedValue({ thumbnailCount: 0, retiredPhotoCount: 0, blockedMealCount: 0, hasMore: false, nextEligibleAt: null });
   compactWarmCodexThread.mockReset();
@@ -1958,5 +1962,44 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     expect(outcome.kind).toBe("compacted");
     // No ambiguous identity ever reaches the ledger.
     expect(recorded).toHaveLength(0);
+  });
+
+  it("clears cached thread room-model and game-rule digests when idle compaction succeeds", async () => {
+    compactWarmCodexThread.mockResolvedValue({
+      kind: "compacted",
+      durationMs: 500,
+      threadContextTokensBefore: 95_000,
+      threadId: "thread_group_compacted",
+      serviceTier: null,
+      model: "gpt-6.2-sol",
+      usage: {
+        cachedInputTokens: 80_000,
+        inputTokens: 95_000,
+        outputTokens: 300,
+        totalTokens: 95_300,
+      },
+    });
+    const vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), "murph-idle-clear-digests-"));
+    try {
+      await initializeVault({ vaultRoot });
+      const outcome = await runHostedIdleCheckpointMaintenance({
+        credentialSource: "platform",
+        memberId: "member_group_1",
+        pendingWork: false,
+        providerName: "hosted-openai",
+        recordUsage: null,
+        resolveAssistantSessionId: null,
+        shutdownSignal: null,
+        vaultRoot,
+        wakeSignal: null,
+      });
+      expect(outcome.kind).toBe("compacted");
+      expect(clearAssistantSessionCodexContextDigestsByThreadId).toHaveBeenCalledWith(
+        vaultRoot,
+        "thread_group_compacted",
+      );
+    } finally {
+      await fs.rm(vaultRoot, { recursive: true, force: true });
+    }
   });
 });

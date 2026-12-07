@@ -73,6 +73,17 @@ const ASSISTANT_TURN_PROFILE_TOOL_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/ -]*
 const ASSISTANT_TURN_PROFILE_IDENTIFIER_COMPONENT_PATTERN =
   /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const ASSISTANT_TURN_PROFILE_IDENTIFIER_COMPONENT_MAX_LENGTH = 48;
+const ASSISTANT_TURN_PROFILE_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/u;
+const ASSISTANT_TURN_PROFILE_SERVICE_TIERS = new Set([
+  "auto",
+  "default",
+  "flex",
+  "priority",
+]);
+const ASSISTANT_TURN_PROFILE_REQUEST_KINDS = new Set([
+  "compaction",
+  "turn",
+]);
 const ASSISTANT_TURN_PROFILE_TOOL_KINDS = new Set([
   "command",
   "dynamic_tool",
@@ -1349,10 +1360,9 @@ function requireValidTurnProfileJson(
     modelContextWindow: record.modelContextWindow,
     requestCount: record.requestCount,
     requests: record.requests.map((entry, index) =>
-      normalizeTurnProfileIntegerRecord(
+      normalizeTurnProfileRequestRecord(
         entry,
         `${label}.requests[${index}]`,
-        ["cachedInput", "input", "output"],
       ),
     ),
     requestsTruncated: record.requestsTruncated,
@@ -1491,6 +1501,56 @@ function validateTurnProfileFailedCalls(
   ) {
     throw new ContractValidationError(`${label}.failedCalls must not exceed calls.`);
   }
+}
+
+function normalizeTurnProfileRequestRecord(
+  value: unknown,
+  label: string,
+): Record<string, number | string> {
+  const record = requireRecord(value, label);
+  const normalized: Record<string, number | string> =
+    normalizeTurnProfileIntegerRecord(record, label, [
+      "cachedInput",
+      "input",
+      "output",
+    ]);
+
+  const cacheWrite = isNonNegativeInteger(record.cacheWrite)
+    ? record.cacheWrite
+    : null;
+  if (cacheWrite !== null && cacheWrite > 0) {
+    normalized.cacheWrite = cacheWrite;
+  }
+  const cacheWrite12h = isNonNegativeInteger(record.cacheWrite12h)
+    ? record.cacheWrite12h
+    : null;
+  if (
+    cacheWrite12h !== null
+    && cacheWrite12h > 0
+    && (cacheWrite === null || cacheWrite12h <= cacheWrite)
+  ) {
+    normalized.cacheWrite12h = cacheWrite12h;
+  }
+  if (
+    typeof record.model === "string"
+    && ASSISTANT_TURN_PROFILE_MODEL_PATTERN.test(record.model)
+  ) {
+    normalized.model = record.model;
+  }
+  if (
+    typeof record.serviceTier === "string"
+    && ASSISTANT_TURN_PROFILE_SERVICE_TIERS.has(record.serviceTier)
+  ) {
+    normalized.serviceTier = record.serviceTier;
+  }
+  if (
+    typeof record.requestKind === "string"
+    && ASSISTANT_TURN_PROFILE_REQUEST_KINDS.has(record.requestKind)
+  ) {
+    normalized.requestKind = record.requestKind;
+  }
+
+  return normalized;
 }
 
 function normalizeTurnProfileIntegerRecord(

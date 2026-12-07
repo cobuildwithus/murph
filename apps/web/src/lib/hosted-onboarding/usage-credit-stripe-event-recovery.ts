@@ -199,6 +199,7 @@ async function readExpectedSavedCardPaymentEvents(input: {
 }
 
 async function readExpectedCheckoutSessionEvents(input: {
+  now: Date;
   prisma: PrismaClient;
   purchase: HostedUsageCreditPurchase;
   stripe: Stripe;
@@ -218,17 +219,25 @@ async function readExpectedCheckoutSessionEvents(input: {
     sessionId,
     stripe: input.stripe,
   });
-  const window = {
-    windowEnd: session.expires_at + EVENT_SEARCH_TRAIL_SECONDS,
-    windowStart: session.created - EVENT_SEARCH_LEAD_SECONDS,
-  };
+  const windowStart = session.created - EVENT_SEARCH_LEAD_SECONDS;
   if (session.status === "complete") {
-    // Completion, and for a delayed method its later outcome. Events the
-    // webhook already recorded come back as duplicates and are skipped.
-    return { objectId: session.id, types: CHECKOUT_COMPLETE_EVENT_TYPES, ...window };
+    // Completion, and for a delayed method its later outcome, which can
+    // settle days after the session's own expiry, so search up to now.
+    // Events the webhook already recorded come back as duplicates.
+    return {
+      objectId: session.id,
+      types: CHECKOUT_COMPLETE_EVENT_TYPES,
+      windowEnd: Math.floor(input.now.getTime() / 1000),
+      windowStart,
+    };
   }
   if (session.status === "expired") {
-    return { objectId: session.id, types: ["checkout.session.expired"], ...window };
+    return {
+      objectId: session.id,
+      types: ["checkout.session.expired"],
+      windowEnd: session.expires_at + EVENT_SEARCH_TRAIL_SECONDS,
+      windowStart,
+    };
   }
   // Still open: the member has not paid yet.
   return null;
