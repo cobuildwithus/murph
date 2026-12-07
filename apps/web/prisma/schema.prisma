@@ -886,9 +886,6 @@ model HostedProductFeedback {
   id                          String       @id
   memberId                    String?      @map("member_id")
   kind                        String
-  /// Left from the removed changelog: nothing reads or writes it. Dropped once
-  /// every deployed Web stops naming it.
-  relatedChangelogItemIdsJson Json         @default("[]") @map("related_changelog_item_ids_json")
   summary                     String?
   createdAt                   DateTime     @default(now()) @map("created_at")
   member                      HostedMember? @relation(fields: [memberId], references: [id], onDelete: Cascade)

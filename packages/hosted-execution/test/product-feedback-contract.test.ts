@@ -69,10 +69,9 @@ describe("hosted product feedback contracts", () => {
     expect(parseHostedRuntimeProductFeedbackRecordRequest({ feedback })).toEqual({
       feedback,
     });
-    // Runners deployed before the changelog was removed still send its ids.
-    expect(parseHostedRuntimeProductFeedbackRecordRequest({
-      feedback: { ...feedback, relatedChangelogItemIds: ["native-message-formatting"] },
-    })).toEqual({ feedback });
+    expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
+      feedback: { ...feedback, relatedChangelogItemIds: [] },
+    })).toThrow();
     const maxLengthFeedback = {
       ...feedback,
       idempotencyKey: "b".repeat(64),
