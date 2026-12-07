@@ -6,7 +6,7 @@ export const INACTIVITY_MS = 60 * 24 * 60 * 60_000;
 export function interactionMemberId(wake: HostedExecutionWake): string | null {
   if (wake.kind !== "conversation.message") return null;
   const message = wake.message;
-  if (message.channel === "voice") return wake.userId;
+  if (message.channel === "voice" || message.channel === "companion") return wake.userId;
   if (message.channel === "email") {
     return message.threadIsDirect ? wake.userId : null;
   }

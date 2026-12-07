@@ -86,11 +86,21 @@ function searchTieRank(entry: ClinicalProviderDirectoryEntry) {
   return [clinicalLogoPath(entry.id, entry.brandName) ? 1 : 0, locations] as const;
 }
 
+/** The portal an id names and its other registrations; none when the id is gone or not this member's to see. */
+function pinnedEntries(providerId: string, memberId: string | undefined): ClinicalProviderDirectoryEntry[] {
+  const entry = resolveClinicalProviderDirectoryEntry(providerId, memberId);
+  if (!entry) return [];
+  return [entry, ...readClinicalProviderDirectory().entries
+    .filter(sibling => sibling !== entry && sibling.fhirBaseUrl === entry.fhirBaseUrl)];
+}
+
 export async function searchClinicalProviderDirectory(input: {
   city?: string | null;
   includeDistance?: boolean;
   locality?: DirectoryLocality;
   near?: LocationCell;
+  /** Only this portal's current row, or none when the id is gone or its vendor is off for this reader. */
+  providerId?: string;
   query?: string | null;
   state?: string | null;
 }, memberId?: string, readerSources: readonly ClinicalProviderSourceSystem[] = ["epic-fhir"]) {
@@ -101,10 +111,13 @@ export async function searchClinicalProviderDirectory(input: {
   });
   // Loaded on the first search, so routes that only resolve an entry never parse the ZIP table.
   const { postalCentroid } = await import("./postal-centroids");
-  const selected = sourceSystems.includes("athena-fhir")
-    ? { ...directory, entries: [...directory.entries, ...searchAthenaDirectoryCandidates({ ...input, postalCentroid })] } : directory;
+  const pinned = input.providerId === undefined ? null : pinnedEntries(input.providerId, memberId);
+  const selected = { ...directory, entries: pinned ?? (sourceSystems.includes("athena-fhir")
+    ? [...directory.entries, ...searchAthenaDirectoryCandidates({ ...input, postalCentroid })] : directory.entries) };
+  // A pinned portal is searched by its own name among its own registrations, so rank and the cap cannot hide it.
   const result = searchClinicalProviderDirectorySnapshot(selected, {
-    ...input, postalCentroid, grouped: memberId !== undefined, accessRank: epicPortalAccessRank, sourceSystems, tieRank: searchTieRank,
+    ...input, ...(pinned?.[0] && { query: pinned[0].brandName }),
+    postalCentroid, grouped: memberId !== undefined, accessRank: epicPortalAccessRank, sourceSystems, tieRank: searchTieRank,
   });
   if (memberId === undefined || !result.providers.length) return result;
   const matchingIds = new Set(result.providers.map(provider => provider.id));

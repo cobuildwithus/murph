@@ -323,8 +323,8 @@ describe("createCloudflareHostedControlClient", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("stages meal-photo JPEG bytes with bound metadata and validates the result", async () => {
-    const bytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+  it("stages an app upload with its type and bound metadata and validates the result", async () => {
+    const bytes = new TextEncoder().encode("%PDF-1.7\n%%EOF\n");
     const sha256 = await sha256Hex(bytes);
     const fetchImpl = vi.fn(async () => createJsonResponse({
       byteLength: bytes.byteLength,
@@ -340,6 +340,7 @@ describe("createCloudflareHostedControlClient", () => {
     await expect(client.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "application/pdf",
       sha256,
       userId: "user_123",
     })).resolves.toEqual({
@@ -355,7 +356,7 @@ describe("createCloudflareHostedControlClient", () => {
     expect(new Uint8Array(init.body as ArrayBuffer)).toEqual(bytes);
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer token-123");
-    expect(headers.get("content-type")).toBe("image/jpeg");
+    expect(headers.get("content-type")).toBe("application/pdf");
     expect(headers.get("x-hosted-execution-user-id")).toBe("user_123");
     expect(headers.get("x-murph-meal-photo-capture-id")).toBe("c".repeat(64));
     expect(headers.get("x-murph-meal-photo-sha256")).toBe(sha256);
@@ -372,6 +373,7 @@ describe("createCloudflareHostedControlClient", () => {
     await expect(client.stageMealPhoto({
       bytes: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: "0".repeat(64),
       userId: "user_123",
     })).rejects.toThrow("Cloudflare meal-photo sha256 must match bytes.");

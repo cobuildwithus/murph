@@ -1,6 +1,8 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
-  HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES,
+  COMPANION_FILE_MAX_BYTES,
+  sniffCompanionFileType,
+  type CompanionFileType,
 } from "@murphai/hosted-execution/contracts";
 
 import type { R2BucketLike } from "./bundle-store.ts";
@@ -13,8 +15,7 @@ import {
   hostedMealPhotoObjectKey,
 } from "./storage-paths.ts";
 
-export const HOSTED_MEAL_PHOTO_CONTENT_TYPE = "image/jpeg";
-export const HOSTED_MEAL_PHOTO_MAX_BYTES = HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES;
+export const HOSTED_MEAL_PHOTO_MAX_BYTES = COMPANION_FILE_MAX_BYTES;
 
 const HOSTED_MEAL_PHOTO_KEY_SALT = "murph.hosted.meal-photo-key.v2";
 const HOSTED_MEAL_PHOTO_CAPTURE_ID_PATTERN = /^[a-f0-9]{64}$/u;
@@ -30,9 +31,11 @@ export interface HostedMealPhotoStageResult {
 export interface HostedMealPhotoStore {
   deleteMealPhoto(mealPhotoKey: string): Promise<void>;
   readMealPhoto(mealPhotoKey: string): Promise<Uint8Array | null>;
+  /** Stages one app upload: a meal photo, or a file the member sends Murph. */
   stageMealPhoto(input: {
     bytes: Uint8Array;
     captureId: string;
+    contentType: CompanionFileType;
     sha256: string;
   }): Promise<HostedMealPhotoStageResult>;
 }
@@ -119,16 +122,17 @@ export function createHostedMealPhotoStore(input: {
 export async function requireHostedMealPhotoStageInput(input: {
   bytes: Uint8Array;
   captureId: string;
+  contentType: CompanionFileType;
   sha256: string;
-}): Promise<{ bytes: Uint8Array; captureId: string; sha256: string }> {
-  const bytes = requireHostedMealPhotoBytes(input.bytes);
+}): Promise<{ bytes: Uint8Array; captureId: string; contentType: CompanionFileType; sha256: string }> {
+  const bytes = requireHostedMealPhotoBytes(input.bytes, input.contentType);
   const captureId = requireHostedMealPhotoCaptureId(input.captureId);
   const sha256 = requireHostedMealPhotoSha256(input.sha256);
   const actualSha256 = await sha256Hex(bytes);
   if (actualSha256 !== sha256) {
-    throw new ContractValidationError("Hosted meal photo sha256 must match the JPEG bytes.");
+    throw new ContractValidationError("Hosted meal photo sha256 must match the staged bytes.");
   }
-  return { bytes, captureId, sha256 };
+  return { bytes, captureId, contentType: input.contentType, sha256 };
 }
 
 export async function deleteHostedMealPhotoObject(input: {
@@ -177,7 +181,10 @@ export function requireHostedMealPhotoCaptureId(value: string): string {
   return normalized;
 }
 
-export function requireHostedMealPhotoBytes(value: Uint8Array): Uint8Array {
+export function requireHostedMealPhotoBytes(
+  value: Uint8Array,
+  contentType: CompanionFileType,
+): Uint8Array {
   if (!(value instanceof Uint8Array)) {
     throw new ContractValidationError("Hosted meal photo bytes must be a Uint8Array.");
   }
@@ -186,14 +193,8 @@ export function requireHostedMealPhotoBytes(value: Uint8Array): Uint8Array {
       `Hosted meal photo must contain between 1 and ${HOSTED_MEAL_PHOTO_MAX_BYTES} bytes.`,
     );
   }
-  if (
-    value.byteLength < 4
-    || value[0] !== 0xff
-    || value[1] !== 0xd8
-    || value[value.byteLength - 2] !== 0xff
-    || value[value.byteLength - 1] !== 0xd9
-  ) {
-    throw new ContractValidationError("Hosted meal photo must be a complete JPEG image.");
+  if (sniffCompanionFileType(value) !== contentType) {
+    throw new ContractValidationError(`Hosted staged bytes must be a complete ${contentType} file.`);
   }
   return Uint8Array.from(value);
 }

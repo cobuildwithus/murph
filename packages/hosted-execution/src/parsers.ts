@@ -24,7 +24,8 @@ import {
 import {
   HOSTED_EXECUTION_ASSISTANT_NOTIFICATION_PROMPT_PROFILES,
   HOSTED_EXECUTION_ASSISTANT_ASK_TARGET_LABEL_MAX_CODE_POINTS,
-  HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES,
+  isCompanionFileType,
+  COMPANION_FILE_MAX_BYTES,
   HOSTED_EXECUTION_LINQ_GROUP_REACTION_CONTEXT_MAX_CHARS,
   isHostedConversationMessageChannel,
   isHostedExecutionWakeKind,
@@ -71,6 +72,9 @@ import type {
   HostedExecutionWake,
   HostedExecutionWakeKind,
   HostedExecutionEvent,
+  HostedExecutionCompanionConversationMessagePayload,
+  HostedExecutionTelegramConversationMessagePayload,
+  HostedExecutionConversationMessageChannel,
   HostedExecutionConversationMessageWake,
   HostedExecutionEmailAttachmentSummary,
   HostedExecutionExternalThreadRouteAuthority,
@@ -710,10 +714,10 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     typeof byteLength !== "number"
     || !Number.isSafeInteger(byteLength)
     || byteLength <= 0
-    || byteLength > HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES
+    || byteLength > COMPANION_FILE_MAX_BYTES
   ) {
     throw new ContractValidationError(
-      `Hosted execution meal-photo.captured byteLength must be between 1 and ${HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES}.`,
+      `Hosted execution meal-photo.captured byteLength must be between 1 and ${COMPANION_FILE_MAX_BYTES}.`,
     );
   }
 
@@ -739,10 +743,45 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
   };
 }
 
+function parseHostedExecutionCompanionConversationMessagePayload(
+  record: Record<string, unknown>,
+): HostedExecutionCompanionConversationMessagePayload {
+  assertExactHostedExecutionKeys(
+    record,
+    ["channel", "contactLookupKey", "directRoute", "file", "text"],
+    "Companion message",
+  );
+  const file = requireObject(record.file, "Companion message file");
+  assertExactHostedExecutionKeys(file, ["byteLength", "contentType", "sha256", "stagingKey"], "Companion message file");
+  const { byteLength, contentType, sha256, stagingKey } = file;
+  if (!isCompanionFileType(contentType) || typeof byteLength !== "number"
+    || !Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > COMPANION_FILE_MAX_BYTES
+    || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256)
+    || typeof stagingKey !== "string" || !/^[a-f0-9]{40}$/u.test(stagingKey)) {
+    throw new ContractValidationError("Companion message file is invalid.");
+  }
+  const directRoute = parseHostedExecutionDirectRoute(record.directRoute);
+  if (record.contactLookupKey !== undefined && directRoute.channel !== "linq") {
+    throw new ContractValidationError("Companion message contactLookupKey is only for Linq routes.");
+  }
+  return {
+    channel: "companion",
+    ...(record.contactLookupKey === undefined
+      ? {}
+      : { contactLookupKey: requireString(record.contactLookupKey, "Companion message contactLookupKey") }),
+    directRoute,
+    file: { byteLength, contentType, sha256, stagingKey },
+    text: requireString(record.text, "Companion message text"),
+  };
+}
+
 export function parseHostedExecutionConversationMessagePayload(
   value: unknown,
 ): HostedExecutionConversationMessageWake["message"] {
   const record = requireObject(value, "Hosted execution conversation.message wake payload");
+  if (record.channel === "companion") {
+    return parseHostedExecutionCompanionConversationMessagePayload(record);
+  }
   const channel = parseHostedConversationMessageChannel(
     record.channel,
     "Hosted execution conversation.message wake payload channel",
@@ -758,21 +797,8 @@ export function parseHostedExecutionConversationMessagePayload(
       };
     case "linq":
       return parseHostedExecutionLinqConversationMessagePayload(record, channel);
-    case "telegram": {
-      const routeAuthority = parseOptionalHostedExecutionTelegramExternalThreadRouteAuthority(
-        record.routeAuthority,
-        "Hosted execution conversation.message wake payload routeAuthority",
-      );
-      const senderMemberId = parseOptionalHostedExecutionGroupSenderMemberId(
-        record.senderMemberId,
-      );
-      return {
-        channel,
-        ...(routeAuthority === undefined ? {} : { routeAuthority }),
-        ...(senderMemberId === undefined ? {} : { senderMemberId }),
-        telegramMessage: parseHostedExecutionTelegramMessage(record.telegramMessage),
-      };
-    }
+    case "telegram":
+      return parseHostedExecutionTelegramConversationMessagePayload(record, channel);
     case "email":
       return {
         ...(record.assistantStyleSettingsAuthorized === undefined
@@ -884,6 +910,25 @@ export function parseHostedExecutionConversationMessagePayload(
             }),
       };
   }
+}
+
+function parseHostedExecutionTelegramConversationMessagePayload(
+  record: Record<string, unknown>,
+  channel: "telegram",
+): HostedExecutionTelegramConversationMessagePayload {
+  const routeAuthority = parseOptionalHostedExecutionTelegramExternalThreadRouteAuthority(
+    record.routeAuthority,
+    "Hosted execution conversation.message wake payload routeAuthority",
+  );
+  const senderMemberId = parseOptionalHostedExecutionGroupSenderMemberId(
+    record.senderMemberId,
+  );
+  return {
+    channel,
+    ...(routeAuthority === undefined ? {} : { routeAuthority }),
+    ...(senderMemberId === undefined ? {} : { senderMemberId }),
+    telegramMessage: parseHostedExecutionTelegramMessage(record.telegramMessage),
+  };
 }
 
 function parseHostedExecutionLinqConversationMessagePayload(
@@ -2294,7 +2339,7 @@ function assertExactHostedMealPhotoKeys(record: Record<string, unknown>): void {
 function parseHostedConversationMessageChannel(
   value: unknown,
   label: string,
-): HostedExecutionConversationMessageWake["message"]["channel"] {
+): HostedExecutionConversationMessageChannel {
   const channel = requireString(value, label);
 
   if (!isHostedConversationMessageChannel(channel)) {

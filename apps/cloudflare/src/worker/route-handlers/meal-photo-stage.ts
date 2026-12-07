@@ -1,4 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { isCompanionFileType } from "@murphai/hosted-execution/contracts";
 import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import {
   CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_CAPTURE_ID_HEADER,
@@ -16,7 +17,6 @@ import {
 import {
   createHostedMealPhotoStore,
   deleteHostedMealPhotoObject,
-  HOSTED_MEAL_PHOTO_CONTENT_TYPE,
   HOSTED_MEAL_PHOTO_MAX_BYTES,
   requireHostedMealPhotoCaptureId,
   requireHostedMealPhotoKey,
@@ -102,8 +102,8 @@ export async function handleMealPhotoStageRoute(
     ?.split(";", 1)[0]
     ?.trim()
     .toLowerCase();
-  if (contentType !== HOSTED_MEAL_PHOTO_CONTENT_TYPE) {
-    return jsonError("Meal photo must use image/jpeg.", 415);
+  if (!isCompanionFileType(contentType)) {
+    return jsonError("Staged uploads must be a JPEG or PNG image, or a PDF.", 415);
   }
 
   let captureId: string;
@@ -138,7 +138,7 @@ export async function handleMealPhotoStageRoute(
 
   let stageInput: Awaited<ReturnType<typeof requireHostedMealPhotoStageInput>>;
   try {
-    stageInput = await requireHostedMealPhotoStageInput({ bytes, captureId, sha256 });
+    stageInput = await requireHostedMealPhotoStageInput({ bytes, captureId, contentType, sha256 });
   } catch (error) {
     if (error instanceof ContractValidationError) {
       return jsonError("Meal photo payload is invalid.", 400);

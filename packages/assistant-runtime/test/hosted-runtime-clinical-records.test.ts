@@ -1375,6 +1375,7 @@ function createPort(overrides: Partial<HostedRuntimeClinicalRecordsPort> = {}) {
     fetchDocument: vi.fn<NonNullable<HostedRuntimeClinicalRecordsPort["fetchDocument"]>>(overrides.fetchDocument ?? (async () => ({ status: "unavailable", errorCode: "document_unavailable", retryable: false }))),
     readRun: vi.fn<HostedRuntimeClinicalRecordsPort["readRun"]>(overrides.readRun ?? (async () => ({ run: RUN, status: "ready" }))),
     recordOutcome: vi.fn<HostedRuntimeClinicalRecordsPort["recordOutcome"]>(overrides.recordOutcome ?? (async () => undefined)),
+    searchDirectory: vi.fn<HostedRuntimeClinicalRecordsPort["searchDirectory"]>(),
   };
 }
 function createQueryRun(queryScopeIds: string[]): HostedClinicalRecordsRunDescriptor {
