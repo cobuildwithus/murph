@@ -294,13 +294,38 @@ export async function runHostedDeviceSyncPass(
     snapshot: null,
   };
   let processedJobs = 0;
-  const yieldPass = () => buildHostedDeviceSyncYieldedPassResult({
-    processedJobs,
-    retainFollowUpWakeUntilCheckpoint: options.retainFollowUpWakeUntilCheckpoint ?? false,
-    service,
-    syncState,
-    wake,
-  });
+  let migrationRetryAt: string | null = null;
+  let denseRawRetentionHasMore = false;
+  const yieldPass = async (override?: {
+    processedJobs?: number;
+    stagedDirtyAcks?: readonly HostedDeviceSyncDirtyProcessedPostCheckpointRecord[] | null;
+    syncState?: HostedDeviceSyncRuntimeSyncState | null;
+  }) => {
+    const result = buildHostedDeviceSyncYieldedPassResult({
+      processedJobs: override?.processedJobs ?? processedJobs,
+      retainFollowUpWakeUntilCheckpoint: options.retainFollowUpWakeUntilCheckpoint ?? false,
+      service,
+      ...(override && "stagedDirtyAcks" in override
+        ? { stagedDirtyAcks: override.stagedDirtyAcks }
+        : {}),
+      syncState: override && "syncState" in override ? override.syncState : syncState,
+      wake,
+    });
+    // The prearmed retry fence guards crashes mid-pass, but leaving its stale
+    // pass-start wake behind after a clean yield lets it fire before the
+    // retained connection continuation and spawn a zero-progress pass.
+    await setHostedDeviceSyncMaintenanceMailboxWakeAt({
+      nextWakeAt: resolveHostedDeviceSyncYieldMaintenanceWakeAt({
+        denseRawRetentionHasMore,
+        migrationRetryAt,
+        result,
+        wake,
+      }),
+      userId: wake.userId,
+      vaultRoot,
+    });
+    return result;
+  };
 
   try {
     options.onStage?.("retry_fence");
@@ -312,13 +337,10 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
         stagedDirtyAcks: options.stagedDirtyAcks ?? null,
-        wake,
+        syncState: null,
       });
     }
 
@@ -338,6 +360,11 @@ export async function runHostedDeviceSyncPass(
 
     if (syncState.wakeSuperseded === true) {
       options.onStage?.("superseded");
+      await setHostedDeviceSyncMaintenanceMailboxWakeAt({
+        nextWakeAt: null,
+        userId: wake.userId,
+        vaultRoot,
+      });
       const stagedDirtyAcks = options.stagedDirtyAcks ?? [];
       return {
         nextWakeAt: service.getNextJobWakeAt(),
@@ -351,13 +378,8 @@ export async function runHostedDeviceSyncPass(
     }
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
-        syncState,
-        wake,
       });
     }
 
@@ -393,13 +415,8 @@ export async function runHostedDeviceSyncPass(
     await coalesceHostedWebhookReconcile({ wakeLocalAccountId, syncState, service, shouldYield });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
-        syncState,
-        wake,
       });
     }
 
@@ -457,7 +474,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     options.onStage?.("source_staleness");
@@ -467,7 +484,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     syncState = await reconcileHostedDeviceSyncPassControlPlane({
@@ -479,7 +496,7 @@ export async function runHostedDeviceSyncPass(
       state: syncState,
       wake,
     });
-    const migrationRetryAt = await completeHostedDeviceSyncFitbitMigrations({
+    migrationRetryAt = await completeHostedDeviceSyncFitbitMigrations({
       deviceSyncPort,
       platform: options.runtimeLogPlatform ?? null,
       service,
@@ -493,7 +510,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     options.onStage?.("dense_raw_retention");
@@ -507,9 +524,10 @@ export async function runHostedDeviceSyncPass(
       shouldYield,
       vaultRoot,
     });
+    denseRawRetentionHasMore = denseRawRetention.hasMore;
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     const nextJobWakeAt = service.getNextJobWakeAt();
@@ -557,7 +575,7 @@ export async function runHostedDeviceSyncPass(
     };
   } catch (error) {
     if (isHostedDeviceSyncAbortError(error, signal)) {
-      return yieldPass();
+      return await yieldPass();
     }
     throw error;
   } finally {
@@ -898,6 +916,29 @@ function buildHostedDeviceSyncPreServiceYieldedPassResult(
       ? { stagedDirtyAcks: [...stagedDirtyAcks] }
       : {}),
   };
+}
+
+function resolveHostedDeviceSyncYieldMaintenanceWakeAt(input: {
+  denseRawRetentionHasMore: boolean;
+  migrationRetryAt: string | null;
+  result: Pick<
+    ReturnType<typeof buildHostedDeviceSyncYieldedPassResult>,
+    "nextWakeAt" | "postCheckpointRecord"
+  >;
+  wake: HostedRuntimeEvent;
+}): string | null {
+  const maintenanceWakeAt = earliestHostedMaintenanceWakeAt(
+    input.denseRawRetentionHasMore ? input.result.nextWakeAt : null,
+    input.migrationRetryAt,
+  );
+  const postCheckpointRecord = input.result.postCheckpointRecord ?? null;
+  const hasMailboxOwnedRetry = input.wake.kind === "device-sync.wake"
+    && (postCheckpointRecord === null
+      || (postCheckpointRecord.kind === "device-sync.dirty-processed-batch"
+        && postCheckpointRecord.retainMailboxItemUntil != null));
+  return hasMailboxOwnedRetry
+    ? maintenanceWakeAt
+    : earliestHostedMaintenanceWakeAt(input.result.nextWakeAt, maintenanceWakeAt);
 }
 
 function buildHostedDeviceSyncYieldedPassResult(input: {
