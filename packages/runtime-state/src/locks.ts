@@ -17,7 +17,15 @@ interface ProcessDirectoryLockState {
   cleanupRetryDelayMs: number | undefined;
 }
 
-const processDirectoryLocks = new Map<string, ProcessDirectoryLockState>();
+const PROCESS_DIRECTORY_LOCKS_KEY = Symbol.for("murph.runtimeState.processDirectoryLocks.v1");
+
+interface GlobalProcessDirectoryLocksHolder {
+  [PROCESS_DIRECTORY_LOCKS_KEY]?: Map<string, ProcessDirectoryLockState>;
+}
+
+const processDirectoryLocks: Map<string, ProcessDirectoryLockState> =
+  ((globalThis as GlobalProcessDirectoryLocksHolder)[PROCESS_DIRECTORY_LOCKS_KEY] ??=
+    new Map<string, ProcessDirectoryLockState>());
 const STALE_LOCK_CLAIM_FILE_NAME = ".cleanup-claim";
 
 interface LockPathIdentity {

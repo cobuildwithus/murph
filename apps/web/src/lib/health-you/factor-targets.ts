@@ -48,7 +48,10 @@ type PricedEdges = { edges: Edges; stepped: boolean };
  * whatever the model charges for it.
  */
 export function factorList(point: Position | null | undefined, costs: boolean, tenths: number, flagged = false) {
-  const healthy = !flagged && (point ? (point.inRange ?? (point.distance === 0 || !costs)) : tenths <= 0);
+  // A row whose years round to nothing and that has nothing to gain asks for no work, wherever its target puts it:
+  // what else the member holds can cap its cost or take it away.
+  const free = tenths === 0 && !costs;
+  const healthy = !flagged && (free || (point ? (point.inRange ?? (point.distance === 0 || !costs)) : tenths <= 0));
   return healthy ? "healthy" : "needsWork";
 }
 

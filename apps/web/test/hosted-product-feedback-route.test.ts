@@ -50,7 +50,6 @@ describe("hosted product feedback record route", () => {
       const feedback = {
         idempotencyKey: "a".repeat(64),
         kind: "feature_interest",
-        relatedChangelogItemIds: [],
         summary: "Interested in generated song reminders.",
       };
       const response = await route.POST(
@@ -84,7 +83,6 @@ describe("hosted product feedback record route", () => {
     const feedback = {
       idempotencyKey: "b".repeat(64),
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary:
         "Support escalation: a connected source reports success but Murph does not finish the connection.",
     };

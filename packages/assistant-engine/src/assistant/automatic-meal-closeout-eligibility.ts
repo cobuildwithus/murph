@@ -1,9 +1,10 @@
 import { toLocalDayKey } from '@murphai/contracts'
-import { listAutomaticMealPhotoCloseoutWorkRecords } from '@murphai/vault-usecases/records'
+import { listAutomaticMealPhotoCloseoutEventEntities } from '@murphai/query'
 import { MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID } from './managed-automations.js'
 
 export async function canSkipManagedAutomaticMealCloseout(input: {
   automationId: string
+  lockTimeoutMs?: number
   occurrenceAt: string
   signal?: AbortSignal | null
   timeZone: string | null
@@ -11,16 +12,20 @@ export async function canSkipManagedAutomaticMealCloseout(input: {
 }): Promise<boolean> {
   if (input.automationId !== MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID) return false
   input.signal?.throwIfAborted()
-  // Use the same queue as meal closeout, including historical retained photos
-  // and same-occurrence removal revisions. Read failures remain retryable.
-  const work = await listAutomaticMealPhotoCloseoutWorkRecords({
+  const occurrenceAt = new Date(input.occurrenceAt)
+  if (Number.isNaN(occurrenceAt.getTime())) {
+    throw new TypeError('Automatic meal closeout requires a valid occurrence timestamp.')
+  }
+  // Use the same query-owned closeout selector as CLI closeout work without
+  // rebuilding the full query projection or loading vault-usecases dynamically.
+  const work = await listAutomaticMealPhotoCloseoutEventEntities(input.vaultRoot, {
     limit: 1,
-    occurrenceAt: input.occurrenceAt,
+    ...(input.lockTimeoutMs !== undefined ? { lockTimeoutMs: input.lockTimeoutMs } : {}),
+    occurrenceAt: occurrenceAt.toISOString(),
     to: input.timeZone
-      ? toLocalDayKey(new Date(input.occurrenceAt), input.timeZone)
+      ? toLocalDayKey(occurrenceAt, input.timeZone)
       : undefined,
-    vault: input.vaultRoot,
   })
   input.signal?.throwIfAborted()
-  return work.items.length === 0
+  return work.length === 0
 }

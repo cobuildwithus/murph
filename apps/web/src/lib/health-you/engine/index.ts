@@ -170,10 +170,12 @@ export function snapshot(
   inventory = false,
   swap?: FactorSwap,
   kept?: DateReadings,
+  /** Filled with the blood rows whose value the model worked out, where a caller asks which they are. */
+  workedOut?: string[],
 ) {
   const intake = data;
   data = withDatedConditions(intake, at);
-  const { result, ci, labs } = clinical(data, at, age, sex, legacy, swap);
+  const { result, ci, labs, readings } = clinical(data, at, age, sex, legacy, swap);
   if (["night", "rotating"].includes(String(pick(ci, "work_schedule"))))
     data = { ...data, profile: { ...data.profile, shift_worker: true } };
   const wear = habits(data, at, age, sex, legacy, swap, kept);
@@ -221,17 +223,19 @@ export function snapshot(
       conditioningFactors,
       mult * (legacy ? caps.conditioning.max_abs_log : model.conditioning_cap),
     );
-  const egfrCreatinineYear = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy, swap);
+  const markers = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy, swap);
   if (!legacy) {
     const year = Number(at.slice(0, 4));
     centerStandaloneWaist(result, year, age, sex);
-    centerClinical(result, age, sex, mult, egfrCreatinineYear);
+    centerClinical(result, age, sex, mult, markers.egfrCreatinineYear);
     studyFactors(data, at, result, age, sex, reasons, swap);
     if (inventory) return result;
     Object.assign(result, tapeFactors(data, at, age, sex, result, mult, swap));
     blend(result, age, sex);
     const solo = firstDisclosureWasIsolated(result, data, intake, at, age, sex, kept);
-    centerPanel(result, age, sex, year, solo);
+    const read = { ...readings, ...markers.readings };
+    centerPanel(result, age, sex, year, solo, { at, readings: read, ranges: data.row_ranges });
+    workedOut?.push(...Object.keys(result).filter((k) => read[k] === "workedOut"));
   }
   return result;
 }
@@ -384,8 +388,9 @@ export function score(data: MemberEvidence, at: string, period = 7) {
       ? "2"
       : null;
   if (!sex || pauseReason(data, at, at)) return null;
-  const reasons: Record<string, string> = {};
-  const rows = snapshot(data, at, age, sex, false, reasons),
+  const reasons: Record<string, string> = {},
+    workedOut: string[] = [];
+  const rows = snapshot(data, at, age, sex, false, reasons, false, undefined, undefined, workedOut),
     factors = Object.entries(rows);
   const { gap, value, tenths, outside } = headline(rows, age);
   const parts: Record<string, number> = Object.fromEntries(countedKeys(rows).map(k => [k, Math.floor(rows[k].years * 10)]));
@@ -489,6 +494,7 @@ export function score(data: MemberEvidence, at: string, period = 7) {
     outside,
     parts,
     rows,
+    workedOut,
     days,
     changes,
     weeklyStepsWearUnknown,

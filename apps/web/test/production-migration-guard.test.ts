@@ -2340,7 +2340,6 @@ describe("hosted web production migration guard", () => {
       "pnpm --dir ../.. exec tsx apps/web/scripts/prepare-prisma-client-for-build.ts",
     );
     assert.match(buildScript, /pnpm typecheck:prepared/u);
-    assert.match(buildScript, /pnpm changelog:generate/u);
     assert.match(buildScript, /bash scripts\/run-production-next-build\.sh/u);
     assert.doesNotMatch(buildScript, /&& next build &&/u);
     assert.equal(
@@ -2349,11 +2348,11 @@ describe("hosted web production migration guard", () => {
     );
     assert.equal(
       preparedTypecheckScript,
-      "pnpm changelog:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs web -p tsconfig.json --pretty false",
+      "pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs web -p tsconfig.json --pretty false",
     );
     assert.equal(
       watchTypecheckScript,
-      "pnpm changelog:generate && pnpm health-commons:generate && pnpm prisma:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs watch -p tsconfig.json --pretty false --watch --tsBuildInfoFile typecheck.watch.tsbuildinfo",
+      "pnpm health-commons:generate && pnpm prisma:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs watch -p tsconfig.json --pretty false --watch --tsBuildInfoFile typecheck.watch.tsbuildinfo",
     );
     assert.match(
       exactDeploymentVerificationScript,
@@ -2467,11 +2466,6 @@ describe("hosted web production migration guard", () => {
       buildScript.indexOf("pnpm prisma:generate:build") <
         buildScript.indexOf("run-production-next-build.sh"),
       "non-mutating build prep must finish before next build",
-    );
-    assert.ok(
-      buildScript.indexOf("pnpm changelog:generate") <
-        buildScript.indexOf("pnpm typecheck:prepared"),
-      "the changelog module must exist before the TypeScript source check",
     );
     assert.ok(
       buildScript.indexOf("pnpm typecheck:prepared") <

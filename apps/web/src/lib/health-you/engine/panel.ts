@@ -1,15 +1,19 @@
 import { clamp, factor } from "./daily";
+import type { RowReading } from "./lab-draws";
 import {
+  day,
   fields,
   coef,
   interp,
   model,
   native,
+  number,
   percentile,
   refs,
   curveAt,
   sumYears,
   roundEven,
+  type MemberEvidence,
   type Rows,
   type Sex,
 } from "./model";
@@ -104,7 +108,53 @@ function addPanelReference(rows: Rows, age: number, sex: Sex, year: number) {
   }
 }
 
-export function centerPanel(rows: Rows, age: number, sex: Sex, year: number, soloRdw: boolean) {
+/** What the app says of each blood row's result on the snapshot date. */
+export interface RangeVerdicts {
+  at: string;
+  readings: Readonly<Record<string, RowReading>>;
+  ranges: MemberEvidence["row_ranges"];
+}
+
+/** The latest range for a worked-out row dated on or before the snapshot date. Of several that day, the last listed. */
+function rowRange(entries: readonly unknown[] | undefined, at: string) {
+  let latest: { date: string; entry: unknown[] } | undefined;
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!Array.isArray(entry) || entry.length !== 4) continue;
+    const date = day(entry[0]);
+    if (date && date <= at && (!latest || date >= latest.date)) latest = { date, entry };
+  }
+  return latest?.entry;
+}
+
+/** Past a limit, or on it when the range leaves its limits out. A limit that is not a number is an open side. */
+function outside(value: number, [, low, high, exclusive]: unknown[]) {
+  const past = (limit: unknown, side: 1 | -1) =>
+    typeof limit === "number" && Number.isFinite(limit) &&
+    ((value - limit) * side > 0 || (exclusive === true && value === limit));
+  return past(low, -1) || past(high, 1);
+}
+
+/**
+ * A blood result the app flags high or low earns no years. The app decides what is flagged: a row that reads a lab
+ * record takes the verdict on the records its value came from and must show their value, and a row the model
+ * works out is read against the range of its own test's latest report. A row that costs years is left alone.
+ */
+function removeFlaggedCredits(rows: Rows, { at, readings, ranges }: RangeVerdicts) {
+  for (const [key, reading] of Object.entries(readings)) {
+    const row = rows[key];
+    if (!row || !(row.years < 0)) continue;
+    const shown = number(row.value);
+    const range = reading === "workedOut" ? rowRange(ranges?.[key], at) : undefined;
+    const flagged = reading === "workedOut"
+      ? shown !== null && range !== undefined && outside(shown, range)
+      : reading.flagged && reading.value === shown;
+    if (!flagged) continue;
+    for (const field of ["years", "current_years", "projected_years"] as const)
+      if (typeof row[field] === "number") row[field] = 0;
+  }
+}
+
+export function centerPanel(rows: Rows, age: number, sex: Sex, year: number, soloRdw: boolean, verdicts: RangeVerdicts) {
   const w = projectionWeight(age);
   if (soloRdw && rows.rdw) {
     const row = rows.rdw,
@@ -154,6 +204,7 @@ export function centerPanel(rows: Rows, age: number, sex: Sex, year: number, sol
         "Range of 2009–14 survey medians for " + (key === "bmi" ? "BMI" : "systolic pressure");
   }
   addPanelReference(rows, age, sex, year);
+  removeFlaggedCredits(rows, verdicts);
   const gap = sumYears(Object.values(rows).map((r) => r.years)),
     limit = model.policy.max_display_gap;
   if (Math.abs(gap) > limit) {

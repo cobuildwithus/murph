@@ -9,9 +9,9 @@ import type { Observation } from "../../src/lib/health-you/engine/model";
 import { bundleSchema } from "../../src/lib/health-you/contract";
 
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
-import { buildViews, emptyYou } from "../../src/lib/health-you/views";
-import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
-import { typicalRange } from "../../src/lib/health-you/typical-ranges";
+import { buildViews, emptyYou, withLabVerdicts } from "../../src/lib/health-you/views";
+import { printedDecimals, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
+import { labVerdict } from "../../src/lib/health-you/typical-ranges";
 import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
 
 const dir = fileURLToPath(new URL("../../test/fixtures/health-you/goldens/", import.meta.url));
@@ -20,7 +20,8 @@ function write(name: string, value: unknown) {
   writeFileSync(path.join(dir, name + ".json"), JSON.stringify(value, null, 2) + "\n");
 }
 const profile = { memberId: "synthetic-member", firstName: "Example" };
-// Made-up reporting-lab ranges. Insulin, homocysteine and hs-CRP come with none, so they show Murph's typical range.
+// Made-up reporting-lab ranges. Insulin and homocysteine come with none, so they show Murph's typical range. A test
+// Murph has a range of its own for (hs-CRP, which comes with none, and most of these) is read on that range instead.
 const labRanges: Record<string, LabBounds> = {
   albumin: { low: 3.6, high: 5.1 },
   "alkaline-phosphatase": { low: 36, high: 130 },
@@ -83,26 +84,26 @@ for (const [name, id] of [
     const key = resolveLabResultMetricDefinition(String(r.marker))?.key;
     if (!key) return [];
     const range = lookup(labRanges, key), value = Number(r.value);
-    const typical = range ? undefined
-      : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true, name: String(r.marker) }, member);
     return [{
       date: String(r.date),
       key,
       label: youLabel(String(r.marker))!,
       unit: String(r.unit),
       value,
+      decimals: printedDecimals(value),
       system: markerSystem(String(r.marker)),
-      flag: labFlag(value, null, range),
-      ...(range && { range }),
-      ...(typical && { typical }),
+      ...labVerdict(key, { value, unit: String(r.unit), flag: null, range, unranged: !range,
+        fasting: typeof r.fasting === "boolean" ? r.fasting : null, name: String(r.marker) }, member),
       modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
+      analyte: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
     }];
   });
   const bundle = bundleSchema.parse(
     buildViews({
       asOf,
       timeZone: "UTC",
-      evidence,
+      // As the server builds it: the age reads each lab result with the flag these views give it.
+      evidence: withLabVerdicts(evidence, markers),
       sourceRevision: "synthetic",
       historyFrom: evidence.joined!,
       markers,

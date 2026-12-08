@@ -355,27 +355,11 @@ async function requestElevenLabsAudio(input: {
     }
 
     if (diagnostics.status !== null && diagnostics.status >= 400) {
-      const status = diagnostics.status
-      const responseBody = readElevenLabsErrorBody({
-        rawText: diagnostics.errorBodyText,
-        requestId: diagnostics.requestId,
+      throw createElevenLabsHttpFailureError({
+        diagnostics,
+        operation: input.operation,
+        startedAtMs,
       })
-      throw new VaultCliError(
-        'ELEVENLABS_API_REQUEST_FAILED',
-        `ElevenLabs ${input.operation} request failed with HTTP ${status}.`,
-        {
-          elapsedMs: Date.now() - startedAtMs,
-          failureStage: 'http',
-          operation: input.operation,
-          provider: 'elevenlabs',
-          providerErrorCode: responseBody.code,
-          providerErrorMessage: responseBody.message,
-          providerRequestId: responseBody.requestId,
-          responseBodyTextLength: responseBody.textLength,
-          retryable: status === 408 || status === 429 || status >= 500,
-          status,
-        },
-      )
     }
 
     const timedOut = timeout.timedOut() ||
@@ -404,6 +388,52 @@ async function requestElevenLabsAudio(input: {
   } finally {
     timeout.cleanup()
   }
+}
+
+export const HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again. Starter text chat still works within its remaining allowance.'
+
+function createElevenLabsHttpFailureError(input: {
+  diagnostics: ElevenLabsRequestDiagnostics
+  operation: 'music' | 'speech'
+  startedAtMs: number
+}): VaultCliError {
+  const status = input.diagnostics.status ?? 500
+  const responseBody = readElevenLabsErrorBody({
+    rawText: input.diagnostics.errorBodyText,
+    requestId: input.diagnostics.requestId,
+  })
+  const baseContext = {
+    elapsedMs: Date.now() - input.startedAtMs,
+    failureStage: 'http',
+    operation: input.operation,
+    provider: 'elevenlabs',
+    providerErrorCode: responseBody.code,
+    providerErrorMessage: responseBody.message,
+    providerRequestId: responseBody.requestId,
+    responseBodyTextLength: responseBody.textLength,
+    status,
+  }
+  if (
+    input.operation === 'music' &&
+    status === 403 &&
+    responseBody.code === 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED'
+  ) {
+    return new VaultCliError(
+      'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED',
+      HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE,
+      {
+        ...baseContext,
+        providerErrorMessage: HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE,
+        retryable: false,
+      },
+    )
+  }
+  return new VaultCliError(
+    'ELEVENLABS_API_REQUEST_FAILED',
+    `ElevenLabs ${input.operation} request failed with HTTP ${status}.`,
+    { ...baseContext, retryable: status === 408 || status === 429 || status >= 500 },
+  )
 }
 
 function isSuccessfulStatus(status: number | null): boolean {

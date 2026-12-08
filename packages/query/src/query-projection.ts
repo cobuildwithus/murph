@@ -15,6 +15,7 @@ import {
 } from "@murphai/health-metrics";
 
 import type {
+  AutomaticMealPhotoCloseoutEventFilters,
   PublicSourceSleepTimes,
   PublicSourceWindow,
   PublicSourceWindowRequest,
@@ -63,7 +64,9 @@ import type {
 } from "./search-shared.ts";
 import {
   listStoredCanonicalEntities,
+  parseAutomaticMealPhotoCloseoutOccurrenceTime,
   readStoredVaultSource,
+  selectAutomaticMealPhotoCloseoutEntities,
 } from "./projection/entity-store.ts";
 import {
   readProjectionStatus,
@@ -227,6 +230,64 @@ export async function listCanonicalEventEntitiesRuntime(
         return true;
       });
     });
+  } finally {
+    endWait();
+  }
+}
+
+/** Event-only automatic meal photo closeout queue: reuses a fresh entities
+ * section when available and otherwise reads only meal event sources without
+ * rebuilding the shared SQLite query projection.
+ */
+export async function listAutomaticMealPhotoCloseoutEventEntitiesRuntime(
+  vaultRoot: string,
+  filters: AutomaticMealPhotoCloseoutEventFilters,
+): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
+  const occurrenceAt = new Date(
+    parseAutomaticMealPhotoCloseoutOccurrenceTime(filters.occurrenceAt),
+  ).toISOString();
+  const indexedFilters: QueryCanonicalEntityFilters = {
+    automaticMealPhotoCloseoutAt: occurrenceAt,
+    family: "event",
+    kinds: ["meal"],
+    limit: filters.limit ?? null,
+    to: filters.to,
+  };
+  const tryFresh = (locked: boolean) =>
+    timeCliPhase("query-freshness", () =>
+      tryReadFreshSection(
+        vaultRoot,
+        "entities",
+        (database) => listStoredCanonicalEntities(database, indexedFilters),
+        locked,
+      ));
+
+  const indexed = await tryFresh(false);
+  if (indexed !== null) return indexed.value;
+
+  const endWait = startCliPhase("query-wait");
+  const lockOptions = filters.lockTimeoutMs !== undefined
+    ? { timeoutMs: filters.lockTimeoutMs }
+    : undefined;
+  try {
+    return await withCanonicalWriteLock(vaultRoot, async () => {
+      endWait();
+      const lockedIndexed = await tryFresh(true);
+      if (lockedIndexed !== null) return lockedIndexed.value;
+      const entities = await timeCliPhase("query-source-read", () =>
+        readCanonicalEntityFamilySource(vaultRoot, "event", { eventKinds: ["meal"] }));
+      const dateBounded = filters.to
+        ? entities.filter((entity) => {
+            const date = entity.date ?? entity.occurredAt?.slice(0, 10) ?? null;
+            return date !== null && date <= filters.to!;
+          })
+        : entities;
+      return selectAutomaticMealPhotoCloseoutEntities(
+        dateBounded,
+        occurrenceAt,
+        filters.limit,
+      );
+    }, lockOptions);
   } finally {
     endWait();
   }

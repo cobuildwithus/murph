@@ -2150,8 +2150,8 @@ UDP and body-budget paths. No database migration or new telemetry sink is needed
 ### Private weekly usage audit rejection
 
 The existing caught `submit-product-feedback` classification may add one optional
-`productFeedbackAuditRejection` scalar: `wrong_kind`, `changelog_linked`,
-`missing_prefix`, `summary_too_long`, or `empty_report`. The canonical boolean
+`productFeedbackAuditRejection` scalar: `wrong_kind`, `missing_prefix`,
+`summary_too_long`, or `empty_report`. The canonical boolean
 audit validator remains the sole acceptance owner and reports the first failing
 rule in its existing short-circuit order. Its unchanged 1,800-character bound
 runs after the prefix check and before the empty-report check, emitting
@@ -2201,7 +2201,7 @@ WITH anchor AS (
   CROSS JOIN LATERAL (
     SELECT CASE WHEN release_sha ~ '^[a-f0-9]{40}$' THEN release_sha END AS release_sha,
       CASE WHEN details_json->>'productFeedbackAuditRejection' IN
-      ('wrong_kind', 'changelog_linked', 'missing_prefix', 'summary_too_long', 'empty_report')
+      ('wrong_kind', 'missing_prefix', 'summary_too_long', 'empty_report')
       THEN details_json->>'productFeedbackAuditRejection' END AS rejection
     FROM hosted_assistant_runtime_issue
     WHERE environment = 'hosted'
@@ -2220,7 +2220,6 @@ WITH anchor AS (
 )
 SELECT w.period, s.release_sha, count(s.period) AS sampled_caught_failure_rows,
        count(*) FILTER (WHERE s.rejection = 'wrong_kind') AS wrong_kind,
-       count(*) FILTER (WHERE s.rejection = 'changelog_linked') AS changelog_linked,
        count(*) FILTER (WHERE s.rejection = 'missing_prefix') AS missing_prefix,
        count(*) FILTER (WHERE s.rejection = 'summary_too_long') AS summary_too_long,
        count(*) FILTER (WHERE s.rejection = 'empty_report') AS empty_report,

@@ -365,7 +365,6 @@ export function buildAssistantProductFeedbackIdempotencyKey(input: {
     .update(JSON.stringify({
       acceptedInputIds: latestAcceptedInputId ? [latestAcceptedInputId] : [],
       kind: input.feedback.kind,
-      relatedChangelogItemIds: [...new Set(input.feedback.relatedChangelogItemIds)].sort(),
     }))
     .digest('hex')
 }
@@ -375,7 +374,6 @@ function normalizeAssistantProductFeedback(
 ): Omit<HostedRuntimeProductFeedbackRecord, 'idempotencyKey'> {
   return {
     kind: feedback.kind,
-    relatedChangelogItemIds: [...new Set(feedback.relatedChangelogItemIds)],
     summary: feedback.summary,
   }
 }

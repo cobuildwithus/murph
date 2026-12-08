@@ -24,7 +24,6 @@ export const docByteBudgets = {
   ".agents/skills/feedback-diagnostics/SKILL.md": 1_100,
   ".agents/skills/frog/SKILL.md": 1_900,
   ".agents/skills/incident-response/SKILL.md": 1_500,
-  ".agents/skills/write-changelog/SKILL.md": 4_700,
 };
 
 export function checkByteBudget(path, size, maxBytes) {

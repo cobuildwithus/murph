@@ -2,13 +2,26 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { addMeal, initializeVault, readEvent, removeAutomaticMealPhoto, runMealPhotoMaintenance } from '@murphai/core'
-import { readMealNutritionTotals, readVault } from '@murphai/query'
+import {
+  addMeal,
+  importDeviceBatch,
+  initializeVault,
+  readEvent,
+  removeAutomaticMealPhoto,
+  runMealPhotoMaintenance,
+  withCanonicalWriteLock,
+  withHostedCanonicalWritePort,
+} from '@murphai/core'
+import { getQueryProjectionStatus, readMealNutritionTotals, readVault } from '@murphai/query'
 import { createBrowserVaultReplica } from '@murphai/query/browser-replica'
 import { deleteMealRecord, listAutomaticMealPhotoCloseoutWorkRecords, listMealRecords, showMealRecord } from '@murphai/vault-usecases/records'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canSkipManagedAutomaticMealCloseout } from '../src/assistant/automatic-meal-closeout-eligibility.js'
-import { MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID } from '../src/assistant/managed-automations.js'
+import { getAssistantCronStatus } from '../src/assistant/cron.js'
+import {
+  ensureAutomaticMealCloseoutAutomation,
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+} from '../src/assistant/managed-automations.js'
 
 describe('automatic meal closeout eligibility', () => {
   let root: string
@@ -124,5 +137,73 @@ describe('automatic meal closeout eligibility', () => {
     const invalidVault = path.join(root, 'not-a-directory')
     await writeFile(invalidVault, 'invalid vault')
     await expect(check({ vaultRoot: invalidVault })).rejects.toThrow()
+  })
+
+  it('projects meal closeout cron wakes inside canonical writes without deadlocking, rebuilding SQLite, or blocking on foreign locks', async () => {
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: {
+        channel: 'telegram',
+        deliverySource: null,
+        deliveryTarget: 'room-1',
+        identityId: null,
+        participantId: null,
+        threadId: 'room-1',
+        threadIsDirect: true,
+      },
+      now: new Date('2030-05-08T18:00:00.000Z'),
+      vaultRoot,
+    })
+
+    const observedNextRuns: Array<string | null> = []
+    await withHostedCanonicalWritePort(
+      {
+        async persistCanonicalWrite() {
+          const status = await getAssistantCronStatus(vaultRoot)
+          observedNextRuns.push(status.nextRunAt)
+        },
+      },
+      async () => {
+        // Wearable sample write under outer withCanonicalWriteLock: no retained meal photo -> idle wake suppressed.
+        await importDeviceBatch({
+          vaultRoot,
+          provider: 'garmin',
+          importedAt: '2030-05-08T18:00:00.000Z',
+          samples: [{
+            stream: 'steps',
+            recordedAt: '2030-05-08T17:55:00.000Z',
+            unit: 'count',
+            sample: { value: 42 },
+            externalRef: { system: 'garmin', resourceType: 'sample', resourceId: 'steps-1' },
+          }],
+        })
+        // Append-style meal capture without outer withCanonicalWriteLock: retained photo -> wake preserved.
+        await capture()
+      },
+    )
+
+    expect(observedNextRuns).toHaveLength(2)
+    expect(observedNextRuns[0]).toBeNull()
+    expect(observedNextRuns[1]).not.toBeNull()
+    expect((await getQueryProjectionStatus(vaultRoot)).exists).toBe(false)
+
+    // Foreign lock holder (e.g. concurrent deferred attachment backup) causes wake
+    // projection to fail fast on lock acquisition and return the conservative wake.
+    let releaseForeign!: () => void
+    let markForeignHeld!: () => void
+    const foreignHeld = new Promise<void>(resolve => { markForeignHeld = resolve })
+    const foreignOwner = withCanonicalWriteLock(vaultRoot, async () => {
+      markForeignHeld()
+      await new Promise<void>(resolve => { releaseForeign = resolve })
+    })
+    await foreignHeld
+    try {
+      const startedAt = performance.now()
+      const status = await getAssistantCronStatus(vaultRoot)
+      expect(performance.now() - startedAt).toBeLessThan(2_000)
+      expect(status.nextRunAt).not.toBeNull()
+    } finally {
+      releaseForeign()
+      await foreignOwner
+    }
   })
 })

@@ -1,4 +1,5 @@
 import { ambulatoryWorkout, timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
+import { score } from "../health-you/engine";
 import { offset } from "../health-you/engine/model";
 import { classes } from "./types";
 import { absoluteRun, workoutPricingAction } from "./typed-workout";
@@ -6,7 +7,7 @@ import { sourceCandidate, workoutCalendar, workoutForPin } from "./workout-sourc
 import { expect, it } from "vitest";
 import type { YouInputs } from "../health-you/evidence";
 import { cardQuote, quoteCleared } from "./owner-view";
-import { estimateGoal, pay } from "./earning-week";
+import { earningVersions, estimateGoal, pay, replayWeek, storedPin, type OpenedRow } from "./earning-week";
 import { workoutCandidates } from "./workout-admission";
 import { WorkoutReservations } from "./workout-reservations";
 import type { ProjectedWorkout } from "./workout-source";
@@ -35,6 +36,44 @@ it("honors dated restrictions and a reconstructible anchor", () => {
   expect(datedClearance(input).dates).toEqual([]);
   input.ageHistoryFrom = monday;
   expect(buildPin(input, monday)).toBeNull();
+});
+
+it("pins a new week the same whether or not a blood result is flagged", () => {
+  const input = source(), anchor = offset(monday, -1), drawn = offset(monday, -20);
+  const labs = (flag?: "low") => [
+    // Below a made-up printed range, where the model's curve still gives a credit, and one result beside it.
+    { date: drawn, marker: "alp", value: 30, unit: "U/L", range_flag: flag },
+    { date: drawn, marker: "albumin", value: 4.2, unit: "g/dL" },
+  ];
+  const plain = { ...input, evidence: { ...input.evidence, labs: labs() } };
+  const flagged = { ...input, evidence: { ...input.evidence, labs: labs("low") } };
+  // The age does read the flag: the credit is there without it and gone with it.
+  expect(score(plain.evidence, anchor)!.rows.alp.years).toBeLessThan(0);
+  expect(score(flagged.evidence, anchor)!.rows.alp.years).toBe(0);
+  const pin = buildPin(flagged, monday)!;
+  // The pin's risk inputs come from the snapshot the rule never runs on, and its reserve from habit rows alone.
+  // Both results are in them, so the pin is the one r26.2 gave.
+  expect(pin).toEqual(buildPin(plain, monday));
+  expect(pin.gap).not.toBe(0);
+  expect(pin.coverage).toBeGreaterThan(0);
+});
+
+it("prices a week already pinned from its stored pin, whichever model pinned it", () => {
+  // Numbers today's scorer would not give this member: the stored pin is read, never rebuilt.
+  const pin = { ...buildPin(source(), monday, ["garmin"], ["garmin"])!, lane: "steps" as const, step_provider: "garmin",
+    gap: -3.25, coverage: 0.5, panel: 0.75 };
+  const pinned = (modelVersion: string): OpenedRow => ({ kind: "week_pin", weekStart: monday, version: 4,
+    state: { pin, catalogVersion: earningVersions.catalogVersion, modelVersion }, day: monday, sequence: 1, createdAt: clock });
+  const stored = storedPin([pinned("r26.2")])!;
+  expect(stored.pin).toEqual(pin);
+  expect(stored).toEqual(storedPin([pinned(earningVersions.modelVersion)]));
+  const steps = { id: "steps_day/" + monday, kind: "steps_day", dose: 9000, day: monday, received: monday, proof: "device",
+    original: true, provider: "garmin", full_wear: true, eligible_on_day: true, complete: true, identity_resolved: true };
+  const paid = (rows: OpenedRow[]) => pay(replayWeek(storedPin(rows)!.pin, rows),
+    { action: steps, observedAt: clock.toISOString(), sourceId: "steps", sourceKind: "vault", revision: "fixture" }, 4)!;
+  const before = paid([pinned("r26.2")]), now = paid([pinned(earningVersions.modelVersion)]);
+  expect(before.standard[1]).toBeGreaterThan(0);
+  expect(before).toEqual(now);
 });
 
 it("requires one settled observation on the pinned step stream", () => {

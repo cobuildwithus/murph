@@ -67,6 +67,8 @@ const cacheSchema = z.object({
     }).optional(),
   }).optional(),
 });
+// 32: Murph's own range decides 32 lab tests whatever their lab printed, so a cached view's flags, bars and years are stale.
+// 31: one result per analyte, with its value text, comparator or worked-out mark; rows carry their lab's flag.
 // 30: goal facts reconcile watch source dates and retain intervals for every matched copy.
 // 29: goal facts retain timed watch runs for matching phone recordings.
 // 28: a lab result sent with no range carries Murph's typical range, marked as Murph's.
@@ -80,7 +82,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 30;
+export const YOU_SCHEMA_VERSION = 32;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }

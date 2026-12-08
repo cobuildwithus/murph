@@ -168,7 +168,7 @@
       "bar": {
         "zones": [
           {
-            "to": 0.4083333333333333,
+            "to": 0.4166666666666667,
             "tone": "healthy"
           },
           {
@@ -184,8 +184,8 @@
         "youText": "79",
         "labels": [
           {
-            "at": 0.4083333333333333,
-            "text": "89"
+            "at": 0.4166666666666667,
+            "text": "90"
           }
         ],
         "stepped": false
@@ -218,7 +218,7 @@
             "tone": "off"
           },
           {
-            "to": 0.497777777259259,
+            "to": 0.35555555518518506,
             "tone": "near"
           },
           {
@@ -234,8 +234,8 @@
         "youText": "15.2",
         "labels": [
           {
-            "at": 0.497777777259259,
-            "text": "13.2"
+            "at": 0.35555555518518506,
+            "text": "12"
           },
           {
             "at": 0.9599999989999999,
@@ -257,7 +257,7 @@
       "label": "Red cell size range",
       "icon": "rdw",
       "group": "blood",
-      "value": "12.5",
+      "value": "12.45",
       "unit": "%",
       "target": null,
       "change": null,
@@ -268,11 +268,7 @@
       "bar": {
         "zones": [
           {
-            "to": 0.04000000100000003,
-            "tone": "near"
-          },
-          {
-            "to": 0.588571429,
+            "to": 0.5384615384615384,
             "tone": "healthy"
           },
           {
@@ -280,15 +276,11 @@
             "tone": "near"
           }
         ],
-        "you": 0.23885714364999994,
-        "youText": "12.5%",
+        "you": 0.14615384615384605,
+        "youText": "12.45%",
         "labels": [
           {
-            "at": 0.04000000100000003,
-            "text": "11%"
-          },
-          {
-            "at": 0.588571429,
+            "at": 0.5384615384615384,
             "text": "15%"
           }
         ],
@@ -418,7 +410,7 @@
       "bar": {
         "zones": [
           {
-            "to": 0.2666666666666666,
+            "to": 0.2833333333333334,
             "tone": "healthy"
           },
           {
@@ -434,8 +426,8 @@
         "youText": "5.2%",
         "labels": [
           {
-            "at": 0.2666666666666666,
-            "text": "5.6%"
+            "at": 0.2833333333333334,
+            "text": "5.7%"
           }
         ],
         "stepped": false
@@ -453,7 +445,7 @@
       "label": "Creatinine",
       "icon": "creatinine",
       "group": "blood",
-      "value": "0.9",
+      "value": "0.89",
       "unit": "mg/dL",
       "target": null,
       "change": null,
@@ -477,7 +469,7 @@
           }
         ],
         "you": 0.1193043487434783,
-        "youText": "0.9",
+        "youText": "0.89",
         "labels": [
           {
             "at": 0.04000000100000002,
@@ -611,8 +603,12 @@
       "bar": {
         "zones": [
           {
-            "to": 0.29292929292929293,
+            "to": 0.1919191919191919,
             "tone": "healthy"
+          },
+          {
+            "to": 0.29292929292929293,
+            "tone": "near"
           },
           {
             "to": 1,
@@ -623,8 +619,8 @@
         "youText": "0.6",
         "labels": [
           {
-            "at": 0.29292929292929293,
-            "text": "3"
+            "at": 0.1919191919191919,
+            "text": "2"
           }
         ],
         "stepped": false
@@ -748,7 +744,7 @@
             "tone": "near"
           },
           {
-            "to": 0.7020689658275862,
+            "to": 0.6358620693448275,
             "tone": "healthy"
           },
           {
@@ -764,8 +760,8 @@
             "text": "80"
           },
           {
-            "at": 0.7020689658275862,
-            "text": "100"
+            "at": 0.6358620693448275,
+            "text": "98"
           }
         ],
         "stepped": false
@@ -785,6 +781,7 @@
       "key": "alkaline-phosphatase",
       "label": "Alkaline phosphatase",
       "value": 66,
+      "valueText": "66",
       "unit": "U/L",
       "flag": "normal"
     },
@@ -792,6 +789,7 @@
       "key": "creatinine",
       "label": "Creatinine",
       "value": 0.89,
+      "valueText": "0.89",
       "unit": "mg/dL",
       "flag": "normal"
     },
@@ -799,6 +797,7 @@
       "key": "egfr",
       "label": "Kidney filtration",
       "value": 110,
+      "valueText": "110",
       "unit": "mL/min/1.73 m²",
       "flag": "normal"
     },
@@ -806,6 +805,7 @@
       "key": "ferritin",
       "label": "Iron stores",
       "value": 95,
+      "valueText": "95",
       "unit": "ng/mL",
       "flag": "normal"
     },
@@ -813,6 +813,7 @@
       "key": "glucose",
       "label": "Glucose",
       "value": 89,
+      "valueText": "89",
       "unit": "mg/dL",
       "flag": "normal"
     },
@@ -820,6 +821,7 @@
       "key": "hba1c",
       "label": "Blood sugar (A1c)",
       "value": 5.2,
+      "valueText": "5.2",
       "unit": "%",
       "flag": "normal"
     },
@@ -827,6 +829,7 @@
       "key": "hdl-c",
       "label": "HDL cholesterol",
       "value": 57,
+      "valueText": "57",
       "unit": "mg/dL",
       "flag": "normal"
     },
@@ -834,6 +837,7 @@
       "key": "hs-crp",
       "label": "Inflammation",
       "value": 0.6,
+      "valueText": "0.6",
       "unit": "mg/L",
       "flag": "normal"
     },
@@ -841,6 +845,7 @@
       "key": "insulin",
       "label": "Insulin",
       "value": 5,
+      "valueText": "5",
       "unit": "uIU/mL",
       "flag": "normal"
     },
@@ -848,6 +853,7 @@
       "key": "iron",
       "label": "Blood iron",
       "value": 95,
+      "valueText": "95",
       "unit": "µg/dL",
       "flag": "normal"
     },
@@ -855,6 +861,7 @@
       "key": "ldl-c",
       "label": "LDL cholesterol",
       "value": 96,
+      "valueText": "96",
       "unit": "mg/dL",
       "flag": "normal"
     },
@@ -862,6 +869,7 @@
       "key": "mean-corpuscular-volume",
       "label": "Average red cell size",
       "value": 88,
+      "valueText": "88",
       "unit": "fL",
       "flag": "normal"
     },
@@ -869,6 +877,7 @@
       "key": "platelet-count",
       "label": "Platelets",
       "value": 235,
+      "valueText": "235",
       "unit": "thousand/µL",
       "flag": "normal"
     },
@@ -876,6 +885,7 @@
       "key": "thyroid-stimulating-hormone",
       "label": "Thyroid-stimulating hormone",
       "value": 1.8,
+      "valueText": "1.8",
       "unit": "mIU/L",
       "flag": "normal"
     },
@@ -883,6 +893,7 @@
       "key": "total-cholesterol",
       "label": "Total cholesterol",
       "value": 172,
+      "valueText": "172",
       "unit": "mg/dL",
       "flag": "normal"
     },
@@ -890,6 +901,7 @@
       "key": "triglycerides",
       "label": "Fasting triglycerides",
       "value": 83,
+      "valueText": "83",
       "unit": "mg/dL",
       "flag": "normal"
     }
@@ -906,6 +918,7 @@
             "key": "albumin",
             "label": "Albumin",
             "value": 4.6,
+            "valueText": "4.6",
             "unit": "g/dL",
             "flag": "normal"
           },
@@ -913,6 +926,7 @@
             "key": "alkaline-phosphatase",
             "label": "Alkaline phosphatase",
             "value": 66,
+            "valueText": "66",
             "unit": "U/L",
             "flag": "normal"
           }
@@ -925,6 +939,7 @@
             "key": "apob",
             "label": "Apolipoprotein B",
             "value": 79,
+            "valueText": "79",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -932,6 +947,7 @@
             "key": "hdl-c",
             "label": "HDL cholesterol",
             "value": 57,
+            "valueText": "57",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -939,6 +955,7 @@
             "key": "ldl-c",
             "label": "LDL cholesterol",
             "value": 96,
+            "valueText": "96",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -946,6 +963,7 @@
             "key": "total-cholesterol",
             "label": "Total cholesterol",
             "value": 172,
+            "valueText": "172",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -953,6 +971,7 @@
             "key": "triglycerides",
             "label": "Fasting triglycerides",
             "value": 83,
+            "valueText": "83",
             "unit": "mg/dL",
             "flag": "normal"
           }
@@ -965,6 +984,7 @@
             "key": "creatinine",
             "label": "Creatinine",
             "value": 0.89,
+            "valueText": "0.89",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -972,6 +992,7 @@
             "key": "egfr",
             "label": "Kidney filtration",
             "value": 110,
+            "valueText": "110",
             "unit": "mL/min/1.73 m²",
             "flag": "normal"
           }
@@ -984,6 +1005,7 @@
             "key": "ferritin",
             "label": "Iron stores",
             "value": 95,
+            "valueText": "95",
             "unit": "ng/mL",
             "flag": "normal"
           },
@@ -991,6 +1013,7 @@
             "key": "homocysteine",
             "label": "Homocysteine",
             "value": 8,
+            "valueText": "8",
             "unit": "µmol/L",
             "flag": "normal"
           },
@@ -998,6 +1021,7 @@
             "key": "hs-crp",
             "label": "Inflammation",
             "value": 0.6,
+            "valueText": "0.6",
             "unit": "mg/L",
             "flag": "normal"
           },
@@ -1005,6 +1029,7 @@
             "key": "iron",
             "label": "Blood iron",
             "value": 95,
+            "valueText": "95",
             "unit": "µg/dL",
             "flag": "normal"
           },
@@ -1012,6 +1037,7 @@
             "key": "thyroid-stimulating-hormone",
             "label": "Thyroid-stimulating hormone",
             "value": 1.8,
+            "valueText": "1.8",
             "unit": "mIU/L",
             "flag": "normal"
           }
@@ -1024,6 +1050,7 @@
             "key": "glucose",
             "label": "Glucose",
             "value": 89,
+            "valueText": "89",
             "unit": "mg/dL",
             "flag": "normal"
           },
@@ -1031,6 +1058,7 @@
             "key": "hba1c",
             "label": "Blood sugar (A1c)",
             "value": 5.2,
+            "valueText": "5.2",
             "unit": "%",
             "flag": "normal"
           },
@@ -1038,6 +1066,7 @@
             "key": "insulin",
             "label": "Insulin",
             "value": 5,
+            "valueText": "5",
             "unit": "uIU/mL",
             "flag": "normal"
           }
@@ -1050,6 +1079,7 @@
             "key": "hemoglobin",
             "label": "Hemoglobin",
             "value": 15.2,
+            "valueText": "15.2",
             "unit": "g/dL",
             "flag": "normal"
           },
@@ -1057,6 +1087,7 @@
             "key": "lymphocyte-percentage",
             "label": "Lymphocytes",
             "value": 32,
+            "valueText": "32",
             "unit": "%",
             "flag": "normal"
           },
@@ -1064,6 +1095,7 @@
             "key": "mean-corpuscular-volume",
             "label": "Average red cell size",
             "value": 88,
+            "valueText": "88",
             "unit": "fL",
             "flag": "normal"
           },
@@ -1071,6 +1103,7 @@
             "key": "platelet-count",
             "label": "Platelets",
             "value": 235,
+            "valueText": "235",
             "unit": "thousand/µL",
             "flag": "normal"
           },
@@ -1078,6 +1111,7 @@
             "key": "red-cell-distribution-width",
             "label": "Red cell size range",
             "value": 12.45,
+            "valueText": "12.45",
             "unit": "%",
             "flag": "normal"
           },
@@ -1085,6 +1119,7 @@
             "key": "white-blood-cell-count",
             "label": "White blood cells",
             "value": 5.8,
+            "valueText": "5.8",
             "unit": "thousand/µL",
             "flag": "normal"
           }

@@ -395,6 +395,7 @@ export async function readActiveHostedMemberAccess(input: {
 /** Strict personal or existing room sponsorship for spending subsidies. This
  * preserves room/game eligibility without treating lapsed product access as funding. */
 export async function readStrictHostedMemberAccess(input: {
+  includeGames?: boolean;
   memberId: string;
   now?: Date;
   prisma?: HostedOnboardingReadClient;
@@ -407,7 +408,9 @@ export async function readStrictHostedMemberAccess(input: {
       { threadContainer: { isNot: null }, AND: [activeHostedMemberAccessWithParticipantsWhere(input.now, false)] },
     ] },
   });
-  return member !== null || (await readGameChatAccessIds({ memberIds: [input.memberId], now: input.now, prisma })).has(input.memberId);
+  if (member !== null) return true;
+  if (input.includeGames === false) return false;
+  return (await readGameChatAccessIds({ memberIds: [input.memberId], now: input.now, prisma })).has(input.memberId);
 }
 
 /** Ordinary paid/participant-funded rooms retain their own balance. Only a
@@ -904,6 +907,7 @@ export async function hasAnyActiveHostedThreadContainerParticipant(input: {
  * not a spending gate: model-capable work must also check AI usage.
  */
 export async function assertActiveHostedMemberAccessAllowed(input: {
+  allowActiveThreadContainerParticipant?: boolean;
   memberId: string;
   prisma?: HostedOnboardingReadClient;
 }) {
@@ -920,7 +924,17 @@ export async function assertActiveHostedMemberAccessAllowed(input: {
     const activationProof = needsHostedActivationProof(member)
       ? await hasHostedMemberActivationProof({ memberId: input.memberId, prisma })
       : false;
-    if (hasActiveHostedMemberAccess({ ...member, activationProof })) {
+    if (
+      hasActiveHostedMemberAccess({ ...member, activationProof })
+      || (
+        input.allowActiveThreadContainerParticipant === true
+        && member.threadContainer !== null
+        && await hasAnyActiveHostedThreadContainerParticipant({
+          containerMemberId: input.memberId,
+          prisma,
+        })
+      )
+    ) {
       return member;
     }
   }

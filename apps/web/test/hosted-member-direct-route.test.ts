@@ -115,6 +115,7 @@ describe("current hosted member direct route", () => {
     mocks.readHostedMemberRoutingRecord.mockResolvedValue(preparedRoutingRecord);
     mocks.projectHostedMemberRoutingState.mockResolvedValue({
       linqChatId: "linq_home_123",
+      linqParticipantContact: { kind: "phone", lookupKey: "contact_lookup_home" },
       telegramThreadId: null,
     });
 
@@ -122,6 +123,7 @@ describe("current hosted member direct route", () => {
       memberId: "member_123",
       prisma,
     })).resolves.toEqual({
+      contactLookupKey: "contact_lookup_home",
       directRoute: { channel: "linq", threadId: "linq_home_123" },
       memberId: "member_123",
       routingRecord: preparedRoutingRecord,
@@ -142,6 +144,7 @@ describe("current hosted member direct route", () => {
     currentRoutingRecord,
   ) => {
     const prepared = {
+      contactLookupKey: null,
       directRoute: { channel: "linq" as const, threadId: "linq_home_123" },
       memberId: "member_123",
       routingRecord: routingRecord({ replyAliasLookupKey: "route-a" }),
@@ -150,9 +153,12 @@ describe("current hosted member direct route", () => {
     mocks.readHostedMemberRoutingRecord.mockResolvedValue(currentRoutingRecord);
 
     await expect(assertPreparedHostedMemberDirectRouteTx({
-      message: "Connect a current private route.",
       prepared,
       prisma: transactionPrisma,
+      routeRequired: {
+        code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
+        message: "Connect a current private route.",
+      },
     })).rejects.toMatchObject({
       code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
       httpStatus: 409,
@@ -166,6 +172,7 @@ describe("current hosted member direct route", () => {
 
   it("locks and compares verified-email state before accepting a prepared email route", async () => {
     const prepared = {
+      contactLookupKey: null,
       directRoute: {
         channel: "email" as const,
         deliveryTarget: "member@example.test",
@@ -176,9 +183,12 @@ describe("current hosted member direct route", () => {
     };
 
     await expect(assertPreparedHostedMemberDirectRouteTx({
-      message: "Connect a current private route.",
       prepared,
       prisma: transactionPrisma,
+      routeRequired: {
+        code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
+        message: "Connect a current private route.",
+      },
     })).rejects.toMatchObject({
       code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
       httpStatus: 409,
@@ -199,14 +209,18 @@ describe("current hosted member direct route", () => {
     const preparedRoutingRecord = routingRecord();
     mocks.readHostedMemberRoutingRecord.mockResolvedValue(preparedRoutingRecord);
     await expect(assertPreparedHostedMemberDirectRouteTx({
-      message: "Connect a current private route.",
       prepared: {
+        contactLookupKey: null,
         directRoute: { channel: "linq", threadId: "linq_home_123" },
         memberId: "member_123",
         routingRecord: preparedRoutingRecord,
         verifiedEmailRecord: null,
       },
       prisma: transactionPrisma,
+      routeRequired: {
+        code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
+        message: "Connect a current private route.",
+      },
     })).resolves.toBeUndefined();
 
     expect(mocks.assertActiveHostedThreadRouteContainerAccess).toHaveBeenCalledWith({

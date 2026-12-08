@@ -1742,9 +1742,7 @@ Current product admission, delivery and native runtime safety rules remain.
   Container attempt metadata and transport classification remain private-safe;
   `packages/assistant-runtime/test/hosted-device-sync-runtime.test.ts` keeps
   collection/import behind the existing job backoff rather than a second loop.
-  This is member-visible recovery, not a diagnostic-only change; its changelog
-  fragment follows `apps/web/changelog/README.md` without claiming recovery from
-  prolonged outages or bypassing permissions.
+  This is member-visible recovery, not a diagnostic-only change.
 - Hosted device-sync provider cadence and local job continuation are separate
   wake domains. Web's canonical `nextReconcileAt` carries only the provider
   schedule consumed by the global due-reconcile sweep. The first durable

@@ -1,4 +1,4 @@
-import { collectedAfter, labDraw, latestDraw, sameLabSample, type LabDraw } from "./lab-draws";
+import { collectedAfter, labDraw, latestReading, sameLabSample, type LabDraw, type RowReading } from "./lab-draws";
 import {
   between,
   coef,
@@ -120,14 +120,16 @@ function latestLabValues(data: MemberEvidence, at: string) {
     groups.set(key, group);
   }
   const values: Record<string, number> = {},
-    draws: Partial<Record<string, LabDraw>> = {};
+    draws: Partial<Record<string, LabDraw>> = {},
+    readings: Partial<Record<string, RowReading>> = {};
   for (const [key, group] of groups) {
-    const row = latestDraw(group, true);
+    const { draw: row, reading } = latestReading(group, true);
     if (!row || row.value === null) continue;
     values[key] = row.value;
     draws[key] = row;
+    readings[key] = reading;
   }
-  return { values, draws };
+  return { values, draws, readings };
 }
 function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
   const values: Record<string, number> = {};
@@ -159,6 +161,9 @@ function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
   }
   return values;
 }
+/** The lab marker a row reads its result from, where the two are named differently. */
+const readingMarkers: Record<string, string> = { fasting_glucose: "glucose", lpa_molar: "lpa" };
+
 /** A value Murph works out from another reading, and the row that reading has. */
 export const derivedFrom: Record<string, string> = { egfr: "creatinine", homa_ir: "fasting_glucose", whtr: "waist" };
 
@@ -178,15 +183,18 @@ export const unpricedLabs: ReadonlySet<string> = new Set(
       && !dosed.has(key) && !Object.values(derivedFrom).includes(key)),
 );
 
-/** Sets the filtration rate from a creatinine newer than any reported rate. Returns the creatinine-only year. */
+/**
+ * Sets the filtration rate from a creatinine newer than any reported rate. Returns whether it did, and the
+ * creatinine-only year.
+ */
 function estimateFiltration(values: Record<string, number>, draws: ReturnType<typeof latestLabValues>["draws"], age: number,
   sex: Sex) {
-  if (!draws.creatinine || (draws.egfr && !collectedAfter(draws.creatinine, draws.egfr))) return undefined;
+  if (!draws.creatinine || (draws.egfr && !collectedAfter(draws.creatinine, draws.egfr))) return { workedOut: false };
   const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
   const egfr = filtration(age, sex, values.creatinine, cystatin);
-  if (!between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) return undefined;
+  if (!between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) return { workedOut: false };
   values.egfr = egfr;
-  return cystatin === undefined ? Number(draws.creatinine.date.slice(0, 4)) : undefined;
+  return { workedOut: true, creatinineYear: cystatin === undefined ? Number(draws.creatinine.date.slice(0, 4)) : undefined };
 }
 
 /**
@@ -194,7 +202,7 @@ function estimateFiltration(values: Record<string, number>, draws: ReturnType<ty
  * value is compared directly only to place its own row.
  */
 function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null, swap?: FactorSwap) {
-  const { values, draws } = latestLabValues(data, at);
+  const { values, draws, readings } = latestLabValues(data, at);
   if (nonHdl != null) values.non_hdl = nonHdl;
   const key = swap?.key === "lpa_molar" ? "lpa" : swap?.key === "fasting_glucose" ? "glucose" : swap?.key;
   const reading = swap && key && !(key in derivedFrom) && Object.hasOwn(values, key);
@@ -208,10 +216,12 @@ function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl
     )
       values.homa_ir = (values.glucose * values.insulin) / 405;
   }
-  const egfrCreatinineYear = estimateFiltration(values, draws, age, sex);
+  const estimate = estimateFiltration(values, draws, age, sex);
   const all = { ...values, ...bodyRatios(data, at, swap) };
   if (swap && !reading && Object.hasOwn(all, swap.key)) all[swap.key] = swappedNumber(swap, swap.key, all[swap.key]);
-  return { values: all, egfrCreatinineYear };
+  // The model always works insulin resistance out, and filtration when it estimated it. Neither then reads a record.
+  const worked: Partial<Record<string, RowReading>> = { homa_ir: "workedOut", ...(estimate.workedOut && { egfr: "workedOut" }) };
+  return { values: all, egfrCreatinineYear: estimate.creatinineYear, readings: { ...readings, ...worked } };
 }
 function leanChange(data: MemberEvidence, at: string) {
   if (restrictions(data.profile).body) return null;
@@ -255,7 +265,7 @@ export function clinicalMarkers(
   legacy = false,
   swap?: FactorSwap,
 ) {
-  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl, swap);
+  const { values: vals, egfrCreatinineYear, readings } = collect(data, at, age, sex, nonHdl, swap);
   const trend = leanChange(data, at);
   if (trend !== null)
     core.lean_change = factor(
@@ -360,5 +370,14 @@ export function clinicalMarkers(
     capFamily(added, keys, Math.max(0, mult * budget - used));
   }
   Object.assign(core, added);
-  return egfrCreatinineYear;
+  return { egfrCreatinineYear, readings: rowReadings(Object.keys(added), readings) };
+}
+/** Each blood row made here reads the result this acquisition scored. Non-HDL keeps the reading its value came from. */
+function rowReadings(rows: string[], readings: Partial<Record<string, RowReading>>) {
+  const read: Record<string, RowReading> = {};
+  for (const key of [...rows, "lpa_molar", "omega_3_index"]) {
+    const reading = readings[lookup(readingMarkers, key) ?? key];
+    if (reading && key !== "non_hdl") read[key] = reading;
+  }
+  return read;
 }

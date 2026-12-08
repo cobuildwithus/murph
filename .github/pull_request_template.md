@@ -89,11 +89,3 @@ Classification rule: <!-- Explain how paths were classified and note any binary 
 | Config / tooling | 0 | 0 |
 | Generated / other | 0 | 0 |
 | **Total** | **0** | **0** |
-
-## Changelog
-
-<!-- Use `$write-changelog` for member-visible features and improvements. Choose exactly one disposition. -->
-
-- Changelog: <!-- updated OR not applicable -->
-- Items: <!-- 2026-08-09 · stable-item-id; remove when not applicable -->
-- Reason: <!-- Required only when not applicable; remove when updated -->

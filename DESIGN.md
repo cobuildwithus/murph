@@ -592,10 +592,6 @@ keep selections visible and offer retry; a stale surface closes quietly rather
 than showing a duplicate welcome. The companion may adapt dialog/drawer layout
 to a full-height native screen, but it must not reorder or invent options.
 
-### Changelog Archive Pagination
-
-The public changelog shows seven dated editions per server-rendered archive window. Page one keeps the clean `/changelog` URL and opens on the latest seven days; older windows use a stable `?edition=YYYY-MM-DD` cursor, and every item permalink includes the edition that owns its anchor. Navigation sits below the window on a plain warm hairline divider: Newer and Older text links at the edges, a compact current-page window with first and last page on larger screens, and `PAGE N OF N` in mono on phones. The current page uses the slate affirmative block; inactive pages stay flat and warm with no enclosing card. Major feature cards may include one compact explanatory mock from the changelog visual primitives when it makes the shipped behavior easier to understand.
-
 ### Icons
 
 Lucide React (`lucide-react`) is the default. Lucide Animated (`https://lucide-animated.com`) is reserved for icons that specifically need motion — loaders, hover affordances. Install animated icons via `pnpm dlx shadcn@latest add https://lucide-animated.com/r/{icon-name}.json`. Icons serve comprehension; they never decorate.

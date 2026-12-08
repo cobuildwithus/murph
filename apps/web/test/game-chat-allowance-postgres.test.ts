@@ -5,7 +5,7 @@ import type { AssistantUsageRecord } from "@murphai/hosted-execution/assistant-u
 import { describe, expect, it, vi } from "vitest";
 import { readGameChatFundingRooms } from "@/src/lib/game/chat-access";
 import { claimHostedRuntime, retireHostedRuntime, releaseHostedRuntimeAfterRetirement } from "@/src/lib/hosted-execution/runtime-owner";
-import { readStrictHostedMemberAccess } from "@/src/lib/hosted-onboarding/member-access";
+import { readGameChatAllowanceBorrowers, readStrictHostedMemberAccess } from "@/src/lib/hosted-onboarding/member-access";
 import { readHostedAiUsageGate, resolveHostedAiUsageGate } from "@/src/lib/hosted-execution/usage-allowance";
 import { recordHostedAiUsageRecordsAndSendLimitNotices } from "@/src/lib/hosted-execution/usage";
 import { appendHostedUsageCreditGrantTx } from "@/src/lib/hosted-execution/usage-credit-grant";
@@ -279,10 +279,18 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
       } });
     }
     // The paid room is funded by the game too; only its own access stops it borrowing.
-    expect(Object.fromEntries(await readGameChatFundingRooms({ memberIds: rooms, now, prisma }))).toEqual({
+    const funding = Object.fromEntries(await readGameChatFundingRooms({ memberIds: rooms, now, prisma }));
+    expect(funding).toEqual({
       [primary]: primary, [borrowOne]: primary, [borrowTwo]: primary, [crowd]: primary, [paid]: primary,
       [otherPrimary]: otherPrimary, [otherBorrow]: otherPrimary,
     });
+    // The inverse read must agree with that forward map: a funder's borrowers are
+    // the rooms it funds, minus itself and the room with its own access.
+    for (const funder of [primary, otherPrimary, first]) {
+      const expected = Object.entries(funding).flatMap(([room, funds]) =>
+        funds === funder && room !== funder && room !== paid ? [room] : []);
+      expect((await readGameChatAllowanceBorrowers({ beneficiaryMemberId: funder, now, prisma })).sort()).toEqual(expected.sort());
+    }
 
     await resolveHostedAiUsageGate({ memberId: primary, now, prisma });
     const period = await prisma.hostedAiUsagePeriod.findFirstOrThrow({ where: { memberId: primary } });
@@ -304,11 +312,9 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
   await expectHeld(true);
   return {
     cleanup, client, first, now, primary, suffix, target, expectHeld,
-    /** Each borrower once, then the announcement room; never the paid or unrelated rooms. */
+    /** The announcement room and each borrower once; never the paid or unrelated rooms. */
     expectEachWokenOnce() {
-      expect(signaled).toHaveLength(4);
-      expect(signaled.at(-1)).toBe(`hosted-user-runtime:${primary}`);
-      expect(signaled.slice(0, -1).sort()).toEqual([borrowOne, borrowTwo, crowd].sort().map(memberId => `hosted-user-runtime:${memberId}`));
+      expect([...signaled].sort()).toEqual([primary, borrowOne, borrowTwo, crowd].sort().map(memberId => `hosted-user-runtime:${memberId}`));
     },
   };
 }

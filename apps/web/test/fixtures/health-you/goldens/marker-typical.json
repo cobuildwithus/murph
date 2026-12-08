@@ -2,11 +2,12 @@
   "key": "hs-crp",
   "label": "Inflammation",
   "value": 0.6,
+  "valueText": "0.6",
   "unit": "mg/L",
   "flag": "normal",
   "labRange": {
     "low": null,
-    "high": 3,
+    "high": 2,
     "unit": "mg/L",
     "source": "murph"
   },

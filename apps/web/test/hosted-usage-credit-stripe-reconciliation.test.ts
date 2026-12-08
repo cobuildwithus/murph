@@ -767,7 +767,9 @@ describe("hosted usage-credit Stripe reconciliation", () => {
     ).toHaveBeenCalledOnce();
   });
 
-  it("frees a failure recorded before release existed when Stripe redelivers it", async () => {
+  it("keeps a failure recorded before release existed terminal and reserved on an unpaid completion", async () => {
+    // Stripe dedupes a redelivered event by id, so nothing releases such a row;
+    // a later unpaid completion must not move it back to pending either.
     const harness = createUsageCreditStripePrismaHarness({
       status: HostedUsageCreditPurchaseStatus.payment_failed,
       terminalAt: new Date("2026-07-16T03:20:00.000Z"),
@@ -779,15 +781,16 @@ describe("hosted usage-credit Stripe reconciliation", () => {
       makePaymentIntent({ status: "requires_payment_method" }),
     );
 
-    await reconcileHostedUsageCreditStripeEvent({
-      event: makeCheckoutEvent("checkout.session.async_payment_failed"),
+    await expect(reconcileHostedUsageCreditStripeEvent({
+      event: makeCheckoutEvent("checkout.session.completed"),
       prisma: harness.client,
-    });
+    })).resolves.toMatchObject({ granted: false, handled: true });
 
     expect(harness.purchase).toEqual(expect.objectContaining({
-      grantSlotReleasedAt: expect.any(Date),
+      grantSlotReleasedAt: null,
       status: HostedUsageCreditPurchaseStatus.payment_failed,
     }));
+    expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
   });
 
   it("keeps the slot when Stripe's failure event meets a PaymentIntent that is not failed", async () => {

@@ -34,8 +34,15 @@ export interface MemberEvidence {
   vo2?: Observation[];
   meals?: Observation[];
   fitness_tests?: Observation[];
+  /**
+   * For a blood row the model works out (`egfr`, `non_hdl`, `homa_ir`): the range of each lab report of that same
+   * test, in the row's unit. Only an entry shaped as a `RowRange` is read.
+   */
+  row_ranges?: Readonly<Record<string, readonly unknown[]>>;
 }
-export type Family = Exclude<keyof MemberEvidence, "profile" | "joined">;
+/** `low` or `high` is null where that side is open. `exclusive` puts a value exactly on a limit outside. */
+export type RowRange = readonly [date: string, low: number | null, high: number | null, exclusive: boolean];
+export type Family = Exclude<keyof MemberEvidence, "profile" | "joined" | "row_ranges">;
 export type Rows = Record<string, Contribution>;
 export interface Contribution {
   value: Scalar;

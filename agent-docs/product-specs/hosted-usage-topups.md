@@ -629,7 +629,8 @@ released Checkout row must keep matching its live Session, expired and unpaid
 for `expired` or complete and unpaid for `payment_failed`. Saved-card release
 fallback, local expiry, and ambiguous or recoverable provider state stay
 reserved. Existing unfulfilled rows whose marker is null remain conservatively
-reserved; a redelivered async failure releases such a row. A reference-free
+reserved: Stripe dedupes a redelivered event, so nothing releases such a row,
+and a later unpaid completion leaves a failure terminal. A reference-free
 `created`, `expired`, or refill `payment_failed` row has no provider event left
 to end that doubt, so the minute Stripe cron runs the account-deletion absence
 proof on it an hour after its frozen expiry: a found Session is reconciled from
@@ -849,9 +850,9 @@ same effective state whether or not a period row exists.
 
 After commit, the existing Stripe-event retry owner sends an idempotent runtime
 recheck for an active beneficiary and for each game room that currently borrows
-its balance. The beneficiary's own recheck runs even when a borrowing room's
-signal fails, and any signal failure keeps the Stripe event retryable; no
-second wake queue exists. A delayed payment that settles after
+its balance. Every recheck runs even when another fails, and any signal
+failure keeps the Stripe event retryable, including a borrowing room's failure
+when the beneficiary itself is inactive; no second wake queue exists. A delayed payment that settles after
 cancellation or suspension still grants the purchased credit, but an inactive
 beneficiary does not require a runtime wake. Entitlement reactivation performs
 the later recheck. The browser return is never the wake or fulfillment
@@ -1090,7 +1091,8 @@ Relevant events include:
 
 Production must subscribe to every one of them; the code-owned list in
 `packages/hosted-execution/src/provider-webhook-events.ts` is the source of
-truth, checked every five minutes against the live endpoint. Because a missed push would
+truth: every five minutes the alert cron adds any listed type the live
+endpoint lacks and alerts only on what it cannot fix. Because a missed push would
 otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
 the real Stripe event for a purchase still open or pending two minutes after
 Stripe settled it, records it in the same receipt and alerts the operator.

@@ -44,7 +44,6 @@ export const HOSTED_WEB_GEOLOCATION_PAGES = ["/records/connect"] as const;
  */
 export const HOSTED_WEB_INDEXABLE_PAGES = [
   "about",
-  "changelog",
   "clubs",
   "compare",
   "consumer-health-data-privacy-policy",
@@ -358,9 +357,8 @@ export function buildHostedWebNextConfig(
     outputFileTracingIncludes: {
       "/api/clinical-records/companion/summary-pdf": [
         "./app/fonts/Fraunces-600.ttf", "./app/fonts/DMSans-400.ttf", "./app/fonts/DMSans-600.ttf",
-        // Real store paths: apps/web/node_modules/pdfkit is a pnpm symlink, and a
-        // traced file under a symlinked directory fails Vercel's function packaging.
-        "../../node_modules/.pnpm/pdfkit@*/node_modules/pdfkit/js/data/*",
+        // A real store path: a traced file under a pnpm symlink such as
+        // apps/web/node_modules/<pkg> fails Vercel's function packaging.
         "../../node_modules/.pnpm/unicode-properties@*/node_modules/unicode-properties/data.trie",
       ],
       "/api/internal/hosted-execution/groups/tool": ["../../agent-docs/assets/murph-character-sheet-v1.png"],
@@ -375,7 +373,6 @@ export function buildHostedWebNextConfig(
       // prerendered. Share-card route handlers are keyed explicitly.
       "/opengraph-image": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/connect/*/opengraph-image": CONNECT_LINK_OG_ICON_TRACE_INCLUDES,
-      "/changelog/card/v1/[items]": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/connect/medical-records/card": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/api/murph-contact-card": MURPH_CONTACT_CARD_AVATAR_TRACE_INCLUDES,
       "/api/ops/app-review-game": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,

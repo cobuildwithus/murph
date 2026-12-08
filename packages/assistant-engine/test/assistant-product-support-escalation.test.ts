@@ -26,14 +26,12 @@ describe("assistant product support escalation", () => {
 
     await expect(recorder.recordProductFeedback({
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary: "A connected-source flow did not complete.",
     })).resolves.toEqual({ recorded: true });
 
     acceptedInputIds = ["assistant_input_1", "assistant_input_2"];
     const supportFeedback = {
       kind: "frustration" as const,
-      relatedChangelogItemIds: [],
       summary: SUPPORT_SUMMARY,
     };
     await expect(
@@ -63,7 +61,6 @@ describe("assistant product support escalation", () => {
     }
     const first = {
       kind: "frustration" as const,
-      relatedChangelogItemIds: [],
       summary: SUPPORT_SUMMARY,
     };
 
@@ -98,7 +95,6 @@ describe("assistant product support escalation", () => {
     }
     const supportFeedback = {
       kind: "frustration" as const,
-      relatedChangelogItemIds: [],
       summary: SUPPORT_SUMMARY,
     };
 
@@ -141,12 +137,10 @@ describe("assistant product support escalation", () => {
 
     await expect(recorder.recordProductFeedback({
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary: "A connected-source flow did not complete.",
     })).resolves.toEqual({ recorded: true });
     await expect(recorder.recordProductFeedback({
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary: SUPPORT_SUMMARY,
     })).resolves.toEqual({ recorded: true });
 
@@ -174,12 +168,10 @@ describe("assistant product support escalation", () => {
 
     await expect(recorder.recordProductFeedback({
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary: "A connected-source flow did not complete.",
     })).resolves.toEqual({ recorded: true });
     const supportFeedback = {
       kind: "frustration" as const,
-      relatedChangelogItemIds: [],
       summary: SUPPORT_SUMMARY,
     };
 

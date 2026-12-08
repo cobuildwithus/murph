@@ -61,9 +61,6 @@ export const HOSTED_STRIPE_WEBHOOK_EVENT_TYPES = [
   "subscription_schedule.updated",
 ] as const;
 
-export type HostedStripeWebhookEventType =
-  (typeof HOSTED_STRIPE_WEBHOOK_EVENT_TYPES)[number];
-
 /** Types the handlers name only to ignore them; no subscription needed. */
 export const HOSTED_STRIPE_WEBHOOK_IGNORED_EVENT_TYPES = [
   "subscription_schedule.created",

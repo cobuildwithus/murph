@@ -22,11 +22,12 @@ const order = (a: { at: string; id: string }, b: { at: string; id: string }) =>
 
 export async function advanceMark(auth: HostedNativeMemberAuth, through: Date) {
   const member = auth.member.id;
+  const ceiling = new Date();
   await getPrisma().$transaction(async tx => {
     await assertGameMemberAuthCurrentTx(auth, tx);
     await assertBrowserVaultMemberAuthority({ memberId: member, prisma: tx });
     await tx.$executeRaw`INSERT INTO health_notification_read (member_id, through)
-      VALUES (${member}, least(${through}::timestamptz, statement_timestamp()))
+      VALUES (${member}, least(${through}::timestamptz, greatest(statement_timestamp(), ${ceiling}::timestamptz)))
       ON CONFLICT (member_id) DO UPDATE SET through = excluded.through
       WHERE health_notification_read.through < excluded.through`;
   });
@@ -139,8 +140,9 @@ export async function readNotifications(auth: HostedNativeMemberAuth, signal: Ab
     ]);
     if (!profile) return countOnly ? { unread: 0 } : { unread: 0, highlights: [], items: [] };
     const now = new Date(), from = new Date(now.getTime() - 30 * 86400000);
-    const social = async () => socialRows(member, from, now, profile.timeZone,
-      contacts.length ? await verifiedGameContactKeys(db, member, contacts) : [], isHealthEnabled());
+    const social = async () => (await socialRows(member, from, now, profile.timeZone,
+      contacts.length ? await verifiedGameContactKeys(db, member, contacts) : [], isHealthEnabled()))
+      .filter(row => row.kind !== "workingOnCheer" || Boolean(workingFactor(member, row.target)));
     const [rows, own] = await Promise.all([social(), ownEvents(member, profile.timeZone, from, now, signal, units, countOnly)]);
     const page = rows.slice(0, 80);
     const [people, invites, items] = countOnly ? [new Map<string, Person>(), new Map<string, string | null>(), new Map<string, string>()]
@@ -149,11 +151,12 @@ export async function readNotifications(auth: HostedNativeMemberAuth, signal: Ab
     const current = !countOnly && rows.length ? await social() : rows;
     const read = await db.healthNotificationRead.findUnique({ where: { memberId: member } });
     const mark = read?.through ?? new Date(0);
-    const unread = Math.min(99, current.filter(r => r.at > mark).length + own.filter(e => !e.seen && e.at > mark).length);
-    if (countOnly) return { unread };
+    const ownUnread = own.filter(e => !e.seen && e.at > mark).length;
+    if (countOnly) return { unread: Math.min(99, current.filter(r => r.at > mark).length + ownUnread) };
     const personal = own.map(e => ownNote(e, mark));
     const socialNotes = current.slice(0, 80).flatMap(row => socialNote(row, member, mark, people, invites, items) ?? []);
-    return { unread, highlights: personal.filter(e => e.kind !== "ageChange").sort(order).slice(0, 3),
+    const socialUnread = socialNotes.filter(note => note.unread).length + current.slice(80).filter(r => r.at > mark).length;
+    return { unread: Math.min(99, socialUnread + ownUnread), highlights: personal.filter(e => e.kind !== "ageChange").sort(order).slice(0, 3),
       items: [...socialNotes, ...personal.filter(e => e.kind === "ageChange")].sort(order).slice(0, 80) };
   });
 }

@@ -2762,6 +2762,7 @@ describe("runHostedDeviceSyncPass", () => {
     expect(mocks.promoteHostedCompletedDirtyPayloadAcks).not.toHaveBeenCalled();
     expect(mocks.reconcileHostedDeviceSyncControlPlaneState).not.toHaveBeenCalled();
     expect(mocks.pruneWearableDenseRawTimeseries).not.toHaveBeenCalled();
+    await expectDenseRawRetentionMailboxWakeAt(null);
     expect(close).toHaveBeenCalledTimes(1);
   });
 
@@ -3562,6 +3563,153 @@ describe("runHostedDeviceSyncPass", () => {
     });
     await expectDenseRawRetentionMailboxWakeAt("2026-04-08T00:00:30.000Z");
   });
+
+  it("clears the prearmed retry fence when a connection wake yields with retained continuation jobs", async () => {
+    const close = vi.fn();
+    let shouldYieldNow = false;
+    const wake = {
+      connectionId: "conn_yield_clear",
+      eventId: "evt_device_sync_yield_clear_fence",
+      kind: "device-sync.wake" as const,
+      occurredAt: "2026-04-08T00:00:00.000Z",
+      provider: "junction",
+      reason: "reconcile_due" as const,
+      userId: "member_123",
+    };
+
+    mocks.createHostedRuntimeDeviceSyncService.mockReturnValue({
+      close,
+      drainWorker: vi.fn(async () => {
+        vi.advanceTimersByTime(300_000);
+        shouldYieldNow = true;
+        return 10;
+      }),
+      getNextJobWakeAt: () => "2026-04-08T00:00:00.000Z",
+      getNextWakeAt: () => "2026-04-08T00:00:00.000Z",
+      listJobFailureDiagnostics: vi.fn(() => []),
+      listAccounts: vi.fn(() => []),
+      runSchedulerOnce: vi.fn(async () => undefined),
+    });
+    mocks.resolveHostedDeviceSyncWakeRecovery.mockReturnValue({
+      retryAt: "2026-04-08T00:00:00.000Z",
+      wake: {
+        ...wake,
+        hint: {
+          jobs: [{
+            availableAt: "2026-04-08T00:00:00.000Z",
+            dedupeKey: "synthetic-remaining-job",
+            kind: "resource",
+            maxAttempts: 2,
+            priority: 30,
+          }],
+        },
+      },
+    });
+
+    const result = await withHostedMaintenanceNow("2026-04-08T00:00:00.000Z", async () =>
+      runHostedDeviceSyncPass(
+        wake,
+        maintenanceVaultRoot,
+        DEVICE_SYNC_CONFIG,
+        createMaintenanceDeviceSyncPortStub(),
+        HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
+        {
+          retainFollowUpWakeUntilCheckpoint: true,
+          shouldYield: () => shouldYieldNow,
+        },
+      )
+    );
+
+    assert.equal(result.skipped, true);
+    assert.equal(result.processedJobs, 10);
+    assert.equal(result.nextWakeAt, "2026-04-08T00:05:30.000Z");
+    assert.equal(result.postCheckpointRecord?.kind, "device-sync.dirty-processed-batch");
+    if (result.postCheckpointRecord?.kind !== "device-sync.dirty-processed-batch") {
+      throw new Error("Expected retained continuation postCheckpointRecord.");
+    }
+    assert.equal(result.postCheckpointRecord.retainMailboxItemUntil, "2026-04-08T00:05:30.000Z");
+    await expectDenseRawRetentionMailboxWakeAt(null);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["runtime_timer", "dense_raw_retention_more"] as const)(
+    "refreshes the prearmed retry fence on yield when follow-up maintenance still owns retry: %s",
+    async (scenario) => {
+      const close = vi.fn();
+      let shouldYieldNow = false;
+
+      mocks.createHostedRuntimeDeviceSyncService.mockReturnValue({
+        close,
+        drainWorker: vi.fn(async () => {
+          if (scenario === "runtime_timer") {
+            vi.advanceTimersByTime(300_000);
+            shouldYieldNow = true;
+          }
+          return 0;
+        }),
+        getNextJobWakeAt: () => null,
+        getNextWakeAt: () => null,
+        listJobFailureDiagnostics: vi.fn(() => []),
+        listAccounts: vi.fn(() => []),
+        runSchedulerOnce: vi.fn(async () => undefined),
+      });
+      if (scenario === "dense_raw_retention_more") {
+        mocks.pruneWearableDenseRawTimeseries.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(300_000);
+          shouldYieldNow = true;
+          return {
+            bytesAfter: 1_000,
+            bytesBefore: 10_000,
+            bytesFreed: 9_000,
+            compactedReceiptCount: 0,
+            denseRawBytesAfter: 1_000,
+            denseRawBytesBefore: 10_000,
+            denseRawBytesFreed: 9_000,
+            hasMore: true,
+            mutated: true,
+            skippedCount: 0,
+            tombstonedCanonicalArtifactCount: 0,
+            tombstonedDenseRawArtifactCount: 5,
+            touchedPaths: [],
+          };
+        });
+      }
+
+      const result = await withHostedMaintenanceNow("2026-04-08T00:00:00.000Z", async () =>
+        runHostedDeviceSyncPass(
+          scenario === "runtime_timer"
+            ? {
+                eventId: "evt_device_sync_timer_yield_refresh_fence",
+                kind: "runtime.timer",
+                occurredAt: "2026-04-08T00:00:00.000Z",
+                triggerKind: "runtime_timer",
+                userId: "member_123",
+              }
+            : {
+                connectionId: "conn_yield_retention",
+                eventId: "evt_device_sync_retention_yield_refresh_fence",
+                kind: "device-sync.wake",
+                occurredAt: "2026-04-08T00:00:00.000Z",
+                provider: "junction",
+                reason: "reconcile_due",
+                userId: "member_123",
+              },
+          maintenanceVaultRoot,
+          DEVICE_SYNC_CONFIG,
+          createMaintenanceDeviceSyncPortStub(),
+          HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
+          {
+            shouldYield: () => shouldYieldNow,
+          },
+        )
+      );
+
+      assert.equal(result.skipped, true);
+      assert.equal(result.nextWakeAt, "2026-04-08T00:05:30.000Z");
+      await expectDenseRawRetentionMailboxWakeAt("2026-04-08T00:05:30.000Z");
+      expect(close).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not start dense raw retention when the maintenance deadline is exhausted", async () => {
     const close = vi.fn();
@@ -5178,6 +5326,13 @@ describe("runHostedDeviceSyncPass", () => {
       await vi.advanceTimersByTimeAsync(25);
       await flushHostedRuntimeLogMicrotasks();
 
+      const settledBeforeLogRelease = await Promise.race([
+        passPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      assert.equal(settledBeforeLogRelease, true);
       assert.equal(passSettled, true);
       const result = await passPromise;
       assert.equal(result.processedJobs, HOSTED_DEVICE_SYNC_PASS_JOB_LIMIT);
@@ -8124,6 +8279,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           expect(result.nextWakeReason).toBe("device-sync.reconcile");
           expect(result.nextWakeAt).not.toBeNull();
         }
+        await expectDenseRawRetentionMailboxWakeAt(null);
       } finally {
         controller.abort();
         vi.useRealTimers();

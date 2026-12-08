@@ -48,7 +48,6 @@ const requiredOgRouteTraceMarkers = [
   "server/app/family/accept/[inviteCode]/opengraph-image",
   "server/app/groups/join/[joinCode]/opengraph-image",
   "server/app/g/[token]/opengraph-image",
-  "server/app/changelog/card/v1/[items]/route.js.nft.json",
   "server/app/connect/medical-records/card/route.js.nft.json",
   "server/app/imessage/card/v1/[payload]/route.js.nft.json",
   "server/app/api/game/v1/health/posts/[id]/cards/[cardId]/picture/route.js.nft.json",

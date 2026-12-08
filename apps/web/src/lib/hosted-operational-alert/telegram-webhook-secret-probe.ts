@@ -9,16 +9,16 @@ import "server-only";
  */
 export async function probeTelegramWebhookSecret(input: {
   secret: string;
-  signal?: AbortSignal;
   timeoutMs: number;
   url: string;
 }): Promise<number> {
-  const timeout = AbortSignal.timeout(input.timeoutMs);
   const response = await fetch(input.url, {
     body: "",
     headers: { "x-telegram-bot-api-secret-token": input.secret },
     method: "POST",
-    signal: input.signal ? AbortSignal.any([input.signal, timeout]) : timeout,
+    // A redirect would carry the secret to another host; its 3xx fails the proof instead.
+    redirect: "manual",
+    signal: AbortSignal.timeout(input.timeoutMs),
   });
   return response.status;
 }

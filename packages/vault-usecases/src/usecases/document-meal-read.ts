@@ -200,10 +200,8 @@ export async function listAutomaticMealPhotoCloseoutWorkRecords(input: {
     )
   }
   const query = await loadQueryRuntime('automatic meal photo closeout reads')
-  const records = await query.listCanonicalEntities(input.vault, {
-    automaticMealPhotoCloseoutAt: occurrenceAt.toISOString(),
-    family: 'event',
-    kinds: ['meal'],
+  const records = await query.listAutomaticMealPhotoCloseoutEventEntities(input.vault, {
+    occurrenceAt: occurrenceAt.toISOString(),
     to: input.to,
     limit,
   })

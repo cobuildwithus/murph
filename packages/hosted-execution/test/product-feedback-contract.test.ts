@@ -14,7 +14,7 @@ import {
 describe("hosted product feedback contracts", () => {
   it("preserves audit length and short-circuit precedence with optional rejection observation", () => {
     const prefix = HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX;
-    const audit = { kind: "feature_request" as const, relatedChangelogItemIds: [], summary: `${prefix} Report.` };
+    const audit = { kind: "feature_request" as const, summary: `${prefix} Report.` };
     const cases = [
       { feedback: audit, accepted: true, rejection: undefined },
       { feedback: { ...audit, summary: prefix + "x".repeat(1800 - prefix.length) }, accepted: true, rejection: undefined },
@@ -23,8 +23,7 @@ describe("hosted product feedback contracts", () => {
       { feedback: { ...audit, summary: prefix + " ".repeat(1800) }, accepted: false, rejection: "summary_too_long" },
       { feedback: { ...audit, summary: `${prefix} \t` }, accepted: false, rejection: "empty_report" },
       { feedback: { ...audit, summary: "x".repeat(1801) }, accepted: false, rejection: "missing_prefix" },
-      { feedback: { ...audit, relatedChangelogItemIds: ["synthetic-change"], summary: "x".repeat(1801) }, accepted: false, rejection: "changelog_linked" },
-      { feedback: { ...audit, kind: "frustration" as const, relatedChangelogItemIds: ["synthetic-change"], summary: "x".repeat(1801) }, accepted: false, rejection: "wrong_kind" },
+      { feedback: { ...audit, kind: "frustration" as const, summary: "x".repeat(1801) }, accepted: false, rejection: "wrong_kind" },
     ];
     for (const { feedback, accepted, rejection } of cases) {
       const observe = vi.fn();
@@ -36,7 +35,6 @@ describe("hosted product feedback contracts", () => {
     const observe = vi.fn();
     expect(isHostedUsageOptimizationAuditFeedback({
       kind: "feature_interest",
-      get relatedChangelogItemIds(): string[] { return lateRead(); },
       get summary(): string { return lateRead(); },
     }, observe)).toBe(false);
     expect(observe).toHaveBeenCalledExactlyOnceWith("wrong_kind");
@@ -66,12 +64,14 @@ describe("hosted product feedback contracts", () => {
     const feedback = {
       idempotencyKey: "a".repeat(64),
       kind: "feature_interest",
-      relatedChangelogItemIds: ["native-message-formatting"],
       summary: "Interested in native message formatting.",
     };
     expect(parseHostedRuntimeProductFeedbackRecordRequest({ feedback })).toEqual({
       feedback,
     });
+    expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
+      feedback: { ...feedback, relatedChangelogItemIds: [] },
+    })).toThrow();
     const maxLengthFeedback = {
       ...feedback,
       idempotencyKey: "b".repeat(64),
@@ -96,7 +96,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "not-a-digest",
         kind: "feature_interest",
-        relatedChangelogItemIds: ["native-message-formatting"],
         summary: "Interested in native message formatting.",
       },
     })).toThrow();
@@ -104,7 +103,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "bug_report",
-        relatedChangelogItemIds: ["native-message-formatting"],
         summary: "Wants a bug-report workflow.",
       },
     })).toThrow();
@@ -112,14 +110,12 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
       },
     })).toThrow();
     expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "",
       },
     })).toThrow();
@@ -127,7 +123,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "x".repeat(HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH + 1),
       },
     })).toThrow();
@@ -136,7 +131,6 @@ describe("hosted product feedback contracts", () => {
         feedbackTags: ["message-formatting"],
         idempotencyKey: "a".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Wants better message formatting.",
       },
     })).toThrow();
@@ -144,45 +138,8 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Wants Strava integration support.",
         topic: "integrations",
-      },
-    })).toThrow();
-    expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
-      feedback: {
-        idempotencyKey: "a".repeat(64),
-        kind: "feature_interest",
-        relatedChangelogItemIds: [
-          "native-message-formatting",
-          "native-message-formatting",
-        ],
-        summary: "Interested in native message formatting.",
-      },
-    })).toThrow();
-    expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
-      feedback: {
-        idempotencyKey: "a".repeat(64),
-        kind: "feature_interest",
-        relatedChangelogItemIds: ["NativeMessageFormatting"],
-        summary: "Interested in native message formatting.",
-      },
-    })).toThrow();
-    expect(() => parseHostedRuntimeProductFeedbackRecordRequest({
-      feedback: {
-        idempotencyKey: "a".repeat(64),
-        kind: "feature_interest",
-        relatedChangelogItemIds: [
-          "one",
-          "two",
-          "three",
-          "four",
-          "five",
-          "six",
-          "seven",
-          "eight",
-        ],
-        summary: "Interested in many changelog items.",
       },
     })).toThrow();
   });
@@ -192,14 +149,12 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_interest",
-        relatedChangelogItemIds: [],
         summary: "Interested in generated song reminders.",
       },
     })).toEqual({
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_interest",
-        relatedChangelogItemIds: [],
         summary: "Interested in generated song reminders.",
       },
     });
@@ -208,14 +163,12 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "b".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "  Wants Strava   integration support.  ",
       },
     })).toEqual({
       feedback: {
         idempotencyKey: "b".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Wants Strava integration support.",
       },
     });
@@ -230,7 +183,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "d".repeat(64),
         kind: "frustration",
-        relatedChangelogItemIds: [],
         summary: "The dashboard feels slow.",
       },
     });
@@ -241,7 +193,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "c".repeat(64),
         kind: "frustration",
-        relatedChangelogItemIds: [],
         summary:
           "A generic workflow returns an incomplete result.\n\nReproduction: Use synthetic records with repeated entries, run the relevant read command, and ask Murph to summarize them. Expected: every entry is included. Observed: one entry is omitted.",
       },
@@ -257,7 +208,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "e".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary:
           "Reach me at user@example.com or 415-555-1212; token sk_test_abcdefghijklmnopqrstuvwxyz.",
       },
@@ -265,7 +215,6 @@ describe("hosted product feedback contracts", () => {
       feedback: {
         idempotencyKey: "e".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary:
           "Reach me at [redacted] or [redacted]; token [redacted].",
       },
@@ -278,7 +227,6 @@ describe("hosted product feedback contracts", () => {
         feedback: {
           idempotencyKey: "e".repeat(64),
           kind: "frustration",
-          relatedChangelogItemIds: [],
           summary: `Blood pressure was ${reading} and the cuff sync failed.`,
         },
       });

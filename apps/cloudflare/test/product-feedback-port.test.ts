@@ -16,14 +16,12 @@ import {
 const FEEDBACK: HostedRuntimeProductFeedbackRecord = {
   idempotencyKey: "a".repeat(64),
   kind: "feature_request",
-  relatedChangelogItemIds: [],
   summary: "Speculative: Support the missing Murph workflow.",
 };
 
 const SUPPORT_ESCALATION: HostedRuntimeProductFeedbackRecord = {
   idempotencyKey: "b".repeat(64),
   kind: "frustration",
-  relatedChangelogItemIds: [],
   summary:
     "Support escalation: a connected source reports success but Murph does not finish the connection.",
 };
