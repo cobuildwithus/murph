@@ -660,3 +660,193 @@ test("canonical-write-wait keeps timeout errors and counts each re-entrant acqui
   assert.deepEqual(lockTiming(reentrant), { "canonical-write-wait": [2, 0], dispatch: [1, 0] });
   assert.equal((await inspectCanonicalWriteLock(vaultRoot)).state, "unlocked");
 });
+
+test("canonical write lock state stays shared across reloaded module instances", async () => {
+  const vaultRoot = await makeVaultRoot();
+  const firstLockMod = await loadCanonicalWriteLockModule();
+
+  // Simulate a second module instance in the same Node process (such as a
+  // bundled entrypoint and an unbundled dynamic import of @murphai/core).
+  vi.resetModules();
+  const secondLockMod = await loadCanonicalWriteLockModule();
+
+  assert.notEqual(firstLockMod, secondLockMod);
+
+  const order: string[] = [];
+  let releaseOuter!: () => void;
+  const outerEntered = new Promise<void>((resolve) => {
+    void firstLockMod.withCanonicalWriteLock(vaultRoot, async () => {
+      order.push("first:start");
+      await secondLockMod.withCanonicalWriteLock(
+        vaultRoot,
+        async () => {
+          order.push("second:reentered");
+        },
+        { timeoutMs: 0 },
+      );
+      resolve();
+      await new Promise<void>((done) => {
+        releaseOuter = done;
+      });
+      order.push("first:end");
+    });
+  });
+
+  await outerEntered;
+
+  // A foreign waiter on the second copy still fails fast for timeoutMs: 0 and
+  // serializes behind the first copy's lock.
+  await assert.rejects(
+    () => secondLockMod.withCanonicalWriteLock(vaultRoot, async () => undefined, { timeoutMs: 0 }),
+    (error: unknown) => (error as { code?: string }).code === "CANONICAL_WRITE_LOCKED",
+  );
+
+  const externalWaiter = secondLockMod.withCanonicalWriteLock(vaultRoot, async () => {
+    order.push("second:external");
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(order, ["first:start", "second:reentered"]);
+
+  releaseOuter();
+  await externalWaiter;
+
+  assert.deepEqual(order, [
+    "first:start",
+    "second:reentered",
+    "first:end",
+    "second:external",
+  ]);
+  assert.equal((await secondLockMod.inspectCanonicalWriteLock(vaultRoot)).state, "unlocked");
+});
+
+test("canonical write lock clamps invalid non-finite or negative timeoutMs to the default wait budget", async () => {
+  const vaultRoot = await makeVaultRoot();
+  const { withCanonicalWriteLock } = await loadCanonicalWriteLockModule();
+
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    void withCanonicalWriteLock(vaultRoot, async () => {
+      resolve();
+      await new Promise<void>((done) => {
+        releaseFirst = done;
+      });
+    });
+  });
+  await firstEntered;
+
+  const acquired: string[] = [];
+  const invalidTimeoutWaiters = [
+    withCanonicalWriteLock(vaultRoot, async () => { acquired.push("nan"); }, { timeoutMs: Number.NaN }),
+    withCanonicalWriteLock(vaultRoot, async () => { acquired.push("neg"); }, { timeoutMs: -5 }),
+    withCanonicalWriteLock(vaultRoot, async () => { acquired.push("inf"); }, { timeoutMs: Number.POSITIVE_INFINITY }),
+  ];
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(acquired, []);
+  releaseFirst();
+  await Promise.all(invalidTimeoutWaiters);
+  assert.deepEqual(acquired, ["nan", "neg", "inf"]);
+});
+
+test("WriteBatch.commit opens a canonical write lock scope so nested persistence callbacks re-enter without deadlocking", async () => {
+  const vaultRoot = await makeVaultRoot();
+  const { withCanonicalWriteLock, inspectCanonicalWriteLock } = await loadCanonicalWriteLockModule();
+  const { addMeal, withHostedCanonicalWritePort } = await loadCoreIndex();
+
+  const events: string[] = [];
+  let releasePersist!: () => void;
+  const persistEntered = new Promise<void>((resolve) => {
+    void withHostedCanonicalWritePort(
+      {
+        async persistCanonicalWrite() {
+          events.push("persist:start");
+          await withCanonicalWriteLock(
+            vaultRoot,
+            async () => {
+              events.push("persist:nested-lock");
+            },
+            { timeoutMs: 0 },
+          );
+          resolve();
+          await new Promise<void>((done) => {
+            releasePersist = done;
+          });
+          events.push("persist:end");
+        },
+      },
+      async () => {
+        await addMeal({
+          vaultRoot,
+          occurredAt: "2026-09-01T12:00:00.000Z",
+          note: "Append-style write reentrancy proof",
+        });
+      },
+    );
+  });
+
+  await persistEntered;
+
+  // A foreign owner with timeoutMs: 0 fails fast while WriteBatch.commit holds the lock.
+  await assert.rejects(
+    () => withCanonicalWriteLock(vaultRoot, async () => undefined, { timeoutMs: 0 }),
+    (error: unknown) => (error as { code?: string }).code === "CANONICAL_WRITE_LOCKED",
+  );
+
+  // A blocking foreign waiter serializes behind WriteBatch.commit.
+  const externalWaiter = withCanonicalWriteLock(vaultRoot, async () => {
+    events.push("external:acquired");
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(events, ["persist:start", "persist:nested-lock"]);
+
+  releasePersist();
+  await externalWaiter;
+
+  assert.deepEqual(events, [
+    "persist:start",
+    "persist:nested-lock",
+    "persist:end",
+    "external:acquired",
+  ]);
+  assert.equal((await inspectCanonicalWriteLock(vaultRoot)).state, "unlocked");
+});
+
+test("canonical write lock keeps the FIFO queue slot until out-of-order reentrant handles all release", async () => {
+  const vaultRoot = await makeVaultRoot();
+  const { acquireCanonicalWriteLock, withCanonicalWriteLock, withCanonicalWriteLockScope } =
+    await loadCanonicalWriteLockModule();
+
+  let handedOffLock: Awaited<ReturnType<typeof acquireCanonicalWriteLock>> | null = null;
+  const order: string[] = [];
+
+  await withCanonicalWriteLockScope(vaultRoot, async () => {
+    const outer = await acquireCanonicalWriteLock(vaultRoot);
+    try {
+      order.push("outer:acquired");
+      handedOffLock = await acquireCanonicalWriteLock(vaultRoot);
+      order.push("handoff:acquired");
+    } finally {
+      await outer.release();
+      order.push("outer:released");
+    }
+  });
+
+  const externalWaiter = withCanonicalWriteLock(vaultRoot, async () => {
+    order.push("external:acquired");
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.deepEqual(order, ["outer:acquired", "handoff:acquired", "outer:released"]);
+
+  await handedOffLock!.release();
+  order.push("handoff:released");
+  await externalWaiter;
+
+  assert.deepEqual(order, [
+    "outer:acquired",
+    "handoff:acquired",
+    "outer:released",
+    "handoff:released",
+    "external:acquired",
+  ]);
+});

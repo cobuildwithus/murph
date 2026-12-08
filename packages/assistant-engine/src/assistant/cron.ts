@@ -626,6 +626,10 @@ async function resolveAssistantCronCanonicalWakeProjection(input: {
     try {
       const skippable = await canSkipManagedAutomaticMealCloseout({
         automationId: entry.source.automationId,
+        // Wake projection is best-effort and may run under status publication while
+        // another task holds the canonical write lock; reentrant owners still pass
+        // immediately, while foreign owners fail fast instead of AB-BA deadlocking.
+        lockTimeoutMs: 0,
         occurrenceAt: baseNextRunAt,
         timeZone: null,
         vaultRoot: input.vault,

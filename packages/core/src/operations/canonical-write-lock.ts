@@ -55,9 +55,35 @@ export type CanonicalWriteLockInspection =
       reason: string;
     };
 
-const canonicalWriteLockContextStorage = new AsyncLocalStorage<CanonicalWriteLockContext>();
-const processCanonicalWriteQueues = new Map<string, Promise<void>>();
-const activeCanonicalWriteOwnerHoldCounts = new Map<string, number>();
+interface CanonicalWriteLockOwnerHold {
+  count: number;
+  releaseQueues: Array<() => void>;
+}
+
+interface ProcessCanonicalWriteLockState {
+  contextStorage: AsyncLocalStorage<CanonicalWriteLockContext>;
+  queues: Map<string, Promise<void>>;
+  ownerHolds: Map<string, CanonicalWriteLockOwnerHold>;
+}
+
+const PROCESS_CANONICAL_WRITE_LOCK_STATE_KEY = Symbol.for(
+  "murph.core.canonicalWriteLockState.v1",
+);
+
+interface GlobalCanonicalWriteLockStateHolder {
+  [PROCESS_CANONICAL_WRITE_LOCK_STATE_KEY]?: ProcessCanonicalWriteLockState;
+}
+
+const processCanonicalWriteLockState: ProcessCanonicalWriteLockState =
+  ((globalThis as GlobalCanonicalWriteLockStateHolder)[PROCESS_CANONICAL_WRITE_LOCK_STATE_KEY] ??= {
+    contextStorage: new AsyncLocalStorage<CanonicalWriteLockContext>(),
+    queues: new Map<string, Promise<void>>(),
+    ownerHolds: new Map<string, CanonicalWriteLockOwnerHold>(),
+  });
+
+const canonicalWriteLockContextStorage = processCanonicalWriteLockState.contextStorage;
+const processCanonicalWriteQueues = processCanonicalWriteLockState.queues;
+const activeCanonicalWriteOwnerHolds = processCanonicalWriteLockState.ownerHolds;
 const DEFAULT_CANONICAL_WRITE_LOCK_TIMEOUT_MS = 30_000;
 const MAX_CANONICAL_WRITE_LOCK_WAIT_MS = 250;
 
@@ -209,10 +235,13 @@ export async function withCanonicalWriteLockScope<TResult>(
 export async function withCanonicalWriteLock<TResult>(
   vaultRoot: string | undefined,
   run: () => Promise<TResult>,
+  options?: {
+    timeoutMs?: number;
+  },
 ): Promise<TResult> {
   const normalizedVaultRoot = vaultRoot ?? process.cwd();
   return withCanonicalWriteLockScope(normalizedVaultRoot, async () => {
-    const lock = await acquireCanonicalWriteLock(normalizedVaultRoot);
+    const lock = await acquireCanonicalWriteLock(normalizedVaultRoot, options);
     try {
       return await run();
     } finally {
@@ -250,6 +279,46 @@ export async function acquireCanonicalWriteLock(
   return await timeCliPhase("canonical-write-wait", () => acquireCanonicalWriteLockUntimed(vaultRoot, options));
 }
 
+function normalizeCanonicalWriteLockTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    return DEFAULT_CANONICAL_WRITE_LOCK_TIMEOUT_MS;
+  }
+  return timeoutMs;
+}
+
+function recordCanonicalWriteOwnerHold(
+  ownerKey: string,
+  releaseQueue: (() => void) | null,
+): void {
+  const existingHold = activeCanonicalWriteOwnerHolds.get(ownerKey);
+  if (existingHold) {
+    existingHold.count += 1;
+    if (releaseQueue) {
+      existingHold.releaseQueues.push(releaseQueue);
+    }
+    return;
+  }
+  activeCanonicalWriteOwnerHolds.set(ownerKey, {
+    count: 1,
+    releaseQueues: releaseQueue ? [releaseQueue] : [],
+  });
+}
+
+function releaseCanonicalWriteOwnerHold(ownerKey: string): void {
+  const currentHold = activeCanonicalWriteOwnerHolds.get(ownerKey);
+  if (!currentHold) {
+    return;
+  }
+  currentHold.count -= 1;
+  if (currentHold.count > 0) {
+    return;
+  }
+  activeCanonicalWriteOwnerHolds.delete(ownerKey);
+  for (const releaseSlot of currentHold.releaseQueues.splice(0)) {
+    releaseSlot();
+  }
+}
+
 async function acquireCanonicalWriteLockUntimed(
   vaultRoot: string,
   options: {
@@ -268,8 +337,8 @@ async function acquireCanonicalWriteLockUntimed(
   // fresh scope must still serialize through `processCanonicalWriteQueues`.
   const isReentrantOwner =
     context?.vaultRoot === absoluteRoot
-    && (activeCanonicalWriteOwnerHoldCounts.get(ownerKey) ?? 0) > 0;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_CANONICAL_WRITE_LOCK_TIMEOUT_MS;
+    && (activeCanonicalWriteOwnerHolds.get(ownerKey)?.count ?? 0) > 0;
+  const timeoutMs = normalizeCanonicalWriteLockTimeoutMs(options.timeoutMs);
   const startedAt = Date.now();
   const releaseQueue = isReentrantOwner
     ? null
@@ -300,10 +369,7 @@ async function acquireCanonicalWriteLockUntimed(
           },
         });
 
-        activeCanonicalWriteOwnerHoldCounts.set(
-          ownerKey,
-          (activeCanonicalWriteOwnerHoldCounts.get(ownerKey) ?? 0) + 1,
-        );
+        recordCanonicalWriteOwnerHold(ownerKey, releaseQueue);
         let released = false;
 
         return {
@@ -317,13 +383,7 @@ async function acquireCanonicalWriteLockUntimed(
             try {
               await handle.release();
             } finally {
-              const remaining = (activeCanonicalWriteOwnerHoldCounts.get(ownerKey) ?? 1) - 1;
-              if (remaining <= 0) {
-                activeCanonicalWriteOwnerHoldCounts.delete(ownerKey);
-              } else {
-                activeCanonicalWriteOwnerHoldCounts.set(ownerKey, remaining);
-              }
-              releaseQueue?.();
+              releaseCanonicalWriteOwnerHold(ownerKey);
             }
           },
         };

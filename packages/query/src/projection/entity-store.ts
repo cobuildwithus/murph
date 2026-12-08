@@ -158,15 +158,118 @@ function appendCanonicalEntityDateClauses(
   }
 }
 
+const OFFSETLESS_ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/u;
+
+function parseSqliteCompatibleUtcTimestamp(value: string): number {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return Number.NaN;
+  }
+  // Match SQLite julianday(): offset-less ISO timestamps are interpreted as UTC.
+  if (OFFSETLESS_ISO_TIMESTAMP_PATTERN.test(trimmed)) {
+    const normalized = trimmed.includes("T") || trimmed.includes(" ")
+      ? `${trimmed.replace(" ", "T")}Z`
+      : `${trimmed}T00:00:00Z`;
+    return Date.parse(normalized);
+  }
+  return Date.parse(trimmed);
+}
+
+export function parseAutomaticMealPhotoCloseoutOccurrenceTime(
+  occurrenceTimestamp: string,
+): number {
+  const occurrenceTime = Date.parse(occurrenceTimestamp);
+  if (!Number.isFinite(occurrenceTime)) {
+    throw new TypeError("Automatic meal closeout requires a valid occurrence timestamp.");
+  }
+  return occurrenceTime;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function compareCodePoints(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function hasAutomaticMealRetainedPhotoAttachment(attachments: unknown): boolean {
+  const entries = Array.isArray(attachments)
+    ? attachments
+    : isPlainRecord(attachments)
+      ? Object.values(attachments)
+      : [];
+  return entries.some(
+    (attachment) =>
+      isPlainRecord(attachment)
+      && attachment.kind === "photo"
+      && attachment.role === "photo",
+  );
+}
+
+export function selectAutomaticMealPhotoCloseoutEntities(
+  entities: readonly CanonicalEntity[],
+  occurrenceTimestamp: string,
+  limit?: number | null,
+): CanonicalEntity[] {
+  const occurrenceTime = parseAutomaticMealPhotoCloseoutOccurrenceTime(occurrenceTimestamp);
+  const candidates: Array<{ entity: CanonicalEntity; hasRetryEvidence: boolean }> = [];
+
+  for (const entity of entities) {
+    if (entity.family !== "event" || entity.kind !== "meal") {
+      continue;
+    }
+    const externalRef = isPlainRecord(entity.attributes.externalRef)
+      ? entity.attributes.externalRef
+      : null;
+    if (
+      externalRef?.system !== "meal-photo-capture"
+      || externalRef.resourceType !== "photo"
+    ) {
+      continue;
+    }
+    const rawRetryAt =
+      entity.attributes.photoReviewedAt
+      ?? (entity.attributes.photoCapturedAt == null ? entity.attributes.recordedAt : null);
+    const retryAtTime = typeof rawRetryAt === "string"
+      ? parseSqliteCompatibleUtcTimestamp(rawRetryAt)
+      : Number.NaN;
+    const hasRetryEvidence = Number.isFinite(retryAtTime) && retryAtTime >= occurrenceTime;
+    const hasRetainedPhoto = hasAutomaticMealRetainedPhotoAttachment(entity.attributes.attachments);
+    if (!hasRetryEvidence && !hasRetainedPhoto) {
+      continue;
+    }
+    candidates.push({ entity, hasRetryEvidence });
+  }
+
+  candidates.sort((left, right) => {
+    const priorityDiff = (left.hasRetryEvidence ? 0 : 1) - (right.hasRetryEvidence ? 0 : 1);
+    if (priorityDiff !== 0) {
+      return priorityDiff;
+    }
+    const leftKey = left.entity.occurredAt ?? left.entity.date ?? left.entity.entityId;
+    const rightKey = right.entity.occurredAt ?? right.entity.date ?? right.entity.entityId;
+    const keyDiff = compareCodePoints(leftKey, rightKey);
+    if (keyDiff !== 0) {
+      return keyDiff;
+    }
+    return compareCodePoints(left.entity.entityId, right.entity.entityId);
+  });
+
+  const ordered = candidates.map((candidate) => candidate.entity);
+  if (limit === undefined || limit === null) {
+    return ordered;
+  }
+  return ordered.slice(0, normalizeCanonicalEntityLimit(limit));
+}
+
 function appendAutomaticMealPhotoCloseoutSql(
   occurrenceTimestamp: string,
   whereClauses: string[],
   parameters: Array<string | number>,
 ): string {
-  const occurrenceTime = Date.parse(occurrenceTimestamp);
-  if (!Number.isFinite(occurrenceTime)) {
-    throw new TypeError("Automatic meal closeout requires a valid occurrence timestamp.");
-  }
+  const occurrenceTime = parseAutomaticMealPhotoCloseoutOccurrenceTime(occurrenceTimestamp);
   const occurrenceAt = new Date(occurrenceTime).toISOString();
   const retryEvidence = "julianday(COALESCE(json_extract(entity_json, '$.attributes.photoReviewedAt'), CASE WHEN json_extract(entity_json, '$.attributes.photoCapturedAt') IS NULL THEN json_extract(entity_json, '$.attributes.recordedAt') END)) >= julianday(?)";
   whereClauses.push(
@@ -222,7 +325,7 @@ function queryStoredCanonicalEntities(
     : entities;
 }
 
-function normalizeCanonicalEntityLimit(value: number): number {
+export function normalizeCanonicalEntityLimit(value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) {
     return 1_000;
   }
