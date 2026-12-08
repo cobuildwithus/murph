@@ -1,6 +1,7 @@
 ---
 title: 'Feed plan proof rejects a correct page on PostgreSQL 17.2'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5722'
 ---
 
 ## Expected Behavior
