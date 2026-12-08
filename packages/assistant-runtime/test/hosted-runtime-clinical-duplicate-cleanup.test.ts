@@ -25,6 +25,7 @@ import {
   CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
   LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES,
   classifyClinicalRawRetirement,
+  readClinicalRawBatchSetSha256,
   retireClinicalRawBatches,
 } from "@murphai/vault-usecases/clinical-duplicate-cleanup";
 import {
@@ -994,11 +995,17 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       publishPreCleanupSnapshot: async () => {},
       persistCanonicalCleanupRun: async (write) => await write(),
     });
-    // The one-time pass that came before left a marker that covers nothing now.
+    // Markers from earlier rules cover nothing now, even one from this week over the same batches.
     const markerPath = resolveClinicalDuplicateCleanupMarkerPath(vaultRoot);
     await mkdir(path.dirname(markerPath), { recursive: true });
     await writeFile(markerPath, JSON.stringify({ schema: "murph.clinical-raw-retirement-pass.v1", cutoffIso: "2026-12-06T03:36:00.000Z" }));
     expect(await pass(t0)).toMatchObject({ status: "applied", completed: true, retiredCommits: 1 });
+    await writeFile(markerPath, JSON.stringify({
+      schema: "murph.clinical-raw-retirement-pass.v2",
+      batchSetSha256: await readClinicalRawBatchSetSha256(vaultRoot),
+      completedAt: new Date(t0).toISOString(),
+    }));
+    expect(await pass(t0 + 500)).toMatchObject({ status: "applied", completed: true });
     await expect(stat(path.join(vaultRoot, gen2Attachment))).rejects.toThrow();
     expect(await pass(t0 + 1_000)).toEqual({ status: "skipped", reason: "already_completed" });
 

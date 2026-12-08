@@ -28,6 +28,8 @@ import {
 } from "@murphai/core";
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 
+import { CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest, hasClinicalDocumentContentDigest } from "./clinical-document-content.ts";
+
 /**
  * Retirement of duplicate clinical raw files, one file at a time.
  *
@@ -37,6 +39,8 @@ import { resolveRuntimePaths } from "@murphai/runtime-state/node";
  * in a later copy. Those files are retired: deleted, with a `retired.json` beside the
  * batch manifest recording which listed files were removed on purpose. Each
  * connection's latest retrieval is kept whole, so the newest copy always stays.
+ * A generated summary is held by a kept copy that says the same: its generator
+ * stamps each download, so no two copies share bytes.
  */
 
 // The name predates the standing pass. Runtimes before it skip whenever this file exists.
@@ -111,6 +115,8 @@ interface ListedFile {
   sha256: string;
   byteLength?: number;
   kind: "page" | "attachment";
+  /** A generated summary's media type: a copy with the same content digest also holds it. */
+  summaryMediaType?: string;
 }
 
 interface RawBatch {
@@ -124,6 +130,7 @@ interface RawBatch {
 interface HolderIndex {
   resourceDigests: Set<string>;
   attachmentPaths: Map<string, string[]>;
+  summaryDigests: Set<string>;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
@@ -288,6 +295,8 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
     sha256: file.sha256,
     kind: "page",
   }));
+  const summaries = "retrievalSlices" in manifest
+    && manifest.retrievalSlices.some((slice) => CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(slice.queryScopeId));
   for (const attachment of manifest.documentAttachments ?? []) {
     if (attachment.status !== "downloaded") continue;
     listed.push({
@@ -295,6 +304,7 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
       sha256: attachment.sha256,
       byteLength: attachment.byteLength,
       kind: "attachment",
+      ...(summaries && hasClinicalDocumentContentDigest(attachment.mediaType) ? { summaryMediaType: attachment.mediaType } : {}),
     });
   }
   const byPath = new Map<string, ListedFile>();
@@ -433,12 +443,22 @@ async function readVerifiedListedFile(vaultRoot: string, file: ListedFile): Prom
   return bytes;
 }
 
+/** The content digest of a summary's verified bytes; null for any other file. */
+function summaryDigest(file: ListedFile, bytes: Buffer): string | null {
+  return file.summaryMediaType === undefined ? null : clinicalDocumentContentDigest(bytes, file.summaryMediaType);
+}
+
 async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile): Promise<void> {
   if (file.kind === "attachment") {
     if (await vaultFileExists(vaultRoot, `${file.relativePath}.storage.json`)) return;
     const paths = index.attachmentPaths.get(file.sha256) ?? [];
     paths.push(file.relativePath);
     index.attachmentPaths.set(file.sha256, paths);
+    // Summaries are read now: their digest needs the bytes.
+    if (file.summaryMediaType === undefined) return;
+    const bytes = await readVerifiedListedFile(vaultRoot, file);
+    const digest = bytes ? summaryDigest(file, bytes) : null;
+    if (digest) index.summaryDigests.add(digest);
     return;
   }
   const bytes = await readVerifiedListedFile(vaultRoot, file);
@@ -491,7 +511,7 @@ function pinReason(relativePath: string, directory: string, pins: Pins): Clinica
 
 /** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map() };
+  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), summaryDigests: new Set() };
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
@@ -528,7 +548,9 @@ async function proveCandidate(
   if (!bytes) return "unreadable";
   const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length };
   if (file.kind === "attachment") {
-    return await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
+    const digest = summaryDigest(file, bytes);
+    return (digest !== null && holders.summaryDigests.has(digest))
+      || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
       ? retirable : "unproven_attachment";
   }
   // A page with no resources (an empty search window) holds no clinical content, so it

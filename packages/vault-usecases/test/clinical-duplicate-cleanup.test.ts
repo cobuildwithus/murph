@@ -72,6 +72,14 @@ const VITALS_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
   queryFingerprint: sha256("epic-fhir-r4:Observation:search:patient:category=vital-signs:_count=100:v1"),
 };
 
+const DOC_SUMMARY_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
+  queryScopeId: "document-references-summaries",
+  sliceId: "whole",
+  resourceType: "DocumentReference",
+  coverage: "whole-family",
+  queryFingerprint: sha256("epic-fhir-r4:DocumentReference:search:patient:category=summary-document:_count=100:v1"),
+};
+
 const DOC_CLINICAL_NOTE_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
   queryScopeId: "document-references-notes",
   sliceId: "whole",
@@ -356,6 +364,44 @@ describe("clinical raw retirement", () => {
     await retireAll(vaultRoot, second);
     // Retiring files leaves the batch set as it was, and the vault reads the same.
     expect(await readClinicalRawBatchSetSha256(vaultRoot)).toBe(second.batchSetSha256);
+    await expectSameVaultReads(vaultRoot, controlVault);
+  });
+
+  it("retires an earlier summary copy that a kept copy says the same in, and keeps a changed one and a note", async () => {
+    // A synthetic summary: its generator stamps each copy with its own id and time.
+    const ccda = (stamp: string, rate: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
+      + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
+      + `<component><structuredBody><component><section><text>Heart rate ${rate} bpm.</text></section></component></structuredBody></component></ClinicalDocument>`);
+    const pages = (stamp: string, changedRate: string, noteStamp = stamp): BatchPageSpec[] => [{
+      slice: DOC_SUMMARY_SLICE_WHOLE,
+      content: searchBundle([documentReference("doc-sum-1", "application/xml"), documentReference("doc-sum-2", "application/xml")]),
+      attachments: [
+        { resourceId: "doc-sum-1", mediaType: "application/xml", bytes: ccda(stamp, "70") },
+        { resourceId: "doc-sum-2", mediaType: "application/xml", bytes: ccda(stamp, changedRate) },
+      ],
+    }, {
+      slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+      content: searchBundle([documentReference("doc-note-xml", "application/xml")]),
+      attachments: [{ resourceId: "doc-note-xml", mediaType: "application/xml", bytes: ccda(noteStamp, "70") }],
+    }];
+    const vaultRoot = await createVault();
+    await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages("20261207010000", "71"), bound: false });
+    const gen2 = await importRun({
+      vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-08T01:00:00.000Z", pages: pages("20261208010000", "71", "20261207010000"), bound: false,
+    });
+    await importRun({ vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-09T01:00:00.000Z", pages: pages("20261209010000", "72"), bound: false });
+    const gen2Path = (batch: number, stamp: string, rate: string) =>
+      `${path.posix.dirname(gen2[batch]!.manifestPath)}/attachments/${sha256(ccda(stamp, rate))}.bin`;
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    // The latest copy of the first summary says the same, under new stamps.
+    expect(retirable).toContain(gen2Path(0, "20261208010000", "70"));
+    // The second summary changed, and a note is compared by its bytes.
+    expect(retirable).not.toContain(gen2Path(0, "20261208010000", "71"));
+    expect(retirable).not.toContain(gen2Path(1, "20261207010000", "70"));
+    await retireAll(vaultRoot, classification);
     await expectSameVaultReads(vaultRoot, controlVault);
   });
 

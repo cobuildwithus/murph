@@ -429,10 +429,10 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
     expect(classification.unreadablePins).toBe(false);
     // Every run here has bound receipts, so pages holding versioned resources stay; pages
     // with none (empty windows, unversioned resources) go. Epic regenerates summary XML
-    // each day, so those bytes are unique and stay too.
-    expect(classification.retirableFileCount).toBe(36);
-    expect(classification.keptFileCounts).toEqual({ event_ref: 6, receipt_ref: 30, unproven_attachment: 12 });
-    expect(retired.every((file) => !file.includes("/attachments/"))).toBe(true);
+    // each day; the latest copy says the same under new stamps, so the earlier ones go too.
+    expect(classification.retirableFileCount).toBe(48);
+    expect(classification.keptFileCounts).toEqual({ event_ref: 6, receipt_ref: 30 });
+    expect(retired.filter((file) => file.includes("/attachments/"))).toHaveLength(12);
     expect(retired.some((file) => file.includes("_run_gen_7-"))).toBe(false);
 
     const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });

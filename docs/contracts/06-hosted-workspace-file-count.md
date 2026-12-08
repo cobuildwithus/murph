@@ -149,9 +149,11 @@ landing; record the chosen posture here so the decision is reviewable.
   remain available to audit, exports and Apple overlap verification, except that
   a quiescent hosted pass may retire individual SMART raw files from earlier
   retrievals that nothing names and whose content a kept file on the same
-  connection holds (a search page with no resources needs no holder). Each
-  connection's latest retrieval is kept whole. The pass runs again after any
-  sync that stores a batch, and at least weekly. Each retired batch keeps its manifest and gains a
+  connection holds (a search page with no resources needs no holder). A
+  regenerated summary is held by a kept copy with the same content digest, the
+  rule repeat checks use. Each connection's latest retrieval is kept whole. The
+  pass runs again after any sync that stores a batch, when its rules change, and
+  at least weekly. Each retired batch keeps its manifest and gains a
   `retired.json` listing the removed files. Storage can grow with real changes
   and conservative fallbacks.
   Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
