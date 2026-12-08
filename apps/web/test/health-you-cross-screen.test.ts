@@ -88,7 +88,8 @@ const EXERCISED = [
   "the lab flags it and Murph's range passes it", "the lab passes it and Murph's range flags it", "a flag printed with no range",
   "split by sex: female", "split by sex: male", "split by sex: sex unknown, so the lab's", "triglycerides marked fasting",
   "triglycerides marked not fasting", "triglycerides that don't say, so the lab's", "hemoglobin with its lab's upper limit",
-  "hemoglobin with no upper limit", "another unit, so the lab's", "under 18, so the lab's", "a test left to its lab",
+  "hemoglobin with no upper limit", "hemoglobin its lab flagged high, with no upper limit", "another unit, so the lab's",
+  "under 18, so the lab's", "a test left to its lab",
 ];
 /** Which of them one member's reports hold, read off each result printed once that day and the reading the projection made of it. */
 function exercised(r: BrowserVaultReplica, input: YouInputs) {
@@ -109,6 +110,8 @@ function exercised(r: BrowserVaultReplica, input: YouInputs) {
     if (m.key === "triglycerides" && adult) add(own === (row.fastingStatus !== "unknown"), "triglycerides "
       + { fasting: "marked fasting", non_fasting: "marked not fasting", unknown: "that don't say, so the lab's" }[row.fastingStatus]);
     if (m.key === "hemoglobin") add(own, m.range?.high === undefined ? "hemoglobin with no upper limit" : "hemoglobin with its lab's upper limit");
+    add(m.key === "hemoglobin" && own && m.range?.high === undefined && row.flag === "high" && m.flag === "high",
+      "hemoglobin its lab flagged high, with no upper limit");
     add(m.key === "lipoprotein-a" && m.unit === "mg/dL" && adult && !own, "another unit, so the lab's");
     add(m.key === "ldl-c" && m.unit === "mg/dL" && !adult && !own, "under 18, so the lab's");
     add(m.key === "alt" && !own && m.flag === lab && flagged(lab), "a test left to its lab");

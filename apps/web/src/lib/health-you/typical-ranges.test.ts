@@ -1,11 +1,16 @@
 import { listLabResultMetricDefinitions, normalizeUnit } from "@murphai/health-metrics";
 import { describe, expect, it } from "vitest";
 import { labFlag, type LabBounds } from "./evidence";
-import { TYPICAL_RANGES, labVerdict, rangeInCharge, typicalRange, type Typical, type TypicalMember } from "./typical-ranges";
+import { TYPICAL_RANGES, labVerdict, typicalRange, type PrintedResult, type Typical, type TypicalMember } from "./typical-ranges";
 
 const reading = (value: number, unit: string, flag: string | null = null, fasting: boolean | null = false, name = "Result",
   more: { lab?: string | null } = {}) => ({ value, unit, flag, fasting, name, ...more });
 const woman = { sex: "female", age: 40 } as const, man = { sex: "male", age: 40 } as const;
+/** Murph's own range for a draw, where one applies: the range `labVerdict` reads any result of it against. */
+function rangeInCharge(key: string, draw: Pick<PrintedResult, "unit" | "fasting" | "name" | "lab">, member: TypicalMember, lab?: LabBounds) {
+  const verdict = labVerdict(key, { ...draw, value: 0, flag: null, range: lab, unranged: !lab }, member);
+  return verdict.rangeSource ? verdict.range : undefined;
+}
 
 describe("Murph's typical lab ranges", () => {
   it("give every lab result key a cited range or a reason it has none", () => {
@@ -59,7 +64,6 @@ describe("Murph's typical lab ranges", () => {
   it("give none in a unit the range isn't in, and pick the range in the result's own unit", () => {
     expect(typicalRange("c-peptide", reading(0.5, "nmol/L", null, true), man)).toBeUndefined();
     expect(typicalRange("lipoprotein-a", reading(20, "mg/dL"), man)).toEqual({ high: 30, exclusive: true });
-    expect(typicalRange("vitamin-d", reading(80, "nmol/L"), man)).toEqual({ low: 75 });
     expect(typicalRange("iron", reading(90, "µg/dL"), woman)).toEqual({ low: 35, high: 145 });
     expect(typicalRange("insulin", reading(6, "µIU/mL", null, true), woman)).toEqual({ high: 20, exclusive: true });
     expect(typicalRange("mean-corpuscular-hemoglobin", reading(30, "pg"), woman)).toEqual({ low: 26.6, high: 33 });
@@ -297,13 +301,15 @@ describe("Murph's typical lab ranges", () => {
 
   // Murph's own ranges, pinned to the table the README lists with its sources: a wrong number in the table fails here.
   describe("Murph's own ranges", () => {
-    type Limits = readonly [low: number | null, high: number | null];
+    // "below": the upper limit is the guideline's cut-off, and a result on it is past it.
+    type Limits = readonly [low: number | null, high: number | null, upper?: "below"];
     const table: [key: string, unit: string, range: Limits | { female: Limits | null; male: Limits | null }][] = [
-      ["glucose", "mg/dL", [70, 99]], ["hba1c", "%", [null, 5.6]], ["total-cholesterol", "mg/dL", [null, 199]],
-      ["ldl-c", "mg/dL", [null, 99]], ["hdl-c", "mg/dL", { female: [50, null], male: [40, null] }],
-      ["triglycerides", "mg/dL", [null, 149]], ["non-hdl-cholesterol", "mg/dL", [null, 129]], ["apob", "mg/dL", [null, 89]],
-      ["lipoprotein-a", "nmol/L", [null, 74]], ["hs-crp", "mg/L", [null, 2]], ["egfr", "mL/min/1.73m2", [60, null]],
-      ["vitamin-d", "ng/mL", [20, 50]], ["lead", "ug/dL", [null, 3.4]], ["mercury", "ug/L", [null, 10]],
+      ["glucose", "mg/dL", [70, 100, "below"]], ["hba1c", "%", [null, 5.7, "below"]], ["total-cholesterol", "mg/dL", [null, 200, "below"]],
+      ["ldl-c", "mg/dL", [null, 100, "below"]], ["hdl-c", "mg/dL", { female: [50, null], male: [40, null] }],
+      ["triglycerides", "mg/dL", [null, 150, "below"]], ["non-hdl-cholesterol", "mg/dL", [null, 130, "below"]],
+      ["apob", "mg/dL", [null, 90, "below"]],
+      ["lipoprotein-a", "nmol/L", [null, 75, "below"]], ["hs-crp", "mg/L", [null, 2]], ["egfr", "mL/min/1.73m2", [60, null]],
+      ["vitamin-d", "ng/mL", [20, 50]], ["lead", "ug/dL", [null, 3.5, "below"]], ["mercury", "ug/L", [null, 10]],
       ["hemoglobin", "g/dL", { female: [12, null], male: [13, null] }], ["ferritin", "ng/mL", [30, null]],
       ["sodium", "mmol/L", [135, 145]], ["calcium", "mg/dL", [8.6, 10.2]],
       ["total-testosterone", "ng/dL", { female: null, male: [264, 916] }],
@@ -317,14 +323,14 @@ describe("Murph's typical lab ranges", () => {
     // The same test under the other keys a report names it by.
     const aliases = ["egfr-ckd-epi", "ldl-calculated", "ldl-chol-calc-nih"];
     const draw = (unit: string, fasting: boolean | null = true, name = "hs-CRP") => ({ unit, fasting, name });
-    const limits = (range: Limits | null) => range
-      ? { ...(range[0] !== null && { low: range[0] }), ...(range[1] !== null && { high: range[1] }) } : undefined;
+    const limits = (range: Limits | null) => range ? { ...(range[0] !== null && { low: range[0] }),
+      ...(range[1] !== null && { high: range[1] }), ...(range[2] && { exclusive: true }) } : undefined;
 
     it("are these tests and no others", () => {
       const own = Object.entries(TYPICAL_RANGES).filter(([, entries]) => typeof entries !== "string" && entries.some((e) => e.inCharge));
       expect(own.map(([key]) => key).sort()).toEqual([...table.map(([key]) => key), ...aliases].sort());
       expect(rangeInCharge("egfr-ckd-epi", draw("mL/min/1.73m2"), man)).toEqual({ low: 60 });
-      for (const key of ["ldl-calculated", "ldl-chol-calc-nih"]) expect(rangeInCharge(key, draw("mg/dL"), man), key).toEqual({ high: 99 });
+      for (const key of ["ldl-calculated", "ldl-chol-calc-nih"]) expect(rangeInCharge(key, draw("mg/dL"), man), key).toEqual({ high: 100, exclusive: true });
       // The race-based estimates are tests of their own, read on their lab's range.
       for (const key of ["gfr-mdrd-af-amer", "gfr-mdrd-non-af-amer"]) {
         expect(rangeInCharge(key, draw("mL/min/1.73m2"), man), key).toBeUndefined();
@@ -346,16 +352,40 @@ describe("Murph's typical lab ranges", () => {
         expect(rangeInCharge("glucose", draw("mg/dL", fasting), man)).toBeUndefined();
         expect(typicalRange("glucose", reading(92, "mg/dL", null, fasting), man)).toBeUndefined();
       }
-      expect(rangeInCharge("triglycerides", draw("mg/dL", true), man)).toEqual({ high: 149 });
-      expect(rangeInCharge("triglycerides", draw("mg/dL", false), man)).toEqual({ high: 174 });
+      expect(rangeInCharge("triglycerides", draw("mg/dL", true), man)).toEqual({ high: 150, exclusive: true });
+      expect(rangeInCharge("triglycerides", draw("mg/dL", false), man)).toEqual({ high: 175, exclusive: true });
       expect(rangeInCharge("triglycerides", draw("mg/dL", null), man)).toBeUndefined();
     });
 
-    it("never convert a unit: Lp(a) by mass and vitamin D in nmol/L keep their lab's range", () => {
+    it("never convert a result: Lp(a) by mass keeps its lab's range, and vitamin D has its range in each unit", () => {
       expect(rangeInCharge("lipoprotein-a", draw("mg/dL"), man)).toBeUndefined();
-      expect(rangeInCharge("vitamin-d", draw("nmol/L"), man)).toBeUndefined();
       expect(labVerdict("lipoprotein-a", { ...reading(40, "mg/dL", "normal"), range: { high: 50 }, unranged: false }, man))
         .toEqual({ flag: "normal", range: { high: 50 } });
+      // 20 to 50 ng/mL is 50 to 125 nmol/L: one level reads the same in either unit, whatever floor its lab printed.
+      expect(rangeInCharge("vitamin-d", draw("nmol/L"), man)).toEqual({ low: 50, high: 125 });
+      const vitaminD = (value: number, unit: string) =>
+        labVerdict("vitamin-d", { ...reading(value, unit, "low"), range: { low: 75 }, unranged: false }, man).flag;
+      expect([vitaminD(60, "nmol/L"), vitaminD(24, "ng/mL")]).toEqual(["normal", "normal"]);
+      expect([vitaminD(45, "nmol/L"), vitaminD(18, "ng/mL")]).toEqual(["low", "low"]);
+      expect([vitaminD(130, "nmol/L"), vitaminD(52, "ng/mL")]).toEqual(["high", "high"]);
+      expect(typicalRange("vitamin-d", reading(80, "nmol/L"), man)).toBeUndefined();
+    });
+
+    it("are for blood: a result named for another specimen is left to its lab", () => {
+      const urine = (key: string, value: number, unit: string, name: string, range?: LabBounds, flag: string | null = null) =>
+        labVerdict(key, { ...reading(value, unit, flag, null, name), range, unranged: !range }, man);
+      for (const name of ["Sodium, Urine", "Sodium, Random Urine", "Urinary sodium", "UA Sodium", "Sodium (24 h urine)"]) {
+        expect(rangeInCharge("sodium", draw("mmol/L", null, name), man), name).toBeUndefined();
+        expect(urine("sodium", 120, "mmol/L", name, { low: 40, high: 220 }), name).toEqual({ flag: "normal", range: { low: 40, high: 220 } });
+      }
+      expect(urine("chloride", 100, "mmol/L", "Chloride, sweat", undefined, "high")).toEqual({ flag: "high" });
+      expect(urine("calcium", 14, "mg/dL", "Calcium, urine")).toEqual({ flag: null });
+      expect(urine("mercury", 14, "mcg/L", "Mercury, Urine", { high: 20, exclusive: true }))
+        .toEqual({ flag: "normal", range: { high: 20, exclusive: true } });
+      expect(urine("total-testosterone", 20, "ng/dL", "Testosterone, Saliva")).toEqual({ flag: null });
+      // The blood test's own name still reads on Murph's range.
+      expect(urine("sodium", 120, "mmol/L", "Sodium", { low: 40, high: 220 }))
+        .toEqual({ flag: "low", range: { low: 135, high: 145 }, rangeSource: "murph" });
     });
 
     it("read CRP only on a test named high-sensitivity, and a woman's testosterone on her lab's range", () => {
@@ -371,23 +401,47 @@ describe("Murph's typical lab ranges", () => {
       expect(typicalRange("total-testosterone", reading(300, "ng/dL"), man)).toBeUndefined();
     });
 
-    it("take the upper limit of hemoglobin and ferritin from the lab, where it printed one", () => {
+    it("decide only whether hemoglobin and ferritin are low: above Murph's lower limit, high is the lab's to call", () => {
       expect(rangeInCharge("hemoglobin", draw("g/dL"), woman, { low: 11.1, high: 15.9 })).toEqual({ low: 12, high: 15.9 });
       expect(rangeInCharge("hemoglobin", draw("g/dL"), man, { low: 13.5 })).toEqual({ low: 13 });
       expect(rangeInCharge("ferritin", draw("ng/mL"), man, { low: 38, high: 380 })).toEqual({ low: 30, high: 380 });
       expect(rangeInCharge("ferritin", draw("ng/mL"), man)).toEqual({ low: 30 });
-      // A limit the lab leaves out ("<400"), or one under Murph's own lower limit, is no upper limit Murph can read.
-      expect(rangeInCharge("ferritin", draw("ng/mL"), man, { high: 400, exclusive: true })).toEqual({ low: 30 });
+      // "<400" leaves 400 itself out. A limit under Murph's own lower limit is no upper limit.
+      expect(rangeInCharge("ferritin", draw("ng/mL"), man, { high: 400, exclusive: true })).toEqual({ low: 30, high: 400, exclusive: true });
       expect(rangeInCharge("ferritin", draw("ng/mL"), man, { low: 2, high: 20 })).toEqual({ low: 30 });
       // No other test borrows from the lab.
       expect(rangeInCharge("sodium", draw("mmol/L"), man, { low: 136, high: 146 })).toEqual({ low: 135, high: 145 });
-      const verdict = (value: number, flag: string | null, range?: LabBounds) =>
-        labVerdict("ferritin", { ...reading(value, "ng/mL", flag), range, unranged: !range }, woman);
-      // 34 is low on the lab's 38–380 and in range on Murph's; 400 is high on the lab's upper limit; 25 is low with no range.
-      expect(verdict(34, "low", { low: 38, high: 380 })).toEqual({ flag: "normal", range: { low: 30, high: 380 }, rangeSource: "murph" });
-      expect(verdict(400, null, { low: 38, high: 380 })).toEqual({ flag: "high", range: { low: 30, high: 380 }, rangeSource: "murph" });
-      expect(verdict(400, "high")).toEqual({ flag: "normal", range: { low: 30 }, rangeSource: "murph" });
-      expect(verdict(25, "normal")).toEqual({ flag: "low", range: { low: 30 }, rangeSource: "murph" });
+      const murph = (flag: string | null, range: LabBounds, more: { abnormal?: true } = {}) => ({ flag, range, rangeSource: "murph", ...more });
+      const ferritin = (value: number, flag: string | null, range?: LabBounds, comparator?: "<" | ">") =>
+        labVerdict("ferritin", { ...reading(value, "ng/mL", flag), range, unranged: false, ...(comparator && { comparator }) }, woman);
+      // Low is Murph's: 34 is low on the lab's 38–380 and in range on Murph's, and 25 is low whatever the lab called it.
+      expect(ferritin(34, "low", { low: 38, high: 380 })).toEqual(murph("normal", { low: 30, high: 380 }));
+      expect(ferritin(34, "low")).toEqual(murph("normal", { low: 30 }));
+      for (const said of ["normal", "high", "abnormal", null]) expect(ferritin(25, said), String(said)).toEqual(murph("low", { low: 30 }));
+      // High by the lab's upper limit, "<400" included: 400 is past it, and 30 is still in range.
+      expect(ferritin(400, null, { low: 38, high: 380 })).toEqual(murph("high", { low: 30, high: 380 }));
+      expect(ferritin(400, null, { high: 400, exclusive: true })).toEqual(murph("high", { low: 30, high: 400, exclusive: true }));
+      expect(ferritin(399, null, { high: 400, exclusive: true }).flag).toBe("normal");
+      expect(ferritin(30, null, { high: 400, exclusive: true }).flag).toBe("normal");
+      expect(ferritin(1650, null, { low: 38, high: 380 }, ">").flag).toBe("high");
+      // With no upper limit Murph can read, the lab's High flag stands, printed past a value or not.
+      expect(ferritin(1150, "high")).toEqual(murph("high", { low: 30 }));
+      expect(ferritin(1650, "high", undefined, ">")).toEqual(murph("high", { low: 30 }));
+      // A flag that says only abnormal or critical is never "In range".
+      for (const said of ["abnormal", "critical"]) {
+        expect(ferritin(1150, said), said).toEqual(murph(null, { low: 30 }, { abnormal: true }));
+        expect(ferritin(200, said, { low: 38, high: 380 }), said).toEqual(murph(null, { low: 30, high: 380 }, { abnormal: true }));
+        expect(ferritin(400, said, { low: 38, high: 380 }), said).toEqual(murph("high", { low: 30, high: 380 }, { abnormal: true }));
+      }
+      // A result the lab called normal, or said nothing of, with no upper limit: in range on "at least 30".
+      for (const said of ["normal", null, "unknown"]) expect(ferritin(1150, said), String(said)).toEqual(murph("normal", { low: 30 }));
+      const hemoglobin = (value: number, flag: string | null, range?: LabBounds) =>
+        labVerdict("hemoglobin", { ...reading(value, "g/dL", flag), range, unranged: false }, man);
+      expect(hemoglobin(19, "high")).toEqual(murph("high", { low: 13 }));
+      expect(hemoglobin(19, null, { low: 13.2, high: 17.1 })).toEqual(murph("high", { low: 13, high: 17.1 }));
+      expect(hemoglobin(12.6, "normal", { low: 12.5, high: 17 })).toEqual(murph("low", { low: 13, high: 17 }));
+      // On any other test of Murph's own, the lab's flag is not read.
+      expect(labVerdict("egfr", { ...reading(120, "mL/min/1.73m2", "high"), unranged: true }, man)).toEqual(murph("normal", { low: 60 }));
     });
 
     it("decide against the lab's range and flag, either way, and count a limit in", () => {
@@ -400,16 +454,35 @@ describe("Murph's typical lab ranges", () => {
       // A flag printed with no range, and one that says only abnormal, are not read either.
       expect(verdict("thyroid-stimulating-hormone", 4.4, "mIU/L", "high")).toEqual(murph("normal", { low: 0.4, high: 4.5 }));
       expect(verdict("potassium", 4.1, "mmol/L", "critical")).toEqual(murph("normal", { low: 3.5, high: 5.2 }));
-      // "At most 5.6": 5.6 is in range and 5.7 is high.
+      // "Below 5.7": 5.6 is in range and 5.7 itself is high, whatever its lab's "up to 5.7" says.
       expect(verdict("hba1c", 5.6, "percent", null).flag).toBe("normal");
       expect(verdict("hba1c", 5.7, "percent", "normal", { high: 5.7 }).flag).toBe("high");
-      expect(verdict("ldl-c", 99, "mg/dL", null).flag).toBe("normal");
       expect(verdict("ldl-c", 100, "mg/dL", "normal", { high: 100 }).flag).toBe("high");
       // A result printed past a value is read as any range reads one.
       expect(verdict("hs-crp", 0.2, "mg/L", null, undefined, "<")).toEqual(murph("normal", { high: 2 }));
       expect(verdict("vitamin-d", 13, "ng/mL", null, undefined, "<").flag).toBe("low");
       expect(verdict("vitamin-d", 30, "ng/mL", null, undefined, "<").flag).toBeNull();
       expect(verdict("egfr", 60, "mL/min/1.73m2", "low", { low: 90 }, ">").flag).toBe("normal");
+    });
+
+    it("cut off at the guideline's number, so a result converted to a value just under it is in range", () => {
+      const flags = (key: string, unit: string, fasting: boolean | null, values: number[]) => values.map((value) =>
+        labVerdict(key, { ...reading(value, unit, null, fasting, "hs-CRP"), unranged: true }, man).flag);
+      // 5.5 mmol/L of glucose is 99.1 mg/dL; 5.15 mmol/L of cholesterol is 199.15; 2.57 mmol/L of LDL is 99.4.
+      expect(flags("glucose", "mg/dL", true, [69.9, 70, 99, 99.1001, 100])).toEqual(["low", "normal", "normal", "normal", "high"]);
+      expect(flags("total-cholesterol", "mg/dL", null, [199, 199.15, 200])).toEqual(["normal", "normal", "high"]);
+      expect(flags("ldl-c", "mg/dL", null, [99, 99.4, 100])).toEqual(["normal", "normal", "high"]);
+      expect(flags("non-hdl-cholesterol", "mg/dL", null, [129.6, 130])).toEqual(["normal", "high"]);
+      expect(flags("apob", "mg/dL", null, [89.5, 90])).toEqual(["normal", "high"]);
+      expect(flags("lipoprotein-a", "nmol/L", null, [74.3, 75])).toEqual(["normal", "high"]);
+      expect(flags("triglycerides", "mg/dL", true, [149.5, 150])).toEqual(["normal", "high"]);
+      expect(flags("triglycerides", "mg/dL", false, [174.5, 175])).toEqual(["normal", "high"]);
+      expect(flags("hba1c", "percent", null, [5.65, 5.7])).toEqual(["normal", "high"]);
+      expect(flags("lead", "mcg/dL", null, [3.45, 3.5])).toEqual(["normal", "high"]);
+      // "At most": the limit itself is in range.
+      expect(flags("hs-crp", "mg/L", null, [2, 2.01])).toEqual(["normal", "high"]);
+      expect(flags("mercury", "mcg/L", null, [10, 10.1])).toEqual(["normal", "high"]);
+      expect(flags("sodium", "mmol/L", null, [135, 145, 145.1])).toEqual(["normal", "normal", "high"]);
     });
 
     it("leave a test Murph has no range of its own for to its lab", () => {
@@ -487,23 +560,29 @@ describe("Murph's typical lab ranges", () => {
       const { name, lab, member, unit, fasting } = setup(c);
       const draw = { unit, fasting, name: name!, lab };
       const step = (bound: number) => Math.max(Math.abs(bound), 1) * 1e-6;
-      const { low, high } = c.range;
+      const { low, high, exclusive } = c.range;
       const sides = [...(low === undefined ? [] : [[low, -1, "low"] as const]), ...(high === undefined ? [] : [[high, 1, "high"] as const])];
       expect(sides.length).toBeGreaterThan(0);
-      expect(c.range.exclusive).toBeUndefined();
       expect(rangeInCharge(c.key, draw, member)).toEqual(c.range);
+      // A cut-off is an upper limit: the lower limit of a range with both is always in range.
+      const cutOff = exclusive ? (high === undefined ? "low" : "high") : null;
       for (const [bound, side, past] of sides) {
         const limit = (at: "low" | "high", bound: number): LabBounds => (at === "low" ? { low: bound } : { high: bound });
         const other = past === "high" ? "low" : "high";
-        for (const [value, flag] of [[bound - side * step(bound), "normal"], [bound, "normal"], [bound + side * step(bound), past]] as const)
+        const on = cutOff === past ? past : "normal";
+        for (const [value, flag] of [[bound - side * step(bound), "normal"], [bound, on], [bound + side * step(bound), past]] as const)
           for (const said of [null, "normal", "high", "low", "abnormal", "critical", "unknown"])
             // A lab range that says the opposite: its limit on the far side of the value.
             for (const range of [undefined, limit(other, value - side * 2 * step(bound)), limit(past, value - side * 2 * step(bound))]) {
               const verdict = labVerdict(c.key, { ...draw, value, flag: said, range, unranged: !range, passed: true }, member);
+              // Where Murph sets the lower limit alone, a result not low on it takes the lab's word for high: here its
+              // flag, as each upper limit it printed sits above the value.
               const printed = c.entry.labHigh ? range?.high : undefined;
-              const outside = printed !== undefined && value > printed;
+              const theirs = c.entry.labHigh && flag !== "low" ? said : null;
+              const unsaid = theirs === "abnormal" || theirs === "critical";
               expect(verdict, `${value} ${said} ${JSON.stringify(range)}`).toEqual({
-                flag: outside ? "high" : flag, range: { ...c.range, ...(printed !== undefined && { high: printed }) }, rangeSource: "murph" });
+                flag: theirs === "high" ? "high" : unsaid ? null : flag,
+                range: { ...c.range, ...(printed !== undefined && { high: printed }) }, rangeSource: "murph", ...(unsaid && { abnormal: true }) });
             }
       }
       // A member known to be under 18 is read as before: the lab's flag, then its range.

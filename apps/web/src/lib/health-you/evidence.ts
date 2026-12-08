@@ -4,7 +4,10 @@ import type { MemberEvidence } from "./engine/model";
 export interface LabBounds {
   low?: number;
   high?: number;
-  /** A one-sided text limit such as "<90": its bound itself is outside. */
+  /**
+   * A value exactly on the limit is outside: on the upper limit ("below 100", "70 to under 100"), or on the lower one
+   * of a range with no upper limit ("above 59"). A range with both limits always takes its lower limit in.
+   */
   exclusive?: boolean;
 }
 export interface MarkerInput {
@@ -17,7 +20,11 @@ export interface MarkerInput {
   value: number;
   unit: string;
   system: string;
-  /** As `labVerdict` decided it. Null only with no range of Murph's own, and neither a flag nor a readable range from the lab. */
+  /**
+   * As `labVerdict` decided it. Null where no side can be told: with no range of Murph's own and neither a flag nor a
+   * readable range from the lab, for a result its lab marked abnormal that no limit puts high or low, or for one
+   * printed past a value ("<30") that a limit sits beyond.
+   */
   flag: "high" | "low" | "normal" | null;
   /** The range the value is read against, in its unit: the reporting lab's own, or Murph's where `rangeSource` says so. */
   range?: LabBounds;
@@ -40,6 +47,8 @@ export interface MarkerInput {
   collected?: string;
   modelKey?: string;
 }
+/** The side of a range whose limit is itself outside: 1 the upper, -1 the lower, 0 neither. */
+const openSide = (range: LabBounds) => (range.exclusive !== true ? 0 : range.high === undefined ? -1 : 1);
 /**
  * The lab's own high, low or normal wins. Otherwise the value against the lab's
  * range decides, except that a range never clears a result the lab marked abnormal.
@@ -51,8 +60,9 @@ export function labFlag(value: number, labFlag: string | null, range: LabBounds 
   comparator?: MarkerInput["comparator"]): MarkerInput["flag"] {
   if (labFlag === "high" || labFlag === "low" || labFlag === "normal") return labFlag;
   if (!range || (range.low === undefined && range.high === undefined)) return null;
+  const open = openSide(range);
   const past = (bound: number | undefined, side: 1 | -1) =>
-    bound !== undefined && ((value - bound) * side > 0 || (range.exclusive === true && value === bound));
+    bound !== undefined && ((value - bound) * side > 0 || (side === open && value === bound));
   const flag = past(range.low, -1) ? "low" : past(range.high, 1) ? "high" : "normal";
   if (flag === "normal" && labFlag !== null && labFlag !== "unknown") return null;
   if (!comparator) return flag;

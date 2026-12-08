@@ -295,7 +295,7 @@ function labLimits(last: MarkerInput): LabLimits | null {
   if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
   if (low === undefined && high === undefined) return null;
   // A value on a limit its lab leaves out ("<5.7" for 5.7) is flagged, but a band would draw it on its green edge.
-  if (exclusive && (last.value === low || last.value === high)) return null;
+  if (exclusive && last.value === (high ?? low)) return null;
   return { low: low ?? null, high: high ?? null };
 }
 function labRange(last: MarkerInput) {
