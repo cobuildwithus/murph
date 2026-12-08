@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   runHostedProviderRejectionAlertMonitor: vi.fn(),
   runHostedRuntimeFinalReplyDeliveryAlertMonitor: vi.fn(),
   runHostedRuntimeRunawayAlertMonitor: vi.fn(),
+  runHostedWorkspaceGrowthAlertMonitor: vi.fn(),
   runHostedRuntimeTypingAlertMonitor: vi.fn(),
   runHostedDeviceImportAlertMonitor: vi.fn(),
   runHostedAiUsageOvershootAlertMonitor: vi.fn(),
@@ -27,6 +28,10 @@ vi.mock("@/src/lib/hosted-runtime-log/provider-rejection-alert-monitor", () => (
 
 vi.mock("@/src/lib/hosted-runtime-log/runaway-alert-monitor", () => ({
   runHostedRuntimeRunawayAlertMonitor: mocks.runHostedRuntimeRunawayAlertMonitor,
+}));
+
+vi.mock("@/src/lib/hosted-runtime-log/workspace-growth-alert-monitor", () => ({
+  runHostedWorkspaceGrowthAlertMonitor: mocks.runHostedWorkspaceGrowthAlertMonitor,
 }));
 
 vi.mock("@/src/lib/hosted-runtime-progress/device-import-alert-monitor", () => ({
@@ -87,6 +92,7 @@ describe("hosted runtime latency alert cron", () => {
     mocks.runHostedProviderRejectionAlertMonitor.mockResolvedValue({ configured: true, health: { anomalous: false }, outcome: "healthy" });
     mocks.runHostedRuntimeRunawayAlertMonitor.mockReset();
     mocks.runHostedRuntimeRunawayAlertMonitor.mockResolvedValue({ configured: true, health: { anomalous: false }, outcome: "healthy" });
+    mocks.runHostedWorkspaceGrowthAlertMonitor.mockReset().mockResolvedValue({ configured: true, health: { anomalous: false }, outcome: "healthy" });
     mocks.runHostedDeviceImportAlertMonitor.mockReset();
     mocks.runHostedDeviceImportAlertMonitor.mockResolvedValue({ configured: true, conditions: [] });
     mocks.runHostedRuntimeTypingAlertMonitor.mockReset();
@@ -150,6 +156,7 @@ describe("hosted runtime latency alert cron", () => {
     expect(mocks.runHostedBillingStuckStateAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(mocks.runHostedProviderWebhookSubscriptionAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(mocks.runHostedRuntimeRunawayAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+    expect(mocks.runHostedWorkspaceGrowthAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(mocks.runHostedAutomationLossAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(mocks.runHostedProviderRejectionAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(await response.json()).toMatchObject({
@@ -161,6 +168,7 @@ describe("hosted runtime latency alert cron", () => {
       providerRejectionAlert: { outcome: "healthy" },
       finalReplyDeliveryAlert: { queuedCount: 0, timingScan: "complete" },
       runtimeRunawayAlert: { outcome: "healthy" },
+      workspaceGrowthAlert: { outcome: "healthy" },
     });
     expect(mocks.runHostedRuntimeFinalReplyDeliveryAlertMonitor).toHaveBeenCalledOnce();
     expect(mocks.runHostedDeviceImportAlertMonitor).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
@@ -189,6 +197,7 @@ describe("hosted runtime latency alert cron", () => {
     expect(mocks.runHostedAutomationLossAlertMonitor).not.toHaveBeenCalled();
     expect(mocks.runHostedProviderRejectionAlertMonitor).not.toHaveBeenCalled();
     expect(mocks.runHostedRuntimeRunawayAlertMonitor).not.toHaveBeenCalled();
+    expect(mocks.runHostedWorkspaceGrowthAlertMonitor).not.toHaveBeenCalled();
     expect(mocks.runHostedDeviceImportAlertMonitor).not.toHaveBeenCalled();
     expect(mocks.runHostedRuntimeTypingAlertMonitor).not.toHaveBeenCalled();
     expect(mocks.runHostedRuntimeFinalReplyDeliveryAlertMonitor).not.toHaveBeenCalled();
@@ -205,6 +214,7 @@ describe("hosted runtime latency alert cron", () => {
     { failing: "automation_loss" },
     { failing: "provider_rejection" },
     { failing: "runaway" },
+    { failing: "workspace_growth" },
     { failing: "device_import" },
     {
       failing: "progress",
@@ -253,6 +263,9 @@ describe("hosted runtime latency alert cron", () => {
       );
       mocks.runHostedRuntimeRunawayAlertMonitor.mockReturnValue(
         failing === "runaway" ? failedMonitor : heldMonitor,
+      );
+      mocks.runHostedWorkspaceGrowthAlertMonitor.mockReturnValue(
+        failing === "workspace_growth" ? failedMonitor : heldMonitor,
       );
 
       mocks.runHostedRuntimeLatencyAlertMonitor.mockReturnValue(
