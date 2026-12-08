@@ -9,6 +9,7 @@ import { fields, lookup, model, offset, released, type Observation } from "../..
 import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
 import { typicalRange } from "../../src/lib/health-you/typical-ranges";
+import { withLabVerdicts } from "../../src/lib/health-you/views";
 
 type LabRow = BrowserVaultReplica["labResultRows"][number];
 
@@ -246,7 +247,9 @@ export function personaInput(row: Case, rng: Rng, history = true): YouInputs {
     }];
   });
   // Without history the views read no earlier weeks: much faster, and nothing these checks read depends on them.
-  return { asOf: row.as_of, timeZone: "UTC", evidence, sourceRevision: "synthetic",
+  // As the projection does, the age reads each result with the flag these made-up ranges give it on screen, in
+  // place of any verdict the reference case carries.
+  return { asOf: row.as_of, timeZone: "UTC", evidence: withLabVerdicts(evidence, markers), sourceRevision: "synthetic",
     historyFrom: history ? evidence.joined ?? row.as_of : row.as_of,
     markers, hasRecentLabReport: true, hasWearableData: true, hasAnswerProjection: true, hasHabitQuestions: true };
 }

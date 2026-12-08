@@ -732,6 +732,52 @@ describe("dated private replica projections", () => {
     expect(views.blood.worthALook.map(m => m.key)).toContain("egfr");
     expect(views.you.factors.find(f => f.key === "egfr")).toMatchObject({ markerKey: "egfr", list: "needsWork" });
   });
+  it("gives no years to a result shown High or Low, and leaves a result in range its credit", () => {
+    const r = replica();
+    r.metricRows = [];
+    const earlier = offset(today, -90);
+    const lab = (id: string, metricKey: string, unit: string, value: number, range: { low?: number; high?: number },
+      date = today): BrowserVaultReplica["labResultRows"][number] => ({
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id, date, observedAt: date + "T09:00:00Z", metricKey,
+      biomarkerKey: null, analyte: metricKey, sourceLabel: null, labName: null, textValue: null, comparator: null,
+      drawId: "draw-" + date, fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: range, unit, value, normalizedUnit: unit, normalizedValue: value,
+    });
+    r.labResultRows = [
+      // Under its printed range, where the model's curve still gives a credit.
+      lab("alp", "alkaline-phosphatase", "U/L", 30, { low: 36, high: 130 }),
+      // Inside its printed range.
+      lab("albumin", "albumin", "g/dL", 4.8, { low: 3.6, high: 5.1 }),
+      // An earlier report printed non-HDL with its range. Today's holds only the parts, so Murph works it out: 135.
+      lab("non-hdl", "non-hdl-cholesterol", "mg/dL", 118, { high: 129 }, earlier),
+      lab("total", "total-cholesterol", "mg/dL", 195, { high: 199 }),
+      lab("hdl", "hdl-c", "mg/dL", 60, { low: 40 }),
+    ];
+    const input = read(r), views = buildViews(input);
+    const verdicts = Object.fromEntries(input.evidence.labs!.map((o) => [o.marker, o.range_flag]));
+    expect(verdicts).toMatchObject({ alp: "low", albumin: "normal", non_hdl: "normal", total_cholesterol: "normal", hdl: "normal" });
+    expect(input.evidence.row_ranges).toEqual({ egfr: [], homa_ir: [], non_hdl: [[earlier, null, 129, false]] });
+    // Without the verdicts the age is the one the model gave before the rule, where all three rows earned years.
+    const unflagged = score({ ...input.evidence, labs: input.evidence.labs!.map((o) => ({ ...o, range_flag: undefined })),
+      row_ranges: undefined }, today)!;
+    const now = score(input.evidence, today)!;
+    for (const key of ["alp", "albumin", "non_hdl"]) expect(unflagged.rows[key].years).toBeLessThan(-0.05);
+    expect(unflagged.rows.non_hdl.value).toBe(135);
+    const row = (key: string) => views.you.factors.find((f) => f.key === key)!;
+    // Shown Low: no years, still Low, still in Needs work.
+    expect(row("alp")).toMatchObject({ value: "30", years: 0, yearsText: "+0.0", labFlag: "low", list: "needsWork" });
+    // Worked out and above the range of the lab's own non-HDL report: the same.
+    expect(row("cholesterol")).toMatchObject({ value: "135", years: 0, labFlag: "high", list: "needsWork" });
+    expect(views.markers["non-hdl-cholesterol"]).toMatchObject({ value: 135, workedOut: true, flag: "high" });
+    // In range: every number the model gave it stands.
+    expect(now.rows.albumin).toEqual(unflagged.rows.albumin);
+    expect(row("albumin").years).toBeLessThan(0);
+    expect(row("albumin").labFlag).toBeUndefined();
+    // The age gives up exactly the two credits.
+    const removed = unflagged.rows.alp.years + unflagged.rows.non_hdl.years;
+    expect(now.unrounded - unflagged.unrounded).toBeCloseTo(-removed, 9);
+    for (const f of views.you.factors) if (f.labFlag) expect(f.years).toBeGreaterThanOrEqual(0);
+  });
   it("opens a fasting glucose row on its fasting draws alone, and lists glucose once", () => {
     const r = replica();
     r.metricRows = [];

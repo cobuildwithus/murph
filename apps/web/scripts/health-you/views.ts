@@ -9,7 +9,7 @@ import type { Observation } from "../../src/lib/health-you/engine/model";
 import { bundleSchema } from "../../src/lib/health-you/contract";
 
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
-import { buildViews, emptyYou } from "../../src/lib/health-you/views";
+import { buildViews, emptyYou, withLabVerdicts } from "../../src/lib/health-you/views";
 import { labFlag, printedDecimals, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
 import { typicalRange } from "../../src/lib/health-you/typical-ranges";
 import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
@@ -104,7 +104,8 @@ for (const [name, id] of [
     buildViews({
       asOf,
       timeZone: "UTC",
-      evidence,
+      // As the server builds it: the age reads each lab result with the flag these views give it.
+      evidence: withLabVerdicts(evidence, markers),
       sourceRevision: "synthetic",
       historyFrom: evidence.joined!,
       markers,
