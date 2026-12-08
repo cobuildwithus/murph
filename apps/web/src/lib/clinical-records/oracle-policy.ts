@@ -97,7 +97,7 @@ export function buildOracleRetrievalPlan(input: { resourceTypes: readonly string
   });
 }
 
-/** Same cadence as Epic: a seven-day overlapping window, and lifetime every seventh check. */
+/** A seven-day overlapping window, and lifetime every seventh check. */
 export function buildOracleDailyRetrievalPlan(input: {
   previous: ClinicalFhirRetrievalPlan; now: Date; generation: number;
 }): ClinicalFhirRetrievalPlan | null {

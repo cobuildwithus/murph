@@ -404,6 +404,11 @@ describe("clinical document enrichment durable application", () => {
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: observed === 77 ? "complete" : "blocked" });
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [], [], true)).toBe(true);
+    // A blocked job from before holds were kept by identity cannot prove its overlap hold.
+    const statePath = path.join(input.vaultRoot, ".runtime/operations/clinical-records/enrichment", `${input.jobId}.json`);
+    const { holdsDigest: _proof, ...older } = JSON.parse(await readFile(statePath, "utf8")) as { holdsDigest: string };
+    await writeFile(statePath, JSON.stringify(older));
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [], [], true)).toBe(observed === 77);
   });
 
@@ -420,6 +425,27 @@ describe("clinical document enrichment durable application", () => {
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
     await observed(78, "2026-07-11T12:00:00.000Z");
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+  });
+
+  it("reuses a page that wrote some facts and held others only while the same facts stay held", async () => {
+    const input = await fixture();
+    // Without a clinical date on the parent, a source-dated fact has no supported date.
+    const undated = (time: string) => ({ dateBasis: "source" as const, dateEvidence: occurredAt, payload: measurement(time) });
+    const records = [{ dateBasis: "document" as const, dateEvidence: occurredAt, payload: measurement() }, undated("2020-03-12T13:00:00.000Z"), undated("2020-03-12T14:00:00.000Z")];
+    await prepare(input, { outputs: { labs: empty, history: empty, measurements: { status: "complete", records } } });
+    expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ created: 1, held: 2 });
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", holdReasons: ["Clinical fact has no supported event date."] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
+
+    const statePath = path.join(input.vaultRoot, ".runtime/operations/clinical-records/enrichment", `${input.jobId}.json`);
+    const { holdsDigest, ...job } = JSON.parse(await readFile(statePath, "utf8")) as { holdsDigest: string };
+    // Had other facts been held for the same reason, the counts would agree but the holds would not.
+    await writeFile(statePath, JSON.stringify({ ...job, holdsDigest: digest(holdsDigest) }));
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+    // A job from before holds were kept by identity cannot say which facts it held.
+    await writeFile(statePath, JSON.stringify(job));
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
   });
 

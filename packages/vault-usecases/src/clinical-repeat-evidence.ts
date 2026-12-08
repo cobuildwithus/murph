@@ -5,15 +5,17 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   CLINICAL_RAW_MANIFEST_MAX_BYTES, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalRawManifestSchema, clinicalFhirManifestPathSchema, clinicalSearchPageComparison,
-  type ClinicalRawManifest,
+  decodeClinicalDocumentBase64, hashClinicalDocumentBytes, type ClinicalDocumentAttachment, type ClinicalRawManifest,
 } from "@murphai/clinical-records";
 import { readAttestedClinicalManifest, readBoundedClinicalFile, readClinicalChangeReceipt, resolveVaultPathOnDisk } from "@murphai/core";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import * as z from "@murphai/contracts/zod-runtime";
+import { CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest } from "./clinical-document-content.ts";
 import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
-import type { ClinicalFhirSnapshotImportInput, ClinicalFhirSnapshotImportResult } from "./clinical-records.ts";
+import type { ClinicalFhirSnapshotAttachment, ClinicalFhirSnapshotImportInput, ClinicalFhirSnapshotImportResult } from "./clinical-records.ts";
 
 type Manifest = Extract<ClinicalRawManifest, { schemaVersion: "murph.clinical-raw-manifest.v3" }>;
+type Downloaded = Extract<ClinicalDocumentAttachment, { status: "downloaded" }>;
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const location = z.object({
   manifestPath: clinicalFhirManifestPathSchema, sha256: digest, generation: z.number().int().positive(),
@@ -51,21 +53,41 @@ function authority(manifest: Manifest) {
     Boolean(manifest.batch?.continuesWith)];
 }
 
-function downloads(manifest: Manifest) {
-  return (manifest.documentAttachments ?? []).map(({ parentPageSha256, ...attachment }) =>
-    [parentPageSha256 === manifest.resourceFiles[0]?.sha256, attachment]);
-}
+// A download's place and source, without the bytes it holds.
+const documentSlot = ({ parentPageSha256: _page, ...attachment }: ClinicalDocumentAttachment) => attachment.status === "downloaded"
+  ? (({ relativePath: _path, sha256: _sha256, byteLength: _length, ...slot }) => slot)(attachment) : attachment;
 
-async function verifyDownloads(input: ClinicalFhirSnapshotImportInput, manifest: Manifest, manifestPath: string) {
-  const supplied = new Set(input.attachments?.map(attachment => attachment.relativePath));
-  for (const item of manifest.documentAttachments ?? []) {
-    if (item.parentPageSha256 !== manifest.resourceFiles[0]!.sha256) return false;
-    if (item.status !== "downloaded") continue;
-    if (!supplied.has(item.relativePath)) return false;
-    await readClinicalStoredDocument({ vaultRoot: input.vaultRoot,
-      source: { ...item, rawRef: path.posix.join(path.posix.dirname(manifestPath), item.relativePath) } });
+/**
+ * Each fresh download holds the retained download's bytes, at the same place
+ * in both pages. The one exception is a generated clinical summary whose two
+ * copies differ only in the stamps its generator puts on each download. The
+ * page then keeps the earlier copy, as an import keeps it for the record.
+ */
+async function sameDownloads(input: ClinicalFhirSnapshotImportInput, current: Manifest, retained: Manifest, manifestPath: string) {
+  const [fresh, kept] = [current.documentAttachments ?? [], retained.documentAttachments ?? []];
+  if (fresh.length !== kept.length) return false;
+  const supplied = new Map(input.attachments?.map(attachment => [attachment.relativePath, attachment]));
+  const generated = CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(input.pages[0]!.queryScopeId);
+  for (const [index, earlier] of kept.entries()) {
+    const later = fresh[index]!;
+    if (earlier.parentPageSha256 !== retained.resourceFiles[0]!.sha256 || later.parentPageSha256 !== current.resourceFiles[0]!.sha256
+      || !isDeepStrictEqual(documentSlot(earlier), documentSlot(later))) return false;
+    if (earlier.status === "downloaded" && later.status === "downloaded" && !await sameDocument(input.vaultRoot,
+      path.posix.join(path.posix.dirname(manifestPath), earlier.relativePath), earlier, later, supplied.get(later.relativePath), generated)) return false;
   }
   return true;
+}
+
+async function sameDocument(vaultRoot: string, rawRef: string, earlier: Downloaded, later: Downloaded,
+  file: ClinicalFhirSnapshotAttachment | undefined, generated: boolean) {
+  if (!file) return false;
+  const stored = await readClinicalStoredDocument({ vaultRoot, source: { ...earlier, rawRef } });
+  if (earlier.sha256 === later.sha256 && earlier.byteLength === later.byteLength) return true;
+  // A minimized copy no longer has the summary's original text to compare.
+  const bytes = generated && !stored.receipt ? decodeClinicalDocumentBase64(file.contentBase64) : null;
+  if (!bytes || bytes.length !== later.byteLength || hashClinicalDocumentBytes(bytes) !== later.sha256) return false;
+  const digest = clinicalDocumentContentDigest(stored.bytes, earlier.mediaType);
+  return digest !== null && digest === clinicalDocumentContentDigest(bytes, later.mediaType);
 }
 
 /** A locator is a hint. Re-attest the immutable bytes and their successful publication on every reuse. */
@@ -74,8 +96,7 @@ export async function retainedClinicalPage(input: ClinicalFhirSnapshotImportInpu
   if (!hint) return;
   const { manifest, manifestPath } = await readAttestedClinicalManifest(input.vaultRoot, hint.manifestPath, current, "repeat", hint.sha256);
   if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3" || !manifest.batch || manifest.batch.runId === input.batch?.runId
-    || Date.parse(manifest.fetchedAt) >= Date.parse(input.fetchedAt) || !isDeepStrictEqual(authority(current), authority(manifest))
-    || !isDeepStrictEqual(downloads(current), downloads(manifest))) return;
+    || Date.parse(manifest.fetchedAt) >= Date.parse(input.fetchedAt) || !isDeepStrictEqual(authority(current), authority(manifest))) return;
   if (manifest.resourceFiles.length !== 1) return;
   const file = manifest.resourceFiles[0]!;
   const incomingFile = current.resourceFiles[0]!;
@@ -84,7 +105,7 @@ export async function retainedClinicalPage(input: ClinicalFhirSnapshotImportInpu
   const bytes = await readBoundedClinicalFile(input.vaultRoot, rawPath, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, "repeat");
   if (file.sha256 !== hash(bytes)
     || clinicalSearchPageComparison(bytes.toString("utf8")) !== clinicalSearchPageComparison(input.pages[0]!.content)) return;
-  if (!await verifyDownloads(input, manifest, manifestPath)) return;
+  if (!await sameDownloads(input, current, manifest, manifestPath)) return;
   const receipt = await readClinicalChangeReceipt(input.vaultRoot, { runId: manifest.batch.runId, connectionId: manifest.connectionId,
     inputDigest: hash(JSON.stringify([hint.sha256, []])), unit: { kind: "retrieval", generation: hint.generation, batch: manifest.batch.index } });
   if (!receipt || (input.evidenceRepresentation === "original-json-v1" ? receipt.binding?.manifestSha256 !== hint.sha256 : receipt.binding !== undefined)) return;

@@ -36,7 +36,7 @@ export interface EpicQuery {
   fingerprintTemplate: string;
   fixedSearchParameters: readonly Readonly<{ name: string; value: string }>[];
   registrationApiKeys: readonly string[];
-  // Provider-native clinical-date filter; also used for overlapping daily checks.
+  // Provider-native clinical-date filter, read only by runs frozen with a dated window.
   legacyWindowParameter?: string;
 }
 
@@ -521,29 +521,21 @@ export function buildEpicBetaRetrievalPlan(input: {
   });
 }
 
-/** Recent clinical dates reduce daily work; every seventh check includes older corrections. */
-export function buildEpicDailyRetrievalPlan(input: {
-  previous: ClinicalFhirRetrievalPlan; now: Date; generation: number;
-}): ClinicalFhirRetrievalPlan | null {
-  const from = new Date(input.now.getTime() - 7 * 86_400_000).toISOString();
-  const to = new Date(input.now.getTime() + 86_400_000).toISOString();
-  const queries = input.previous.slices
+/**
+ * Each check asks for the whole history. Epic rejects these searches' date
+ * filters (OperationOutcome 59101) and returns every record anyway, so a dated
+ * window only renamed an unchanged page and defeated repeat detection.
+ */
+export function buildEpicDailyRetrievalPlan(previous: ClinicalFhirRetrievalPlan): ClinicalFhirRetrievalPlan | null {
+  const queries = previous.slices
     .map(slice => QUERIES.find(query => query.queryScopeId === slice.queryScopeId))
     .filter(query => query !== undefined);
-  const skipped = input.previous.slices.length - queries.length;
+  const skipped = previous.slices.length - queries.length;
   if (skipped > 0) console.warn("Skipped retired medical-record queries in a daily plan.", { skipped });
   if (queries.length === 0) return null;
   return clinicalFhirRetrievalPlanSchema.parse({
-    schemaVersion: input.previous.schemaVersion,
-    slices: queries.map(query => {
-      const identity = buildActiveRetrievalSlice({
-        pageCount: EPIC_BETA_FHIR_PAGE_COUNT,
-        query,
-      });
-      return query.legacyWindowParameter && input.generation % 7 !== 0
-        ? { ...identity, coverage: "bounded-window", sliceId: `daily-${input.now.toISOString().slice(0, 10)}`, from, to }
-        : { ...identity, coverage: "whole-family", sliceId: "whole" };
-    }),
+    schemaVersion: previous.schemaVersion,
+    slices: queries.map(query => buildActiveRetrievalSlice({ pageCount: EPIC_BETA_FHIR_PAGE_COUNT, query })),
   });
 }
 

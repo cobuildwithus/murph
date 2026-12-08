@@ -31,3 +31,21 @@ it("keeps issuer URLs, unidentified resources and resource revisions in search e
     compare("urn:uuid:00000000-0000-4000-8000-000000000002", {}));
   expect(compare("local", resource)).not.toBe(compare("local", { ...resource, meta: { lastUpdated: "2026-01-02" } }));
 });
+
+it("ignores the fresh URL a server stamps on its search outcome, but not the outcome itself", () => {
+  const page = (uuid: string, outcome: object = { resourceType: "OperationOutcome", issue: [{ severity: "warning", code: "processing", details: { text: "Sample warning" } }] },
+    search: object = { mode: "outcome" }, extra: object[] = []) => clinicalSearchPageComparison(JSON.stringify({
+    resourceType: "Bundle", type: "searchset", entry: [
+      { fullUrl: "https://fhir.example/Observation/kept", resource: { resourceType: "Observation", id: "kept" }, search: { mode: "match" } },
+      { fullUrl: `urn:uuid:00000000-0000-4000-8000-00000000000${uuid}`, resource: outcome, search },
+      ...extra,
+    ],
+  }));
+  expect(page("1")).toBe(page("2"));
+  expect(page("1")).not.toBe(page("2", { resourceType: "OperationOutcome", issue: [{ severity: "warning", code: "processing", details: { text: "Other warning" } }] }));
+  // Only a marked search outcome: another entry without an id keeps its URL as its identity.
+  expect(page("1", undefined, { mode: "include" })).not.toBe(page("2", undefined, { mode: "include" }));
+  // A URL another entry refers to links the two.
+  const citing = (uuid: string) => [{ resource: { resourceType: "Basic", id: "citing", subject: { reference: `urn:uuid:00000000-0000-4000-8000-00000000000${uuid}` } } }];
+  expect(page("1", undefined, undefined, citing("1"))).not.toBe(page("2", undefined, undefined, citing("2")));
+});
