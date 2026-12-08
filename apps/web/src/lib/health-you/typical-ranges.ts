@@ -261,7 +261,9 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "mean-corpuscular-volume": own(all("fL", 80, 98, agreed("5%"))),
   "mean-corpuscular-hemoglobin": all("pg", 26.6, 33.0, LABCORP_CBC),
   "mean-corpuscular-hemoglobin-concentration": own(all("g/dL", 32, 35, agreed("3%"))),
-  "red-cell-distribution-width": own(all("percent", 11.7, 15, agreed("10%"))),
+  // No lower limit: a narrow spread of red cell sizes is the healthy end, and nothing is wrong with a low one.
+  "red-cell-distribution-width": own(all("percent", undefined, 15, agreed("10%")
+    + ". Murph keeps their upper limit alone: a low RDW has no clinical meaning")),
   "platelet-count": sexed("10^3/uL", [157, 371], [135, 317], CBC),
   "mean-platelet-volume": "The platelet size an analyzer reads depends on its method; ABIM's 7–9 fL doesn't fit every analyzer.",
   "absolute-neutrophils": reviewed("biomarker:absolute-neutrophils"),

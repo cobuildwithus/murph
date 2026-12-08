@@ -128,7 +128,7 @@ For hemoglobin and ferritin Murph sets the lower limit alone, and decides only w
 | Fructosamine | 205 to 285 µmol/L | The four labs agree within 2%. Not yet read: see below |
 | Red blood cell count | women 3.9 to 5.2, men 4.35 to 5.8 million/µL | The four labs agree within 11% |
 | MCV | 80 to 98 fL | The four labs agree within 5% |
-| RDW | 11.7 to 15.0% | The four labs agree within 10% |
+| RDW | at most 15.0% | The four labs agree within 10% on the upper limit. No lower limit: a low RDW has no clinical meaning, and the labs' lower limit would flag the healthiest readings |
 | MCHC | 32 to 35 g/dL | The four labs agree within 3% |
 | Total iron-binding capacity | 250 to 450 µg/dL | The four labs agree within 11% |
 | TSH | 0.4 to 4.5 mIU/L | The four labs agree within 7% at the upper limit |

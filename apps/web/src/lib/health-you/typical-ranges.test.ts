@@ -316,7 +316,7 @@ describe("Murph's typical lab ranges", () => {
       ["potassium", "mmol/L", [3.5, 5.2]], ["chloride", "mmol/L", [98, 107]], ["carbon-dioxide", "mmol/L", [20, 29]],
       ["phosphate", "mg/dL", [2.5, 4.5]], ["total-bilirubin", "mg/dL", [null, 1.2]],
       ["red-blood-cell-count", "10^6/uL", { female: [3.9, 5.2], male: [4.35, 5.8] }], ["mean-corpuscular-volume", "fL", [80, 98]],
-      ["red-cell-distribution-width", "%", [11.7, 15]], ["mean-corpuscular-hemoglobin-concentration", "g/dL", [32, 35]],
+      ["red-cell-distribution-width", "%", [null, 15]], ["mean-corpuscular-hemoglobin-concentration", "g/dL", [32, 35]],
       ["total-iron-binding-capacity", "ug/dL", [250, 450]], ["thyroid-stimulating-hormone", "mIU/L", [0.4, 4.5]],
       ["free-t4", "ng/dL", [0.9, 1.7]], ["psa-total", "ng/mL", { female: null, male: [null, 4] }],
     ];

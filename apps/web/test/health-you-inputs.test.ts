@@ -343,12 +343,12 @@ describe("dated private replica projections", () => {
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!].value).toBe(15);
     // Tied copies agree on the measurement and their labs flagged it differently. Murph's own range decides this
-    // test whatever a lab said, so the copies read the same: 15 is on the limit of 11.7–15, and in range.
+    // test whatever a lab said, so the copies read the same: 15 is on the limit of "at most 15", and in range.
     const final = r.labResultRows[1];
     r.labResultRows.push({ ...final, id: "synthetic-tied-result", flag: "low" });
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!]).toMatchObject({ value: 15, flag: "normal",
-      labRange: { low: 11.7, high: 15, unit: "%", source: "murph" } });
+      labRange: { low: null, high: 15, unit: "%", source: "murph" } });
   });
   it("dates the blood work offer by released draws, including reports outside the scored panel", () => {
     const r = replica();
