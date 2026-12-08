@@ -103,7 +103,7 @@ import type {
   AssistantModelTarget,
 } from "@murphai/operator-config/assistant-cli-contracts";
 import {
-  HOSTED_IDLE_COMPACT_TIMEOUT_MS,
+  resolveHostedIdleMaintenanceWork,
   runHostedIdleCheckpointMaintenance,
   type HostedIdleMaintenanceOutcome,
 } from "./hosted-runtime/idle-maintenance.ts";
@@ -7626,14 +7626,15 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           pendingWake,
           latestSystemWorkWake,
         );
-        const idleMaintenancePendingWork =
-          runtimeOwnerHandoffRequested
-          || pendingDurableCheckpointEffects.length > 0
-          || durableCheckpointFollowUpPending
-          || invocationStatus === "budget_exhausted"
-          || (effectiveIdlePendingWake.nextWakeAt !== null
-            && Date.parse(effectiveIdlePendingWake.nextWakeAt) - Date.now()
-              < HOSTED_IDLE_COMPACT_TIMEOUT_MS);
+        const idleMaintenanceWork = resolveHostedIdleMaintenanceWork({
+          foregroundWorkPending: runtimeOwnerHandoffRequested
+            || pendingDurableCheckpointEffects.length > 0
+            || durableCheckpointFollowUpPending
+            || invocationStatus === "budget_exhausted"
+            || mailboxBudgetExhausted(),
+          nextWakeAt: effectiveIdlePendingWake.nextWakeAt,
+          nowMs: Date.now(),
+        });
         let idleMaintenance: HostedIdleMaintenanceOutcome;
         try {
           idleMaintenance =
@@ -7680,7 +7681,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                   }),
                   materializeWorkspaceArtifacts: restored.materializeWorkspaceArtifacts,
                   memberId: input.request.userId,
-                  pendingWork: idleMaintenancePendingWork,
+                  ...idleMaintenanceWork,
                   providerName:
                     runtimeEnv[HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV] ?? null,
                   recordUsage: guardedRuntime.platform.usageRecordPort
@@ -7788,6 +7789,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           checkpointWakeLatencySeed,
           idleCheckpointWake: selectHostedIdleCheckpointWake({
             idleMaintenance,
+            pendingWork: idleMaintenanceWork.pendingWork,
             previousInboxMediaRetentionWakeAt:
               committedWorkspace?.inboxMediaRetentionWakeAt ?? null,
             projectedWakeAt: pendingWake.nextWakeAt,
@@ -8610,6 +8612,7 @@ export async function runHostedPendingInputProtectedIdleMaintenance(input: {
   materializeWorkspaceArtifacts: HostedWorkspaceArtifactMaterializer;
   memberId: string;
   pendingWork: boolean;
+  foregroundWorkPending: boolean;
   persistGeneratedImageRetention?: Parameters<
     typeof runHostedIdleCheckpointMaintenance
   >[0]["persistGeneratedImageRetention"];
@@ -8648,6 +8651,7 @@ export async function runHostedPendingInputProtectedIdleMaintenance(input: {
     },
     memberId: input.memberId,
     pendingWork: input.pendingWork,
+    foregroundWorkPending: input.foregroundWorkPending,
     persistGeneratedImageRetention: input.persistGeneratedImageRetention ?? null,
     processingMode: input.processingMode,
     protectedAttachmentIds: mediaRetentionProtections.protectedAttachmentIds,
@@ -8724,6 +8728,7 @@ async function runHostedInboxMediaRetentionOnlyCheckpoint(input: {
           materializeWorkspaceArtifacts: input.materializeWorkspaceArtifacts,
           memberId: input.input.request.userId,
           pendingWork: false,
+          foregroundWorkPending: false,
           processingMode: "inbox_media_retention",
           persistGeneratedImageRetention: async (write) => {
             const persisted = await runHostedWorkspaceCanonicalWriteAtBoundary({
@@ -8792,6 +8797,7 @@ async function runHostedInboxMediaRetentionOnlyCheckpoint(input: {
     expectedUserId: input.expectedUserId,
     ...selectHostedIdleCheckpointWake({
       idleMaintenance,
+      pendingWork: false,
       previousInboxMediaRetentionWakeAt:
         workspace.inboxMediaRetentionWakeAt ?? null,
       projectedWakeAt: workspace.nextWakeAt ?? null,
@@ -10690,6 +10696,7 @@ async function resolveHostedQuiescentIdleWakeWithSystemWork(input: {
 
 function selectHostedIdleCheckpointWake(input: {
   idleMaintenance: HostedIdleMaintenanceOutcome;
+  pendingWork: boolean;
   previousInboxMediaRetentionWakeAt: string | null;
   projectedWakeAt: string | null;
   projectedWakeReason: string | null;
@@ -10701,11 +10708,10 @@ function selectHostedIdleCheckpointWake(input: {
   autonomous?: true;
 } {
   const preservePreviousRetentionWake =
-    "reason" in input.idleMaintenance
-    && (
-      input.idleMaintenance.reason === "pending_work"
-      || input.idleMaintenance.reason === "shutdown"
-    )
+    (input.pendingWork
+      || ("reason" in input.idleMaintenance
+        && (input.idleMaintenance.reason === "pending_work"
+          || input.idleMaintenance.reason === "shutdown")))
     && !input.idleMaintenance.nextWakeAt;
 
   return {
