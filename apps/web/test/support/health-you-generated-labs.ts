@@ -202,12 +202,23 @@ function reports(rng: Rng) {
   return rows;
 }
 
+/** Lp(a) by mass, a unit Murph's own range (a particle count) isn't in and nothing converts to. */
+const LPA_BY_MASS: Analyte = { keys: ["lipoprotein-a"], unit: "mg/dL", high: 30, mid: 22, spread: 20, decimals: 0 };
+/** For one member in three, on their latest report where it holds no Lp(a) already. */
+function byMass(rng: Rng, rows: LabRow[]) {
+  const date = rows.at(-1)?.date;
+  if (!date || !rng.chance(0.35) || rows.some((row) => row.date === date && row.metricKey === "lipoprotein-a")) return [];
+  return result(rng, LPA_BY_MASS, date, "draw-mass", "normal");
+}
+
 export function generated(seed: number) {
   const rng = prng(seed);
   const age = rng.chance(0.08) ? Math.floor(rng.between(14, 18)) : Math.floor(rng.between(20, 82));
   const sex = rng.chance(0.08) ? null : rng.pick(["male", "female"] as const);
   const r = replica(Number(today.slice(0, 4)) - age, sex, rng.chance(0.6));
-  r.labResultRows = reports(rng).map((row, i) => ({ ...row, id: `lab-${i}` }));
+  const rows = reports(rng);
+  // On a stream of its own, so every other result of a seed stays as it was.
+  r.labResultRows = [...rows, ...byMass(prng(seed + 7_000_000), rows)].map((row, i) => ({ ...row, id: `lab-${i}` }));
   return r;
 }
 

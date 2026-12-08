@@ -5,7 +5,8 @@
  *    are built;
  * 2. seeded, generated lab reports pushed through the real projection (`projectYouInputs`): ranges present, absent
  *    or unreadable, flags that agree or disagree, same-day copies, alias keys, SI units, worked-out values with newer
- *    parts, mixed reports, members under 18 and members of unknown sex;
+ *    parts, mixed reports, members under 18 and members of unknown sex, and every way Murph's own range meets what
+ *    a lab printed (`EXERCISED`);
  * 3. the saved goldens the companion app reads.
  * A class listed in KNOWN is a contradiction found and not yet fixed; one in BY_DESIGN is accepted by the owner.
  * Any other class fails the suite, and so does a KNOWN class that no longer occurs, so a fix removes its entry.
@@ -13,8 +14,12 @@
  */
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createBrowserVaultQueryClient } from "@murphai/query/browser";
+import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
+import type { BrowserVaultReplica } from "@murphai/query/browser";
 import { afterAll, describe, expect, it } from "vitest";
+import { labReferenceBounds } from "../src/lib/health-wins/lab-inputs";
 import { bundleSchema, type Bundle } from "../src/lib/health-you/contract";
+import { labFlag, type YouInputs } from "../src/lib/health-you/evidence";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews } from "../src/lib/health-you/views";
 import { crossScreenViolations, summarize, type Violation } from "./support/health-you-cross-screen";
@@ -78,6 +83,39 @@ function unexplained(violations: Violation[]) {
   return [...new Set(violations.map((v) => v.cls))].filter((cls) => !(cls in KNOWN) && !(cls in BY_DESIGN));
 }
 
+/** Each way Murph's own range meets what a lab printed. The seeded reports must hold every one. */
+const EXERCISED = [
+  "the lab flags it and Murph's range passes it", "the lab passes it and Murph's range flags it", "a flag printed with no range",
+  "split by sex: female", "split by sex: male", "split by sex: sex unknown, so the lab's", "triglycerides marked fasting",
+  "triglycerides marked not fasting", "triglycerides that don't say, so the lab's", "hemoglobin with its lab's upper limit",
+  "hemoglobin with no upper limit", "another unit, so the lab's", "under 18, so the lab's", "a test left to its lab",
+];
+/** Which of them one member's reports hold, read off each result printed once that day and the reading the projection made of it. */
+function exercised(r: BrowserVaultReplica, input: YouInputs) {
+  const found = new Set<string>();
+  const { biologicalSex: sex, birthYear } = r.demographics!;
+  const flagged = (flag: string | null) => flag === "high" || flag === "low";
+  for (const m of input.markers) {
+    const printed = r.labResultRows.filter((row) => resolveLabResultMetricDefinition(row.metricKey)?.key === m.key
+      && row.date === m.date && row.normalizedValue === m.value);
+    if (printed.length !== 1) continue;
+    const [row] = printed, own = m.rangeSource === "murph", adult = Number(m.date.slice(0, 4)) - birthYear! > 18;
+    const lab = labFlag(m.value, row.flag, labReferenceBounds(row) ?? undefined, m.comparator);
+    const add = (when: unknown, what: string) => when && found.add(what);
+    add(own && flagged(lab) && m.flag === "normal", "the lab flags it and Murph's range passes it");
+    add(own && lab === "normal" && flagged(m.flag), "the lab passes it and Murph's range flags it");
+    add(own && !row.referenceRange && flagged(row.flag), "a flag printed with no range");
+    if (m.key === "hdl-c" && adult) add(own === (sex !== null), `split by sex: ${sex ?? "sex unknown, so the lab's"}`);
+    if (m.key === "triglycerides" && adult) add(own === (row.fastingStatus !== "unknown"), "triglycerides "
+      + { fasting: "marked fasting", non_fasting: "marked not fasting", unknown: "that don't say, so the lab's" }[row.fastingStatus]);
+    if (m.key === "hemoglobin") add(own, m.range?.high === undefined ? "hemoglobin with no upper limit" : "hemoglobin with its lab's upper limit");
+    add(m.key === "lipoprotein-a" && m.unit === "mg/dL" && adult && !own, "another unit, so the lab's");
+    add(m.key === "ldl-c" && m.unit === "mg/dL" && !adult && !own, "under 18, so the lab's");
+    add(m.key === "alt" && !own && m.flag === lab && flagged(lab), "a test left to its lab");
+  }
+  return found;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 describe("the You tab tells a member one thing about each result and row", () => {
@@ -106,16 +144,19 @@ describe("the You tab tells a member one thing about each result and row", () =>
 
   it("on seeded lab reports through the real projection", () => {
     const all: Violation[] = [];
+    const held = new Set<string>();
     const runs = Number(process.env.CROSS_SCREEN_RUNS ?? 160);
     for (let seed = 1; seed <= runs; seed++) {
       const r = generated(seed);
       const input = projectYouInputs(createBrowserVaultQueryClient(structuredClone(r)), clock, new Date("2031-12-01T00:00:00Z"));
+      for (const what of exercised(r, input)) held.add(what);
       const bundle = bundleSchema.parse(buildViews(input));
       count("generated", bundle);
       all.push(...crossScreenViolations({ bundle, input, labRows: r.labResultRows }).map((v) => ({ ...v, note: `seed ${seed} ${v.note ?? ""}` })));
     }
     record("generated", all);
     expect(unexplained(all), JSON.stringify(summarize(all.filter((v) => unexplained([v]).length), 3), null, 1)).toEqual([]);
+    expect(EXERCISED.filter((what) => !held.has(what))).toEqual([]);
   }, 10 * 60_000);
 
   it("on the saved goldens the companion reads", () => {
